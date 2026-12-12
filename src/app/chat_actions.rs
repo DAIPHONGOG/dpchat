@@ -2415,57 +2415,90 @@ pub fn send_pending_with_caption(
     });
 
     let sess_gen = store.read(cx).session_gen;
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(Result<(), String>, bool)>();
+    let tid_bg = tid.clone();
+    let caption_bg = caption.clone();
+    let _worker = spawn_bg(async move {
+        let mut jobs: Vec<(String, String, Option<api::PhotoGroupMeta>, bool)> =
+            Vec::with_capacity(items.len());
+        let mut img_pos = 0usize;
+        for (i, item) in items.into_iter().enumerate() {
+            let cap_attached = !caption_bg.is_empty() && last_img_idx == Some(i);
+            let cap = if cap_attached {
+                caption_bg.clone()
+            } else {
+                String::new()
+            };
+            let pg = if groupable_total > 1
+                && item.is_image
+                && zalo_app::media::is_groupable_image_path(&item.path)
+            {
+                let meta = api::PhotoGroupMeta {
+                    group_layout_id: group_layout_id.clone(),
+                    id_in_group: img_pos,
+                    total_item_in_group: groupable_total,
+                };
+                img_pos += 1;
+                Some(meta)
+            } else {
+                None
+            };
+            jobs.push((item.path, cap, pg, cap_attached));
+        }
+        // Album ảnh phải gửi tuần tự để giữ đúng thứ tự `idInGroup`; tệp thường gửi song song tối đa 3 luồng.
+        if groupable_total > 1 || jobs.len() <= 1 {
+            for (path, cap, pg, cap_attached) in jobs {
+                let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref()).await;
+                let _ = done_tx.send((res, cap_attached));
+            }
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (path, cap, pg, cap_attached) in jobs {
+                let sem = sem.clone();
+                let tid_i = tid_bg.clone();
+                let tx_i = done_tx.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await;
+                    let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref()).await;
+                    let _ = tx_i.send((res, cap_attached));
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+    });
+
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let caption_bg = caption.clone();
-        let (sent, caption_attached, errors) = spawn_bg(async move {
-            let mut sent = 0usize;
-            let mut caption_attached = false;
-            let mut img_pos = 0usize;
-            let mut errors = Vec::new();
-            for (i, item) in items.iter().enumerate() {
-                let cap = if !caption_bg.is_empty() && last_img_idx == Some(i) {
-                    caption_attached = true;
-                    caption_bg.as_str()
-                } else {
-                    ""
-                };
-                let pg = if groupable_total > 1
-                    && item.is_image
-                    && zalo_app::media::is_groupable_image_path(&item.path)
-                {
-                    let meta = api::PhotoGroupMeta {
-                        group_layout_id: group_layout_id.clone(),
-                        id_in_group: img_pos,
-                        total_item_in_group: groupable_total,
-                    };
-                    img_pos += 1;
-                    Some(meta)
-                } else {
-                    None
-                };
-                match api::send_file_with_options(&tid_bg, &item.path, cap, pg.as_ref()).await {
-                    Ok(()) => sent += 1,
-                    Err(e) => errors.push(e),
+        let mut sent = 0usize;
+        let mut caption_attached = false;
+        while let Some((res, cap_attached)) = done_rx.recv().await {
+            if cap_attached {
+                caption_attached = true;
+            }
+            let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                return;
+            }
+            match res {
+                Ok(()) => {
+                    sent += 1;
+                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                }
+                Err(err) => {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
                 }
             }
-            (sent, caption_attached, errors)
-        })
-        .await
-        .unwrap_or((0, false, Vec::new()));
-
+        }
         let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
         if !still_valid {
             return;
-        }
-        for err in errors {
-            store.update(cx, |s, cx| s.show_toast(err, true, cx));
         }
         if !caption.is_empty() && !caption_attached {
             cx.update(|cx| send_text_payload(store.clone(), caption, None, cx));
         }
         if sent > 0 {
-            reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
         }
     })
@@ -2876,44 +2909,85 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
         String::new()
     };
 
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let (sent, errors) = spawn_bg(async move {
-            let mut sent = 0usize;
-            let mut img_pos = 0usize;
-            let mut errors = Vec::new();
-            for path in paths {
-                let pg = if groupable_total > 1 && zalo_app::media::is_groupable_image_path(&path) {
-                    let meta = api::PhotoGroupMeta {
-                        group_layout_id: group_layout_id.clone(),
-                        id_in_group: img_pos,
-                        total_item_in_group: groupable_total,
-                    };
-                    img_pos += 1;
-                    Some(meta)
-                } else {
-                    None
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+    let tid_bg = tid.clone();
+    let _worker = spawn_bg(async move {
+        let mut jobs: Vec<(String, Option<api::PhotoGroupMeta>)> = Vec::with_capacity(paths.len());
+        let mut img_pos = 0usize;
+        for path in paths {
+            let pg = if groupable_total > 1 && zalo_app::media::is_groupable_image_path(&path) {
+                let meta = api::PhotoGroupMeta {
+                    group_layout_id: group_layout_id.clone(),
+                    id_in_group: img_pos,
+                    total_item_in_group: groupable_total,
                 };
-                match api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await {
-                    Ok(()) => sent += 1,
-                    Err(e) => errors.push(e),
+                img_pos += 1;
+                Some(meta)
+            } else {
+                None
+            };
+            jobs.push((path, pg));
+        }
+        // Tệp thường không thuộc album ảnh chạy song song tối đa 3 luồng để gửi nhiều tệp nhẹ gần như tức thì.
+        if groupable_total > 1 || jobs.len() <= 1 {
+            for (path, pg) in jobs {
+                let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await;
+                let _ = done_tx.send(res);
+            }
+        } else {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (path, pg) in jobs {
+                let sem = sem.clone();
+                let tid_i = tid_bg.clone();
+                let tx_i = done_tx.clone();
+                handles.push(tokio::spawn(async move {
+                    let _permit = sem.acquire_owned().await;
+                    let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref()).await;
+                    let _ = tx_i.send(res);
+                }));
+            }
+            for h in handles {
+                let _ = h.await;
+            }
+        }
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut sent = 0usize;
+        while let Some(res) = done_rx.recv().await {
+            let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+            if !still_valid {
+                return;
+            }
+            match res {
+                Ok(()) => {
+                    sent += 1;
+                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                    if total > 1 && sent < total {
+                        store.update(cx, |s, cx| {
+                            let msg = if s.lang().is_en() {
+                                format!("Sending files ({sent}/{total})…")
+                            } else {
+                                format!("Đang gửi tệp ({sent}/{total})…")
+                            };
+                            s.show_toast(msg, false, cx);
+                        });
+                    }
+                }
+                Err(err) => {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
                 }
             }
-            (sent, errors)
-        })
-        .await
-        .unwrap_or((0, Vec::new()));
+        }
 
         let valid = store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
                 return false;
             }
-            for err in errors {
-                s.show_toast(err, true, cx);
-            }
             if sent > 0 {
                 let lang = s.lang();
-                let msg = if sent == 1 {
+                let msg = if sent == 1 && total == 1 {
                     i18n::t(lang, "Đã gửi tệp", "File sent").to_string()
                 } else if lang.is_en() {
                     format!("Sent {sent}/{total} files")
@@ -2925,7 +2999,7 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
             true
         });
         if valid && sent > 0 {
-            reload_chat_async(store, tid, cx).await;
+            load_threads_async(store, cx).await;
         }
     })
     .detach();

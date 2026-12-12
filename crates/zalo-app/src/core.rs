@@ -86,6 +86,12 @@ pub struct AppCore {
     /// Chờ WS `file_done` (cmd 601) cho upload asyncfile: fileId → fileUrl.
     pub upload_waiters:
         Arc<Mutex<std::collections::HashMap<String, tokio::sync::oneshot::Sender<String>>>>,
+    /// Bộ đệm giữ tạm `file_done` đến sớm (TTL 120s) trước khi `wait_file_done` kịp đăng ký.
+    /// Luôn khoá sau `upload_waiters` để đảm bảo nguyên tử và tránh deadlock.
+    pub upload_early_done:
+        Arc<Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>>,
+    /// HTTP client dùng chung cho upload chunk (tái sử dụng kết nối TLS thay vì tạo mới mỗi tệp).
+    upload_http: Arc<std::sync::OnceLock<reqwest::Client>>,
     /// Backoff backfill tên nhóm (`getmg-v2` gộp): gid → lượt thử cuối.
     /// Nhóm server không bao giờ trả info không bị hỏi lại mỗi lượt 45s.
     group_enrich_cool: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
@@ -145,6 +151,8 @@ impl AppCore {
             ws_out: Arc::new(Mutex::new(None)),
             live_state: Arc::new(Mutex::new(LiveState::default())),
             upload_waiters: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            upload_early_done: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            upload_http: Arc::new(std::sync::OnceLock::new()),
             group_enrich_cool: Arc::new(Mutex::new(std::collections::HashMap::new())),
             friends_raw_cache: Arc::new(Mutex::new(None)),
             friends_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -217,6 +225,40 @@ impl AppCore {
             .unwrap_or(false)
     }
 
+    /// HTTP client dùng chung cho tải chunk tệp/ảnh (HTTP/1.1 + connection pool).
+    pub(crate) fn upload_http_client(&self) -> Result<reqwest::Client, String> {
+        if let Some(c) = self.upload_http.get() {
+            return Ok(c.clone());
+        }
+        let built = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .http1_only()
+            .pool_idle_timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(self.upload_http.get_or_init(|| built).clone())
+    }
+
+    /// Bàn giao kết quả WS `file_done` (`fileId` -> `fileUrl`): nếu đã có waiter thì đánh thức ngay,
+    /// ngược lại lưu tạm vào `upload_early_done` (TTL 120s) để tệp nhẹ không bị race rồi treo 30s.
+    pub(crate) fn resolve_upload_file_done(&self, file_id: &str, url: String) {
+        const EARLY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+        if file_id.is_empty() || url.is_empty() {
+            return;
+        }
+        if let Ok(mut waiters) = Self::lock(&self.upload_waiters) {
+            if let Some(tx) = waiters.remove(file_id) {
+                let _ = tx.send(url);
+                return;
+            }
+            if let Ok(mut early) = Self::lock(&self.upload_early_done) {
+                let now = std::time::Instant::now();
+                early.retain(|_, (_, at)| now.saturating_duration_since(*at) < EARLY_TTL);
+                early.insert(file_id.to_string(), (url, now));
+            }
+        }
+    }
+
     /// Đồng bộ cờ `pinned` trong DB với danh sách ghim chính thức từ server.
     pub fn sync_pinned_flags(&self, pinned_ids: &[String]) {
         self.db.sync_pinned_flags(pinned_ids);
@@ -226,6 +268,9 @@ impl AppCore {
     pub fn reset_account_caches(&self) {
         self.invalidate_friends_cache();
         if let Ok(mut m) = self.upload_waiters.lock() {
+            m.clear();
+        }
+        if let Ok(mut m) = self.upload_early_done.lock() {
             m.clear();
         }
         if let Ok(mut m) = self.group_enrich_cool.lock() {

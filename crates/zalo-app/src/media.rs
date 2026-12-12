@@ -1421,17 +1421,20 @@ impl AppCore {
         caption: &str,
         photo_group: Option<&PhotoGroupMeta>,
     ) -> Result<Value, String> {
-        let p = std::path::Path::new(path);
-        let plan = plan_upload(p)?;
+        let p = std::path::PathBuf::from(path);
+        let p_plan = p.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_upload(&p_plan))
+            .await
+            .map_err(|e| format!("lập kế hoạch gửi tệp: {e}"))??;
         if plan.kind == UploadKind::Voice {
             return Err("file âm thanh: dùng send_voice".into());
         }
         let parts = self.session_parts()?;
         let guard = self.session_guard_for_uid(parts.uid.clone());
-        let up = self.upload_chunks(thread_id, p, &plan, &parts).await?;
+        let up = self.upload_chunks(thread_id, &p, &plan, &parts).await?;
         self.send_uploaded_message(
             thread_id,
-            p,
+            &p,
             &plan,
             &up,
             &parts,
@@ -1450,7 +1453,9 @@ impl AppCore {
         plan: &UploadPlan,
         parts: &crate::core::SessionParts,
     ) -> Result<Value, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("không đọc được file: {e}"))?;
+        let bytes = tokio::fs::read(path)
+            .await
+            .map_err(|e| format!("không đọc được file: {e}"))?;
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -1474,13 +1479,7 @@ impl AppCore {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(zalo_core::context::DEFAULT_USER_AGENT);
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .http1_only()
-            .pool_idle_timeout(Duration::from_secs(15))
-            .user_agent(ua)
-            .build()
-            .map_err(|e| e.to_string())?;
+        let client = self.upload_http_client()?;
         let mut last = json!({});
         for (i, chunk) in bytes.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
             let mut params = json!({
@@ -1516,6 +1515,7 @@ impl AppCore {
             for attempt in 0..3u32 {
                 match client
                     .post(&url)
+                    .header("user-agent", ua)
                     .header("origin", "https://chat.zalo.me")
                     .header("referer", "https://chat.zalo.me/")
                     .header("cookie", &parts.cookies)
@@ -1690,7 +1690,12 @@ impl AppCore {
                     })
                     .unwrap_or_default();
                 // fileUrl chỉ có trong WS `file_done` (cmd 601) sau khi upload xong.
-                let file_url = match up.get("fileUrl").and_then(|x| x.as_str()) {
+                let file_url = match up
+                    .get("fileUrl")
+                    .or_else(|| up.get("url"))
+                    .and_then(|x| x.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
                     Some(u) => Some(u.to_string()),
                     None => self.wait_file_done(&file_id).await,
                 };
@@ -1927,8 +1932,16 @@ impl AppCore {
         if file_id.is_empty() {
             return None;
         }
+        const EARLY_TTL: Duration = Duration::from_secs(120);
         let (tx, rx) = tokio::sync::oneshot::channel();
         if let Ok(mut map) = crate::core::AppCore::lock(&self.upload_waiters) {
+            if let Ok(mut early) = crate::core::AppCore::lock(&self.upload_early_done) {
+                let now = std::time::Instant::now();
+                early.retain(|_, (_, at)| now.saturating_duration_since(*at) < EARLY_TTL);
+                if let Some((url, _)) = early.remove(file_id) {
+                    return Some(url);
+                }
+            }
             map.insert(file_id.to_string(), tx);
         } else {
             return None;
@@ -3746,6 +3759,25 @@ mod tests {
                 .unwrap()
                 .contains_key("fid_cancel"),
             "waiter phải bị xoá khi future bị drop/huỷ"
+        );
+
+        // 3) Sự kiện `file_done` đến TRƯỚC khi `wait_file_done` đăng ký (tệp rất nhẹ)
+        //    phải được trả ngay từ `upload_early_done` mà không bị treo chờ timeout.
+        core.resolve_upload_file_done("fid_early", "https://f48.zdn.vn/fast.txt".into());
+        let started = std::time::Instant::now();
+        let early_res = core
+            .wait_file_done_with_timeout("fid_early", Duration::from_secs(5))
+            .await;
+        assert_eq!(early_res.as_deref(), Some("https://f48.zdn.vn/fast.txt"));
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "early file_done phải trả tức thì, không chờ timeout"
+        );
+        assert!(
+            !AppCore::lock(&core.upload_early_done)
+                .unwrap()
+                .contains_key("fid_early"),
+            "early entry phải bị tiêu thụ sau khi đọc"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
