@@ -2216,6 +2216,85 @@ impl AppCore {
             .filter_messages_global(mode, own_uid, own_name, limit)
     }
 
+    /// Gửi danh thiếp (`msgType = 6`, `msgInfo = {contactUid, qrCodeUrl}`) của một người bạn vào hội thoại.
+    /// Lấy `qrCodeUrl` qua `POST /api/friend/mget-qr`, rồi gửi bằng `/api/message/forward`
+    /// (1-1) hoặc `/api/group/forward` (nhóm). Không đính kèm số điện thoại để không lộ thêm thông tin
+    /// ngoài những gì danh thiếp Zalo chính thức chia sẻ.
+    pub async fn send_contact_card(
+        &self,
+        thread_id: &str,
+        contact_uid: &str,
+    ) -> Result<Value, String> {
+        let thread_id = thread_id.trim();
+        let contact_uid = contact_uid.trim();
+        if thread_id.is_empty() || contact_uid.is_empty() {
+            return Err("thiếu hội thoại nhận hoặc người cần gửi danh thiếp".to_string());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let imei = ctx.imei.clone().unwrap_or_default();
+
+        let friend_host = zalo_core::api::resolve_host(&self.service_map_value(), &["friend"])
+            .unwrap_or_else(|| "https://tt-friend-wpa.chat.zalo.me".to_string());
+        let qr_resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &friend_host,
+            "/api/friend/mget-qr",
+            &json!({ "fids": [contact_uid] }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&qr_resp, "Lấy mã QR danh thiếp")?;
+        let qr_url = extract_card_qr_url(&qr_resp, contact_uid)
+            .ok_or_else(|| "Không lấy được mã QR của người này".to_string())?;
+
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
+            .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
+        let msg_info = json!({ "contactUid": contact_uid, "qrCodeUrl": qr_url }).to_string();
+        let client_id = now_millis();
+        let (path, payload) = if self.is_group(thread_id) {
+            (
+                "/api/group/forward",
+                json!({
+                    "grid": thread_id,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "visibility": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        } else {
+            (
+                "/api/message/forward",
+                json!({
+                    "toId": thread_id,
+                    "imei": imei,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        };
+        let resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Gửi danh thiếp")?;
+        Ok(resp)
+    }
+
     /// Chuyển tiếp tin nhắn & Lưu vào Cloud của tôi:
     /// - Text / Sticker / Link đa đích: `POST /api/message/mforward` (12440) / `/api/group/mforward` (12442)
     /// - Ảnh / Video / Tệp / GIF / Voice (hoặc chuyển tiếp đơn): `POST /api/message/forward` (11199) /
@@ -8099,6 +8178,26 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
 }
 
 /// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
+/// Rút `qrCodeUrl` của `uid` từ phản hồi `mget-qr` (máy chủ có thể bọc trong `data`, kể cả dạng chuỗi JSON).
+fn extract_card_qr_url(resp: &Value, uid: &str) -> Option<String> {
+    fn pick(v: &Value, uid: &str) -> Option<String> {
+        v.get(uid)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }
+    if let Some(u) = pick(resp, uid) {
+        return Some(u);
+    }
+    let data = resp.get("data")?;
+    if let Some(u) = pick(data, uid) {
+        return Some(u);
+    }
+    let parsed: Value = serde_json::from_str(data.as_str()?).ok()?;
+    pick(&parsed, uid).or_else(|| parsed.get("data").and_then(|d| pick(d, uid)))
+}
+
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -12740,5 +12839,32 @@ mod live_debug_tests {
         let parsed = parse_muted_ids(&v, now_sec);
         println!("[get_mute] raw={v}");
         println!("[get_mute] parsed_active_count={} ids={parsed:?}", parsed.len());
+    }
+}
+
+#[cfg(test)]
+mod send_card_tests {
+    use super::extract_card_qr_url;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_card_qr_url_from_every_known_response_shape() {
+        let url = "https://zalo.me/g/abc";
+        assert_eq!(
+            extract_card_qr_url(&json!({ "123": url }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": { "123": url } }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": "{\"123\":\"https://zalo.me/g/abc\"}" }), "123")
+                .as_deref(),
+            Some(url)
+        );
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "123": "  " } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "999": url } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({}), "123"), None);
     }
 }

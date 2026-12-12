@@ -3427,6 +3427,14 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
     .unwrap_or_default()
 }
 
+/// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`.
+pub async fn send_contact_card(thread_id: &str, contact_uid: &str) -> Result<(), String> {
+    core()
+        .send_contact_card(thread_id, contact_uid)
+        .await
+        .map(|_| ())
+}
+
 pub async fn forward_many(
     from: &str,
     targets: &[String],
