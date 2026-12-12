@@ -779,6 +779,10 @@ pub struct ComposerView {
     last_typing_ping: Option<Instant>,
     last_send_on_enter: bool,
     last_placeholder_key: (bool, bool),
+    /// Menu `Chọn tệp / Chọn thư mục` mở từ nút kẹp giấy.
+    attach_menu_open: bool,
+    attach_menu_gen: u64,
+    attach_menu_closed_at: Option<Instant>,
     suppress_change: bool,
     mention_sel_idx: usize,
     mention_last_query: String,
@@ -999,6 +1003,9 @@ impl ComposerView {
             last_typing_ping: None,
             last_send_on_enter: send_on_enter,
             last_placeholder_key: (fmt_open, lang.is_en()),
+            attach_menu_open: false,
+            attach_menu_gen: 0,
+            attach_menu_closed_at: None,
             suppress_change: false,
             mention_sel_idx: 0,
             mention_last_query: String::new(),
@@ -1286,6 +1293,12 @@ impl ComposerView {
         if key.eq_ignore_ascii_case("escape") {
             if self.dismiss_active_mention(cx) {
                 window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            if self.attach_menu_open {
+                self.attach_menu_open = false;
+                cx.notify();
                 cx.stop_propagation();
                 return;
             }
@@ -1842,6 +1855,173 @@ impl ComposerView {
         row.into_any_element()
     }
 
+    /// Nút kẹp giấy: bấm mở menu nổi `Chọn tệp` / `Chọn thư mục` ngay phía trên nút.
+    fn render_attach_button(&self, lang: Lang, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.attach_menu_open;
+        let gen = self.attach_menu_gen;
+        let button = div()
+            .id("tool-file")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .bg(if open {
+                pal.accent_soft
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if open {
+                    pal.accent_soft
+                } else {
+                    pal.hover_subtle
+                })
+            })
+            .when(!open, |el| {
+                el.tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Gửi tệp hoặc thư mục", "Send files or a folder"))
+                        .build(window, cx)
+                })
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                // Bấm đúng nút khi menu đang mở: `on_mouse_down_out` đã đóng trước, không mở lại.
+                if this
+                    .attach_menu_closed_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+                {
+                    return;
+                }
+                this.attach_menu_open = !this.attach_menu_open;
+                if this.attach_menu_open {
+                    this.attach_menu_gen = this.attach_menu_gen.wrapping_add(1);
+                }
+                cx.notify();
+            }))
+            .child(icon(
+                IconKind::Paperclip,
+                17.0,
+                if open { pal.accent_fg } else { pal.muted },
+            ));
+
+        let item = |id: &'static str,
+                    kind: IconKind,
+                    title: &'static str,
+                    hint: &'static str,
+                    folder: bool,
+                    cx: &mut Context<Self>|
+         -> AnyElement {
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .px(px(8.0))
+                .py(px(7.0))
+                .rounded(px(9.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.hover_subtle))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.attach_menu_open = false;
+                    cx.notify();
+                    if folder {
+                        chat_actions::pick_folder_and_send(this.store.clone(), cx);
+                    } else {
+                        chat_actions::pick_file(this.store.clone(), cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .size(px(30.0))
+                        .flex_shrink_0()
+                        .rounded(px(8.0))
+                        .bg(pal.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(kind, 16.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w(px(0.0))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .child(title),
+                        )
+                        .child(div().text_size(px(11.0)).text_color(pal.muted).child(hint)),
+                )
+                .into_any_element()
+        };
+
+        let file_item = item(
+            "attach-file",
+            IconKind::File,
+            t(lang, "Chọn tệp", "Choose files"),
+            t(lang, "Tối đa 5 tệp một lượt", "Up to 5 files at once"),
+            false,
+            cx,
+        );
+        let folder_item = item(
+            "attach-folder",
+            IconKind::Folder,
+            t(lang, "Chọn thư mục", "Choose folder"),
+            t(lang, "Nén thành .zip rồi gửi", "Zipped, then sent"),
+            true,
+            cx,
+        );
+
+        let mut wrap = div().relative().flex_shrink_0().child(button);
+        if open {
+            let menu = div()
+                .id("attach-menu")
+                .absolute()
+                .left(px(-4.0))
+                .w(px(224.0))
+                .p(px(5.0))
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow(vec![BoxShadow {
+                    color: hexa(0x000000, if pal.is_dark { 0.44 } else { 0.14 }),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(22.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.attach_menu_open {
+                        this.attach_menu_open = false;
+                        this.attach_menu_closed_at = Some(Instant::now());
+                        cx.notify();
+                    }
+                }))
+                .child(file_item)
+                .child(folder_item)
+                .with_animation(
+                    ("composer-attach-menu-in", gen),
+                    gpui::Animation::new(Duration::from_millis(140))
+                        .with_easing(gpui::ease_out_quint()),
+                    |el, delta| el.opacity(0.2 + 0.8 * delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
+                );
+            wrap = wrap.child(gpui::deferred(menu).with_priority(30));
+        }
+        wrap.into_any_element()
+    }
+
     fn render_sticker_suggest_bar(
         &self,
         beside_emoji_picker: bool,
@@ -2366,7 +2546,6 @@ impl ComposerView {
         };
 
         let store_img = self.store.clone();
-        let store_file = self.store.clone();
 
         let kbd_hint = if send_on_enter {
             t(
@@ -2467,16 +2646,8 @@ impl ComposerView {
                     chat_actions::pick_image(store_img.clone(), cx);
                 }),
             ))
-            // 3. Gửi tệp (chọn nhiều)
-            .child(tool_btn(
-                "tool-file",
-                t(lang, "Gửi tệp đính kèm", "Send files"),
-                IconKind::Paperclip,
-                false,
-                Box::new(move |_, cx| {
-                    chat_actions::pick_file(store_file.clone(), cx);
-                }),
-            ))
+            // 3. Gửi tệp / thư mục (menu chọn)
+            .child(self.render_attach_button(lang, pal, cx))
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()

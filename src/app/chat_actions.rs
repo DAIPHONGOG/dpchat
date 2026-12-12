@@ -19,6 +19,7 @@ use crate::app::types::{
 };
 use crate::app::{
     copy_image_to_clipboard, copy_to_clipboard, is_image_path, open_local, pick_files_native,
+    pick_folder_native,
     read_clipboard_media,
     spawn_bg, trim_c_heap_throttled,
 };
@@ -2761,6 +2762,48 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
         if !paths.is_empty() {
             cx.update(|cx| send_files_now(store, paths, cx));
         }
+    })
+    .detach();
+}
+
+/// Chọn một thư mục, nén thành `Tên.zip` ở nền rồi gửi như một tệp (Zalo PC gửi thư mục dạng một mục).
+pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
+    let lang = store.read(cx).lang();
+    let title = i18n::t(lang, "Chọn thư mục để gửi", "Choose a folder to send").to_string();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let picked = spawn_bg(async move { pick_folder_native(&title, None).await })
+            .await
+            .ok()
+            .flatten();
+        let Some(dir) = picked else {
+            return;
+        };
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                let msg = i18n::t(s.lang(), "Đang nén thư mục…", "Compressing folder…");
+                s.show_toast(msg, false, cx);
+            });
+        });
+        let out_root = api::paste_dir();
+        let zipped = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
+                let out_dir = out_root.join(format!("folder-{}", now_ms()));
+                crate::app::folder_zip::zip_folder(Path::new(&dir), &out_dir)
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        cx.update(|cx| match zipped {
+            Ok(path) => send_files_now(store, vec![path.to_string_lossy().into_owned()], cx),
+            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+        });
     })
     .detach();
 }
