@@ -3012,6 +3012,21 @@ impl AppCore {
             .set_message_trashed(thread_id, msg_id, cli_msg_id, ts, trashed)
     }
 
+    pub fn permanently_delete_trashed_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        ts: i64,
+    ) -> Result<usize, String> {
+        self.db
+            .permanently_delete_trashed_message(thread_id, msg_id, cli_msg_id, ts)
+    }
+
+    pub fn clear_all_trashed_messages(&self) -> Result<usize, String> {
+        self.db.clear_all_trashed_messages()
+    }
+
     pub fn hidden_or_trashed_messages(&self, limit: usize) -> Vec<Value> {
         self.db.list_hidden_or_trashed_messages(limit)
     }

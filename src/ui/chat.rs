@@ -89,6 +89,8 @@ pub struct ChatPaneView {
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
+    /// Mốc `store.scroll_seq` đã áp dụng xuống cuối sau khi `list_state` splice xong.
+    last_scroll_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -287,6 +289,7 @@ impl ChatPaneView {
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
+            last_scroll_seq: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -452,7 +455,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev) = {
+        let (last_msg_id, messages_rev, scroll_seq) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -464,7 +467,7 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev)
+            (lid, s.messages_rev, s.scroll_seq)
         };
         let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
@@ -624,6 +627,12 @@ impl ChatPaneView {
                 self.list_state.set_follow_mode(FollowMode::Tail);
                 self.list_state.scroll_to_end();
             }
+        }
+        if scroll_seq != self.last_scroll_seq {
+            self.last_scroll_seq = scroll_seq;
+            self.is_scrolled_up = false;
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
         }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;

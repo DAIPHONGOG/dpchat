@@ -3949,6 +3949,28 @@ impl GlobalModalsView {
 
         let mut foot_right = div().flex().items_center().gap(px(8.0));
         if let Some(item) = preview.restore_item.clone() {
+            if item.trashed {
+                let st_del = self.store.clone();
+                let item_del = item.clone();
+                foot_right = foot_right.child(action_btn(
+                    "mprev-perm-delete",
+                    t(lang, "Xoá hẳn", "Delete permanently"),
+                    false,
+                    true,
+                    pal,
+                    move |_, cx| {
+                        st_del.update(cx, |s, cx| {
+                            s.msg_preview_modal = None;
+                            cx.notify();
+                        });
+                        chat_actions::permanently_delete_trashed_msg_now(
+                            st_del.clone(),
+                            item_del.clone(),
+                            cx,
+                        );
+                    },
+                ));
+            }
             let st_rest = self.store.clone();
             foot_right = foot_right.child(action_btn(
                 "mprev-restore",
@@ -4088,14 +4110,26 @@ impl GlobalModalsView {
                     .when(!preview.hint.trim().is_empty(), |el| {
                         el.child(
                             div()
+                                .w_full()
+                                .min_w(px(0.0))
                                 .flex_shrink_0()
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .gap(px(6.0))
                                 .text_size(px(12.0))
                                 .text_color(pal.muted)
-                                .child(icon(IconKind::Info, 13.0, pal.muted))
-                                .child(preview.hint.clone()),
+                                .child(
+                                    div()
+                                        .mt(px(2.0))
+                                        .flex_shrink_0()
+                                        .child(icon(IconKind::Info, 13.0, pal.muted)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .child(preview.hint.clone()),
+                                ),
                         )
                     }),
             )

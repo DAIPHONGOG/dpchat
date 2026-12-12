@@ -560,6 +560,7 @@ pub struct SidebarView {
     thread_scroll: UniformListScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
+    clear_trash_confirm: bool,
     recalled_filter_kind: usize,
     notif_filter: usize,
     search_seq: u64,
@@ -644,6 +645,7 @@ impl SidebarView {
             thread_scroll: UniformListScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
+            clear_trash_confirm: false,
             recalled_filter_kind: 0,
             notif_filter: 0,
             search_seq: 0,
@@ -4098,7 +4100,11 @@ impl SidebarView {
             .cloned()
             .collect();
         hidden_threads.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
+        let trashed_only_count = trashed_msgs.iter().filter(|x| x.trashed).count();
         let trash_total = trashed_msgs.len() + hidden_threads.len();
+        if trashed_only_count == 0 {
+            self.clear_trash_confirm = false;
+        }
         let cur_sub = self.trash_sub_tab;
         let showing = if cur_sub == 0 {
             &recalled_msgs
@@ -4356,6 +4362,118 @@ impl SidebarView {
                         .child(chip("rec-flt-med", t(lang, "Ảnh/Video", "Media"), 2))
                         .child(chip("rec-flt-file", t(lang, "Tệp", "Files"), 3)),
                 )
+            })
+            .when(cur_sub == 1 && trashed_only_count > 0, |el| {
+                let st_clr = self.store.clone();
+                if self.clear_trash_confirm {
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(hexa(0xf05d67, 0.12))
+                            .border_1()
+                            .border_color(hexa(0xf05d67, 0.35))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.danger)
+                                    .child(if lang.is_en() {
+                                        format!("Permanently delete {trashed_only_count} items?")
+                                    } else {
+                                        format!("Xoá hẳn {trashed_only_count} tin thùng rác?")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("trash-clear-cancel")
+                                            .px(px(7.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(pal.surface2)
+                                            .text_size(px(11.0))
+                                            .text_color(pal.text2)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(pal.surface3))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.clear_trash_confirm = false;
+                                                cx.notify();
+                                            }))
+                                            .child(t(lang, "Huỷ", "Cancel")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("trash-clear-confirm")
+                                            .px(px(8.0))
+                                            .py(px(3.5))
+                                            .rounded(px(6.0))
+                                            .bg(pal.danger)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(hex(0xffffff))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.clear_trash_confirm = false;
+                                                chat_actions::clear_all_trashed_msgs_now(
+                                                    st_clr.clone(),
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            }))
+                                            .child(t(lang, "Xoá hẳn", "Delete")),
+                                    ),
+                            ),
+                    )
+                } else {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("trash-clear-all")
+                                    .px(px(9.0))
+                                    .py(px(4.5))
+                                    .rounded(px(7.0))
+                                    .bg(hexa(0xf05d67, 0.12))
+                                    .border_1()
+                                    .border_color(hexa(0xf05d67, 0.30))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.clear_trash_confirm = true;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconKind::Trash, 12.0, pal.danger))
+                                    .child(t(lang, "Dọn sạch thùng rác", "Clear trash")),
+                            ),
+                    )
+                }
             });
 
         let scroll_handle_chk = self.trash_scroll.clone();
@@ -4922,6 +5040,14 @@ impl SidebarView {
                     .child(col_main);
 
                 if cur_sub == 1 {
+                    let st_perm_del = self.store.clone();
+                    let item_perm_del = item.clone();
+                    let mut btn_col = div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(4.0))
+                        .flex_shrink_0();
                     let restore_btn = div()
                         .id(ElementId::Name(SharedString::from(format!(
                             "trash-restore-{cur_sub}-{idx}-{}",
@@ -4961,7 +5087,39 @@ impl SidebarView {
                         })
                         .child(icon(IconKind::RotateCw, 12.0, pal.accent_fg))
                         .child(t(lang, "Khôi phục", "Restore"));
-                    card = card.child(restore_btn);
+                    btn_col = btn_col.child(restore_btn);
+                    if item.trashed {
+                        let perm_btn = div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "trash-perm-del-{cur_sub}-{idx}-{}",
+                                item.ts
+                            ))))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(hexa(0xf05d67, 0.12))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                chat_actions::permanently_delete_trashed_msg_now(
+                                    st_perm_del.clone(),
+                                    item_perm_del.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Trash, 11.5, pal.danger))
+                            .child(t(lang, "Xoá hẳn", "Delete"));
+                        btn_col = btn_col.child(perm_btn);
+                    }
+                    card = card.child(btn_col);
                 }
 
                 list = list.child(card);

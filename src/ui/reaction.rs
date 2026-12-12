@@ -13,16 +13,18 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ElementId, Entity, FontWeight, ImageSource,
-    MouseButton, ObjectFit, SharedString, div, img, px,
+    Animation, AnimationExt as _, AnyElement, App, BoxShadow, Context, ElementId, Entity,
+    FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, Render, SharedString, Window, div, img,
+    point, px,
 };
 
 use crate::api;
 use crate::app::{AppStore, chat_actions, media_cache};
+use crate::i18n::{Lang, t};
 use crate::reaction::{
-    can_send_reaction, my_reaction, norm_icon, reaction_preview, reaction_total,
+    can_send_reaction, my_reaction, norm_icon, reaction_people, reaction_preview, reaction_total,
 };
-use crate::ui::theme::{Palette, hex};
+use crate::ui::theme::{Palette, hex, hexa};
 
 // ---------------------------------------------------------------------------
 // Hằng số thời lượng & kích thước popover reaction
@@ -212,8 +214,44 @@ pub fn picker_placement(anchor: (f64, f64, f64, f64), vw: f64, vh: f64, mine: bo
 // Pill cảm xúc + nút thả nhanh góc bong bóng
 // ---------------------------------------------------------------------------
 
-/// Dựng hàng pill cảm xúc tổng hợp (click mở `react_detail`, có hiệu ứng pop 220ms) kèm nút
-/// thả nhanh góc dưới-phải bong bóng (click trái spam cảm xúc mặc định, chuột phải mở picker `react_for`).
+/// Dựng danh sách dòng hiển thị khi hover vào pill cảm xúc:
+/// - Nếu người dùng đã thả: `"Bạn"` ở dòng đầu + tối đa 4 người khác.
+/// - Nếu người dùng chưa thả: tối đa 5 người.
+/// - Nếu còn người ngoài giới hạn: thêm dòng cuối `"và N người khác"`.
+pub fn format_reaction_hover_lines(
+    other_names: &[String],
+    has_self: bool,
+    lang: Lang,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    let max_others = if has_self {
+        lines.push(t(lang, "Bạn", "You").to_string());
+        4usize
+    } else {
+        5usize
+    };
+    for name in other_names.iter().take(max_others) {
+        lines.push(name.clone());
+    }
+    if other_names.len() > max_others {
+        let rem = other_names.len() - max_others;
+        let more = if lang.is_en() {
+            if rem == 1 {
+                "and 1 other".to_string()
+            } else {
+                format!("and {rem} others")
+            }
+        } else {
+            format!("và {rem} người khác")
+        };
+        lines.push(more);
+    }
+    lines
+}
+
+/// Dựng hàng pill cảm xúc tổng hợp (click mở `react_detail`, hover hiện nhanh danh sách người thả,
+/// có hiệu ứng pop 220ms) kèm nút thả nhanh góc dưới-phải bong bóng (click trái spam cảm xúc mặc định,
+/// chuột phải mở picker `react_for`).
 /// Khi tin nhắn chưa có reaction (`total == 0`), chỉ hiển thị nút thả nhanh khi `is_hovered == true`
 /// để `bubbles.rs` có thể bọc `gpui::deferred` vẽ đè sắc nét lên trên bong bóng phía dưới.
 pub fn render_reaction_pills(
@@ -230,7 +268,7 @@ pub fn render_reaction_pills(
         return None;
     }
 
-    let (quick_code, has_my_react) = {
+    let (quick_code, has_my_react, hover_has_self, hover_lines) = {
         let s = store.read(cx);
         let qc = if s.quick_react_code.trim().is_empty() {
             "/-heart".to_string()
@@ -238,7 +276,38 @@ pub fn render_reaction_pills(
             s.quick_react_code.clone()
         };
         let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
-        (qc, mine_rx)
+        let (saw_self, lines) = if total > 0 {
+            let lang = s.lang();
+            let (peer_name, is_group) = s
+                .active_thread()
+                .map(|th| (th.name.clone(), th.group))
+                .unwrap_or_default();
+            let extra_map = crate::ui::menu::snapshot_react_profiles();
+            let people = reaction_people(msg, &s.my_uid, &peer_name, is_group);
+            let mut saw_self = mine_rx;
+            let mut others = Vec::new();
+            for p in people {
+                if !s.my_uid.is_empty() && p.uid == s.my_uid {
+                    saw_self = true;
+                    continue;
+                }
+                let (resolved, _) =
+                    crate::ui::common::resolve_person_identity(s, &p.uid, &p.name, &extra_map);
+                let clean = resolved.trim().to_string();
+                let label = if clean.is_empty() {
+                    t(lang, "Người dùng", "User").to_string()
+                } else {
+                    clean
+                };
+                if !others.contains(&label) {
+                    others.push(label);
+                }
+            }
+            (saw_self, format_reaction_hover_lines(&others, saw_self, lang))
+        } else {
+            (mine_rx, Vec::new())
+        };
+        (qc, mine_rx, saw_self, lines)
     };
 
     let previews = reaction_preview(msg, 3);
@@ -278,6 +347,29 @@ pub fn render_reaction_pills(
                     s.react_detail = Some(msg_idx);
                     cx.notify();
                 });
+            })
+            .when(!hover_lines.is_empty(), |el| {
+                let tip_lines = hover_lines.clone();
+                el.tooltip(move |_window, cx| {
+                    let lines = tip_lines.clone();
+                    let bg = if pal.is_dark { pal.surface2 } else { hex(0x1e293b) };
+                    let border = if pal.is_dark {
+                        pal.border_strong
+                    } else {
+                        hexa(0xffffff, 0.14)
+                    };
+                    let fg_main = if pal.is_dark { pal.text } else { hex(0xf8fafc) };
+                    let fg_muted = if pal.is_dark { pal.muted } else { hex(0xcbd5e1) };
+                    cx.new(|_| ReactionHoverTooltip {
+                        lines,
+                        has_self: hover_has_self,
+                        bg,
+                        border,
+                        fg_main,
+                        fg_muted,
+                    })
+                    .into()
+                })
             });
 
         for code in previews {
@@ -480,6 +572,56 @@ pub fn render_heart_bursts(
     Some(stage.into_any_element())
 }
 
+struct ReactionHoverTooltip {
+    lines: Vec<String>,
+    has_self: bool,
+    bg: Hsla,
+    border: Hsla,
+    fg_main: Hsla,
+    fg_muted: Hsla,
+}
+
+impl Render for ReactionHoverTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let total_lines = self.lines.len();
+        let mut box_el = div()
+            .px(px(10.0))
+            .py(px(7.0))
+            .rounded(px(9.0))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow(vec![BoxShadow {
+                color: hexa(0x000000, 0.28),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .max_w(px(240.0));
+
+        for (idx, line) in self.lines.iter().enumerate() {
+            let is_self_row = self.has_self && idx == 0;
+            let is_more_row = total_lines > 1
+                && idx + 1 == total_lines
+                && (line.starts_with("và ") || line.starts_with("and "));
+            let mut row = div()
+                .text_size(px(12.0))
+                .line_height(px(16.0))
+                .truncate()
+                .text_color(if is_more_row { self.fg_muted } else { self.fg_main });
+            if is_self_row {
+                row = row.font_weight(FontWeight::SEMIBOLD);
+            }
+            box_el = box_el.child(row.child(line.clone()));
+        }
+        box_el
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +675,63 @@ mod tests {
         assert_eq!(reaction_sprite_pos("/-heart").as_deref(), Some("30% 40%"));
         assert_eq!(reaction_sprite_pos(":party:"), None);
         assert_eq!(reaction_sprite_pos(""), None);
+    }
+
+    #[test]
+    fn hover_lines_self_plus_more_than_four_others() {
+        let others: Vec<String> = (1..=6).map(|i| format!("Bạn {i}")).collect();
+        let lines = format_reaction_hover_lines(&others, true, Lang::Vi);
+        assert_eq!(
+            lines,
+            vec![
+                "Bạn",
+                "Bạn 1",
+                "Bạn 2",
+                "Bạn 3",
+                "Bạn 4",
+                "và 2 người khác",
+            ]
+        );
+    }
+
+    #[test]
+    fn hover_lines_self_plus_exact_four_others() {
+        let others: Vec<String> = (1..=4).map(|i| format!("Người {i}")).collect();
+        let lines = format_reaction_hover_lines(&others, true, Lang::Vi);
+        assert_eq!(
+            lines,
+            vec!["Bạn", "Người 1", "Người 2", "Người 3", "Người 4"]
+        );
+    }
+
+    #[test]
+    fn hover_lines_no_self_caps_at_five_and_formats_en() {
+        let others: Vec<String> = (1..=7).map(|i| format!("User {i}")).collect();
+        let lines_vi = format_reaction_hover_lines(&others, false, Lang::Vi);
+        assert_eq!(
+            lines_vi,
+            vec![
+                "User 1",
+                "User 2",
+                "User 3",
+                "User 4",
+                "User 5",
+                "và 2 người khác",
+            ]
+        );
+        let lines_en = format_reaction_hover_lines(&others[..6], false, Lang::En);
+        assert_eq!(
+            lines_en,
+            vec![
+                "User 1",
+                "User 2",
+                "User 3",
+                "User 4",
+                "User 5",
+                "and 1 other",
+            ]
+        );
+        let lines_en_plural = format_reaction_hover_lines(&others, false, Lang::En);
+        assert_eq!(lines_en_plural.last().map(String::as_str), Some("and 2 others"));
     }
 }
