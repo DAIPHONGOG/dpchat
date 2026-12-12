@@ -5,6 +5,7 @@ pub mod bank_qr;
 pub mod call_actions;
 pub mod chat_actions;
 pub mod events;
+pub mod folder_zip;
 pub mod media_actions;
 pub mod media_cache;
 pub mod social_actions;

@@ -7821,7 +7821,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
             })
             .ok()
             .flatten()?;
-        if !row.local_path.is_empty() && Path::new(&row.local_path).is_file() {
+        let p = Path::new(&row.local_path);
+        let exists = if row.kind == "folder" {
+            p.is_dir()
+        } else {
+            p.is_file()
+        };
+        if !row.local_path.is_empty() && exists {
             Some(row)
         } else {
             None

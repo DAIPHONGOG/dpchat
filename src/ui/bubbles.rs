@@ -3881,6 +3881,7 @@ fn render_file_bubble(
     lang: Lang,
     cx: &mut App,
 ) -> AnyElement {
+    let is_folder = att.is_folder;
     let url = if att.href.trim().is_empty() {
         att.url.trim().to_string()
     } else {
@@ -3888,8 +3889,30 @@ fn render_file_bubble(
     };
     let name = m::file_name_hint("file", &att.title, &url);
     let ext = file_ext_label(&att.title, &url);
-    let badge_bg = file_ext_color(&ext);
+    let badge_bg = if is_folder {
+        hex(0xf59e0b)
+    } else {
+        file_ext_color(&ext)
+    };
     let size = fmt_size(att.size);
+    let folder_meta_prefix = if is_folder && att.file_count > 0 {
+        let count_lbl = if lang.is_en() {
+            if att.file_count == 1 {
+                "1 file".to_string()
+            } else {
+                format!("{} files", att.file_count)
+            }
+        } else {
+            format!("{} tệp", att.file_count)
+        };
+        if size.is_empty() {
+            count_lbl
+        } else {
+            format!("{count_lbl} · {size}")
+        }
+    } else {
+        size.clone()
+    };
     let savable = !url.is_empty();
 
     let (local_path, is_downloading) = {
@@ -3910,18 +3933,24 @@ fn render_file_bubble(
 
     let has_local = !local_path.is_empty();
     let status_text = if is_downloading {
-        t(lang, "Đang tải về máy…", "Downloading…").to_string()
-    } else if has_local {
-        if size.is_empty() {
-            t(lang, "Đã tải về máy — bấm để mở", "Downloaded — click to open").to_string()
+        if is_folder {
+            t(lang, "Đang tải & giải nén thư mục…", "Downloading & extracting folder…").to_string()
         } else {
-            format!(
-                "{size} · {}",
-                t(lang, "Đã tải — bấm để mở", "Downloaded — click to open")
-            )
+            t(lang, "Đang tải về máy…", "Downloading…").to_string()
+        }
+    } else if has_local {
+        let open_hint = if is_folder {
+            t(lang, "Đã có trên máy — bấm để mở thư mục", "Available locally — click to open folder")
+        } else {
+            t(lang, "Đã tải — bấm để mở", "Downloaded — click to open")
+        };
+        if folder_meta_prefix.is_empty() {
+            open_hint.to_string()
+        } else {
+            format!("{folder_meta_prefix} · {open_hint}")
         }
     } else if !savable {
-        if size.is_empty() {
+        if folder_meta_prefix.is_empty() {
             t(
                 lang,
                 "Tệp không còn tồn tại trên máy chủ",
@@ -3930,9 +3959,16 @@ fn render_file_bubble(
             .to_string()
         } else {
             format!(
-                "{size} · {}",
+                "{folder_meta_prefix} · {}",
                 t(lang, "không còn link tải", "download link expired")
             )
+        }
+    } else if is_folder {
+        let hint = t(lang, "Thư mục — bấm để mở", "Folder — click to open");
+        if folder_meta_prefix.is_empty() {
+            hint.to_string()
+        } else {
+            format!("{folder_meta_prefix} · {hint}")
         }
     } else if size.is_empty() {
         t(
@@ -3987,10 +4023,15 @@ fn render_file_bubble(
     let u_open = url.clone();
     let n_open = name.clone();
     let lp_open = local_path.clone();
-    let full_file_title = if att.title.trim().is_empty() {
+    let raw_file_title = if att.title.trim().is_empty() {
         name.clone()
     } else {
         att.title.clone()
+    };
+    let full_file_title = if is_folder {
+        crate::app::folder_zip::safe_folder_display_name(&raw_file_title)
+    } else {
+        raw_file_title
     };
     let full_title_tip = full_file_title.clone();
 
@@ -4020,30 +4061,45 @@ fn render_file_bubble(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    chat_actions::open_or_download_file(
-                        st_open.clone(),
-                        u_open.clone(),
-                        n_open.clone(),
-                        lp_open.clone(),
-                        true,
-                        cx,
-                    );
+                    if is_folder {
+                        chat_actions::open_or_download_folder(
+                            st_open.clone(),
+                            u_open.clone(),
+                            n_open.clone(),
+                            lp_open.clone(),
+                            cx,
+                        );
+                    } else {
+                        chat_actions::open_or_download_file(
+                            st_open.clone(),
+                            u_open.clone(),
+                            n_open.clone(),
+                            lp_open.clone(),
+                            true,
+                            cx,
+                        );
+                    }
                 })
         })
-        .child(
-            div()
+        .child({
+            let badge = div()
                 .size(px(38.0))
                 .rounded(px(9.0))
                 .bg(badge_bg)
                 .flex()
                 .items_center()
                 .justify_center()
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(hex(0xffffff))
-                .child(ext),
-        )
+                .flex_shrink_0();
+            if is_folder {
+                badge.child(icon(IconKind::Folder, 20.0, hex(0xffffff)))
+            } else {
+                badge
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hex(0xffffff))
+                    .child(ext)
+            }
+        })
         .child(
             div()
                 .flex_1()
@@ -4091,7 +4147,12 @@ fn render_file_bubble(
                     .cursor_pointer()
                     .hover(move |s| s.bg(pal.accent_soft))
                     .tooltip(move |window, cx| {
-                        Tooltip::new(t(lang, "Mở tệp", "Open file")).build(window, cx)
+                        Tooltip::new(if is_folder {
+                            t(lang, "Mở thư mục", "Open folder")
+                        } else {
+                            t(lang, "Mở tệp", "Open file")
+                        })
+                        .build(window, cx)
                     })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
@@ -4138,20 +4199,35 @@ fn render_file_bubble(
                 .cursor_pointer()
                 .hover(move |s| s.bg(pal.accent_soft))
                 .tooltip(move |window, cx| {
-                    Tooltip::new(t(lang, "Tải xuống", "Download")).build(window, cx)
+                    Tooltip::new(if is_folder {
+                        t(lang, "Tải & mở thư mục", "Download & open folder")
+                    } else {
+                        t(lang, "Tải xuống", "Download")
+                    })
+                    .build(window, cx)
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     if !is_downloading {
-                        chat_actions::open_or_download_file(
-                            st_dl.clone(),
-                            u_dl.clone(),
-                            n_dl.clone(),
-                            String::new(),
-                            false,
-                            cx,
-                        );
+                        if is_folder {
+                            chat_actions::open_or_download_folder(
+                                st_dl.clone(),
+                                u_dl.clone(),
+                                n_dl.clone(),
+                                String::new(),
+                                cx,
+                            );
+                        } else {
+                            chat_actions::open_or_download_file(
+                                st_dl.clone(),
+                                u_dl.clone(),
+                                n_dl.clone(),
+                                String::new(),
+                                false,
+                                cx,
+                            );
+                        }
                     }
                 })
                 .child(icon(
