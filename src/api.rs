@@ -7455,6 +7455,118 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     out
 }
 
+/// Tìm các khoảng byte `(range, sprite_pos)` của emoji/emoticon Zalo trong ô soạn tin để hiển thị
+/// trực tiếp bằng ảnh sprite Zalo (`InlineToken`) ngay trong `Textarea`:
+/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): cần ranh giới trái hợp lệ (đầu chuỗi,
+///   khoảng trắng, emoji liền trước), và đổi ngay khi
+///   (a) ngay sau nó là khoảng trắng / xuống dòng, hoặc
+///   (b) nó nằm cuối nội dung và **không còn mã nào dài hơn** bắt đầu bằng nó
+///   (`:v`, `:D`, `<3` hiện icon ngay khi gõ xong; `:)` chờ để còn gõ tiếp thành `:))`).
+///   Nhờ vậy `12:30` hay `https://zalo.me:8080` không bao giờ bị nhận nhầm.
+/// - Emoji Unicode (chọn từ Emoji Picker hoặc dán vào): khớp ngay lập tức.
+///
+/// Chi phí `O(n)` cho văn bản thường: chỉ thử khớp tại vị trí có ký tự đầu trùng với ký tự đầu của
+/// một mã trong bảng (chữ cái tiếng Việt có dấu không bao giờ rơi vào nhánh tra cứu nặng).
+pub fn find_composer_emoji_spans_with_map(
+    text: &str,
+    map: &HashMap<String, String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let mut starters: std::collections::HashSet<char> = map
+        .keys()
+        .filter_map(|k| k.trim_start().chars().next())
+        .collect();
+    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_emoji = false;
+    while i < text.len() {
+        let first_ch = text[i..].chars().next().unwrap_or(' ');
+        if first_ch.is_whitespace() || first_ch == '\u{fe0f}' || first_ch == '\u{200d}' {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        if !starters.contains(&first_ch) {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        let mut hit: Option<(usize, String)> = None;
+        let max_len = 24.min(text.len() - i);
+        for len in (1..=max_len).rev() {
+            let end_idx = i + len;
+            if !text.is_char_boundary(end_idx) {
+                continue;
+            }
+            let slice = &text[i..end_idx];
+            if slice.chars().next_back().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ ở ngay phía sau.
+            if text[end_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '\u{fe0f}' || c == '\u{200d}')
+            {
+                continue;
+            }
+            if slice.is_ascii() {
+                if !is_emoji_sep_left(text, i, prev_was_emoji) {
+                    continue;
+                }
+                let right_ok = match text[end_idx..].chars().next() {
+                    Some(c) => c.is_whitespace(),
+                    // Cuối nội dung: đổi ngay nếu không còn mã dài hơn bắt đầu bằng `slice`.
+                    None => !map
+                        .keys()
+                        .any(|k| k.trim_end().len() > slice.len() && k.starts_with(slice)),
+                };
+                if !right_ok {
+                    continue;
+                }
+                let pos = emoji_lookup(map, slice).or_else(|| {
+                    crate::emoji_shortcode::lookup_shortcode(slice)
+                        .and_then(|uni| emoji_lookup(map, &uni))
+                });
+                if let Some(pos) = pos {
+                    hit = Some((len, pos));
+                    break;
+                }
+            } else if let Some(pos) = emoji_lookup(map, slice) {
+                hit = Some((len, pos));
+                break;
+            }
+        }
+        if let Some((len, pos)) = hit {
+            out.push((i..i + len, pos));
+            i += len;
+            prev_was_emoji = true;
+        } else {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+        }
+    }
+    out
+}
+
+/// Tìm danh sách `(byte_range, sprite_pos)` cho ô soạn tin dựa trên bộ sprite Zalo đã nạp.
+pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    if EMOJI_PACK
+        .get()
+        .map(|p| p.sprite.is_empty())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Some(map) = EMOJI_MAP.get() else {
+        return Vec::new();
+    };
+    find_composer_emoji_spans_with_map(text, map)
+}
+
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {
     let res = core()
         .send_sticker(tid, sid, cid, Some(kind))
@@ -9674,5 +9786,62 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_groupable_photo(&m_e2ee_photo));
+    }
+
+    #[test]
+    fn composer_emoji_spans_inline_rules() {
+        let mut map = HashMap::new();
+        for (code, pos) in [
+            (":v", "-1px 0px"),
+            (":3", "-2px 0px"),
+            (":D", "-3px 0px"),
+            (":)", "-4px 0px"),
+            (":))", "-5px 0px"),
+            ("<3", "-6px 0px"),
+            ("/-heart", "-7px 0px"),
+            ("😄", "-3px 0px"),
+            ("❤", "-8px 0px"),
+        ] {
+            map.insert(code.to_string(), pos.to_string());
+        }
+        let spans = |t: &str| find_composer_emoji_spans_with_map(t, &map);
+
+        // Mã gõ xong và không còn mã dài hơn: đổi ngay, không cần dấu cách.
+        assert_eq!(spans(":v"), vec![(0..2, "-1px 0px".to_string())]);
+        assert_eq!(spans("haha :3"), vec![(5..7, "-2px 0px".to_string())]);
+        assert_eq!(spans("yêu <3"), vec![(5..7, "-6px 0px".to_string())]);
+        assert_eq!(spans("/-heart"), vec![(0..7, "-7px 0px".to_string())]);
+
+        // `:)` còn có thể gõ tiếp thành `:))` nên chờ dấu cách; `:))` đổi ngay.
+        assert!(spans(":)").is_empty());
+        assert_eq!(spans(":) "), vec![(0..2, "-4px 0px".to_string())]);
+        assert_eq!(spans(":))"), vec![(0..3, "-5px 0px".to_string())]);
+
+        // Có dấu cách / xuống dòng ngay sau thì đổi như thường.
+        assert_eq!(
+            spans("haha :3 :D\n"),
+            vec![
+                (5..7, "-2px 0px".to_string()),
+                (8..10, "-3px 0px".to_string()),
+            ]
+        );
+
+        // Không bao giờ nhận nhầm giờ giấc, URL, từ dính liền hay mã nằm giữa chữ.
+        assert!(spans("12:30 ").is_empty());
+        assert!(spans("https://zalo.me:3 ").is_empty());
+        assert!(spans("ok:v").is_empty());
+        assert!(spans(":vui").is_empty());
+
+        // Emoji Unicode khớp ngay và ôm trọn Variation Selector-16.
+        assert_eq!(
+            spans("ok 😄"),
+            vec![(3.."ok 😄".len(), "-3px 0px".to_string())]
+        );
+        let heart = "❤️";
+        assert_eq!(spans(heart), vec![(0..heart.len(), "-8px 0px".to_string())]);
+
+        // Văn bản tiếng Việt dài không chứa emoji không được quét nặng và không có kết quả giả.
+        let vi = "Tiếng Việt có dấu đầy đủ, không có emoji nào cả. ".repeat(400);
+        assert!(spans(&vi).is_empty());
     }
 }
