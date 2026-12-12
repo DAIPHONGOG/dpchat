@@ -270,13 +270,14 @@ impl SendCardModalView {
 
 impl Render for SendCardModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, friends, labels) = {
+        let (open, lang, theme, friends, friends_loading, labels) = {
             let s = self.store.read(cx);
             (
                 s.send_card_open,
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.friends.clone(),
+                s.friends_loading,
                 s.conv_labels.clone(),
             )
         };
@@ -372,17 +373,18 @@ impl Render for SendCardModalView {
             .flex()
             .flex_col();
         if rows.is_empty() {
+            let empty_msg = if friends.is_empty() && friends_loading {
+                t(lang, "Đang tải danh sách bạn bè…", "Loading contacts…")
+            } else {
+                t(lang, "Không tìm thấy người phù hợp.", "No matching contacts.")
+            };
             list = list.child(
                 div()
                     .py(px(28.0))
                     .text_center()
                     .text_size(px(12.5))
                     .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Không tìm thấy người phù hợp.",
-                        "No matching contacts.",
-                    )),
+                    .child(empty_msg),
             );
         } else {
             let mut last_letter: Option<char> = None;

@@ -2767,14 +2767,19 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
 
 /// Mở hộp thoại "Gửi danh thiếp" cho hội thoại đang mở.
 pub fn open_send_card(store: Entity<AppStore>, cx: &mut App) {
-    store.update(cx, |s, cx| {
+    let need_load_friends = store.update(cx, |s, cx| {
         if !s.logged_in || s.active.is_none() || s.is_active_group_send_locked() {
-            return;
+            return false;
         }
         s.close_popovers();
         s.send_card_open = true;
+        let empty = s.friends.is_empty() && !s.friends_loading;
         cx.notify();
+        empty
     });
+    if need_load_friends {
+        crate::app::social_actions::load_contacts_now(store, cx);
+    }
 }
 
 /// Gửi danh thiếp của `contact_uid` vào hội thoại đang mở (tuỳ chọn kèm `phone`, chạy nền, báo kết quả bằng toast).
