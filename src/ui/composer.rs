@@ -53,49 +53,6 @@ const QUICK_SYMBOLS: &[&str] = &[
     "•", "➤", "✔", "✘", "★", "⚡", "◆", "→", "⇒", "✦", "⚠", "❖",
 ];
 
-/// Gợi ý nhanh các mã `:shortcode:` phổ biến nhất (bổ sung khi `emoji_entries` chưa nạp).
-const BUILTIN_SHORTCODE_SUGGESTIONS: &[(&str, &str)] = &[
-    (":grinning:", "😀"),
-    (":joy:", "😂"),
-    (":smile:", "😄"),
-    (":wink:", "😉"),
-    (":heart_eyes:", "😍"),
-    (":kissing_heart:", "😘"),
-    (":sob:", "😭"),
-    (":cry:", "😢"),
-    (":sunglasses:", "😎"),
-    (":thinking:", "🤔"),
-    (":angry:", "😡"),
-    (":heart:", "❤️"),
-    (":fire:", "🔥"),
-    (":thumbsup:", "👍"),
-    (":ok_hand:", "👌"),
-    (":pray:", "🙏"),
-    (":clap:", "👏"),
-    (":wave:", "👋"),
-    (":coffee:", "☕"),
-    (":beer:", "🍺"),
-    (":cake:", "🎂"),
-    (":gift:", "🎁"),
-    (":sparkles:", "✨"),
-    (":100:", "💯"),
-    (":tada:", "🎉"),
-    (":check:", "✅"),
-    (":rocket:", "🚀"),
-    (":star:", "⭐"),
-    (":))", "😂"),
-    (":)", "🙂"),
-    (":(", "🙁"),
-    (":((", "😭"),
-    (":D", "😄"),
-    (":o", "😮"),
-    (":P", "😛"),
-    (":*", "😘"),
-    (":$", "😳"),
-    (":-h", "😡"),
-    (":handclap", "👏"),
-    (":-bye", "👋"),
-];
 
 /// Trích đoạn `@query` ở cuối `draft` nếu người dùng đang gõ mention trong nhóm.
 /// Trả `(byte_index_of_at, query)`.
@@ -179,6 +136,68 @@ fn is_suggest_stopword(ascii_word: &str) -> bool {
     )
 }
 
+/// Quy tắc emoji -> từ khoá tìm sticker gợi ý.
+const STICKER_EMOJI_RULES: &[(&[char], &str)] = &[
+    (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😊', '😜', '🤪', '😝', '😛', '😹'], "cười"),
+    (&['😭', '😢', '🙁', '😞', '😔', '😥', '😓', '😣', '😖', '😫', '😩', '😿', '🥺'], "buồn"),
+    (&['❤', '😍', '🥰', '💖', '💕', '💗', '💘', '💝', '💓', '💞', '🫶', '♥', '😻'], "yêu"),
+    (&['😘', '😗', '😙', '😚', '💋'], "hôn"),
+    (&['🤗', '🫂'], "ôm"),
+    (&['💔'], "thất tình"),
+    (&['😡', '😠', '🤬', '😤', '👿', '💢'], "giận"),
+    (&['😴', '😪', '🥱', '💤'], "ngủ"),
+    (&['👍', '👌', '👏', '🔥', '💯', '⭐', '🌟', '✨', '🏆', '🥇', '🙌'], "tuyệt vời"),
+    (&['🙏', '🙇', '🫡'], "cảm ơn"),
+    (&['👋'], "tạm biệt"),
+    (&['🎂', '🎉', '🎊', '🎁', '🥳', '🎈', '🥂'], "chúc mừng"),
+    (&['🍺', '🍻', '🍷', '🥃', '🍹'], "nhậu"),
+    (&['☕', '🧋', '🍵'], "cà phê"),
+    (&['🍜', '🍕', '🍔', '🍗', '😋', '🤤', '🍰', '🍱', '🍣', '🍲', '🍛'], "ăn"),
+    (&['🤔', '🧐', '❓', '❔', '🤷'], "hỏi"),
+    (&['😱', '😨', '😰', '😳', '😮', '😲', '🤯'], "bất ngờ"),
+    (&['😅', '😬', '🤭', '🙄', '😒', '😕', '🤐', '😶', '😐', '😑', '🫠'], "ngại"),
+    (&['💪', '✊', '👊', '🤝', '✌', '⚡'], "cố lên"),
+    (&['🤑', '💰', '💸', '💵', '💳', '🧧'], "tiền"),
+    (&['🌹', '🥀', '💐', '🌸', '🌺', '🌻', '🌷'], "hoa"),
+    (&['😎', '😏', '😉', '🤠', '🕶'], "ngầu"),
+    (&['💩', '🤡', '💀', '🤦', '🙅'], "bó tay"),
+    (&['🤒', '🤕', '🤢', '🤮', '🤧', '😷'], "ốm"),
+    (&['🐱', '🐈', '😺', '😸', '🙀'], "mèo"),
+    (&['🐶', '🐕', '🐩'], "chó"),
+    (&['🌧', '⛈', '☀', '❄', '🌈', '☔'], "thời tiết"),
+    (&['💻', '📊', '📝', '⏰', '📅'], "làm việc"),
+    (&['🚗', '✈', '🏖', '🏝', '🧳'], "đi chơi"),
+    (&['🤫', '🤐'], "bí mật"),
+    (&['👻', '😈'], "ma"),
+    (&['📞', '📱', '☎'], "gọi điện"),
+];
+
+/// Từ khoá sticker cho một ký tự emoji (nếu thuộc nhóm có gợi ý).
+fn sticker_keyword_for_emoji(ch: char) -> Option<&'static str> {
+    STICKER_EMOJI_RULES
+        .iter()
+        .find(|(chars, _)| chars.contains(&ch))
+        .map(|(_, kw)| *kw)
+}
+
+/// Từ khoá sticker cho một emoticon ASCII kiểu Zalo (`:D`, `:))`, `<3`, `:v`, `:3`…) đứng cuối nháp.
+/// Nháp giữ nguyên chuỗi ASCII (icon chỉ được vẽ inline), nên cần tự quy đổi để vẫn gợi ý sticker.
+fn sticker_keyword_for_ascii_emoticon(token: &str) -> Option<String> {
+    if token.is_empty() || token.len() > 12 || !token.is_ascii() {
+        return None;
+    }
+    match token {
+        // Mã bản địa Zalo không có emoji Unicode tương đương.
+        ":v" => return Some("cười".to_string()),
+        ":3" => return Some("yêu".to_string()),
+        _ => {}
+    }
+    let uni = emoji_shortcode::lookup_shortcode(token)?;
+    uni.chars()
+        .find_map(sticker_keyword_for_emoji)
+        .map(str::to_string)
+}
+
 /// Nhận diện từ khoá hoặc biểu tượng emoji ở **đuôi câu (cửa sổ từ/cụm từ mới nhất)**
 /// để gợi ý sticker động từ kho diễn giải Zalo (`/api/message/sticker/search`).
 ///
@@ -186,6 +205,14 @@ fn is_suggest_stopword(ascii_word: &str) -> bool {
 /// - Không còn giới hạn 36 ký tự cả câu; hỗ trợ đầy đủ tiếng Việt có dấu, không dấu, teencode và emoji.
 pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
     let raw = draft.trim();
+    // Emoticon ASCII ở cuối nháp (`:D`, `:))`, `<3`, `/-heart`, `:v`…): gợi ý sticker theo cảm xúc đó.
+    if !raw.contains("http://") && !raw.contains("https://") {
+        if let Some(tok) = raw.split_whitespace().next_back() {
+            if let Some(kw) = sticker_keyword_for_ascii_emoticon(tok) {
+                return Some(kw);
+            }
+        }
+    }
     if raw.is_empty()
         || raw.starts_with('/')
         || raw.contains("http://")
@@ -198,48 +225,12 @@ pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
 
     // 1) Ưu tiên cao nhất: Emoji ngay cuối chuỗi (chọn từ Emoji Picker hoặc gõ nhanh `:D`, `:)`, `/-heart`…).
     // Dừng ngay khi gặp chữ/số bình thường để emoji cũ đầu câu KHÔNG chặn cụm từ mới gõ phía sau.
-    const EMOJI_RULES: &[(&[char], &str)] = &[
-        (&['😂', '🤣', '😄', '😆', '😁', '😀', '🙂', '😊', '😜', '🤪', '😝', '😛', '😹'], "cười"),
-        (&['😭', '😢', '🙁', '😞', '😔', '😥', '😓', '😣', '😖', '😫', '😩', '😿', '🥺'], "buồn"),
-        (&['❤', '😍', '🥰', '💖', '💕', '💗', '💘', '💝', '💓', '💞', '🫶', '♥', '😻'], "yêu"),
-        (&['😘', '😗', '😙', '😚', '💋'], "hôn"),
-        (&['🤗', '🫂'], "ôm"),
-        (&['💔'], "thất tình"),
-        (&['😡', '😠', '🤬', '😤', '👿', '💢'], "giận"),
-        (&['😴', '😪', '🥱', '💤'], "ngủ"),
-        (&['👍', '👌', '👏', '🔥', '💯', '⭐', '🌟', '✨', '🏆', '🥇', '🙌'], "tuyệt vời"),
-        (&['🙏', '🙇', '🫡'], "cảm ơn"),
-        (&['👋'], "tạm biệt"),
-        (&['🎂', '🎉', '🎊', '🎁', '🥳', '🎈', '🥂'], "chúc mừng"),
-        (&['🍺', '🍻', '🍷', '🥃', '🍹'], "nhậu"),
-        (&['☕', '🧋', '🍵'], "cà phê"),
-        (&['🍜', '🍕', '🍔', '🍗', '😋', '🤤', '🍰', '🍱', '🍣', '🍲', '🍛'], "ăn"),
-        (&['🤔', '🧐', '❓', '❔', '🤷'], "hỏi"),
-        (&['😱', '😨', '😰', '😳', '😮', '😲', '🤯'], "bất ngờ"),
-        (&['😅', '😬', '🤭', '🙄', '😒', '😕', '🤐', '😶', '😐', '😑', '🫠'], "ngại"),
-        (&['💪', '✊', '👊', '🤝', '✌', '⚡'], "cố lên"),
-        (&['🤑', '💰', '💸', '💵', '💳', '🧧'], "tiền"),
-        (&['🌹', '🥀', '💐', '🌸', '🌺', '🌻', '🌷'], "hoa"),
-        (&['😎', '😏', '😉', '🤠', '🕶'], "ngầu"),
-        (&['💩', '🤡', '💀', '🤦', '🙅'], "bó tay"),
-        (&['🤒', '🤕', '🤢', '🤮', '🤧', '😷'], "ốm"),
-        (&['🐱', '🐈', '😺', '😸', '🙀'], "mèo"),
-        (&['🐶', '🐕', '🐩'], "chó"),
-        (&['🌧', '⛈', '☀', '❄', '🌈', '☔'], "thời tiết"),
-        (&['💻', '📊', '📝', '⏰', '📅'], "làm việc"),
-        (&['🚗', '✈', '🏖', '🏝', '🧳'], "đi chơi"),
-        (&['🤫', '🤐'], "bí mật"),
-        (&['👻', '😈'], "ma"),
-        (&['📞', '📱', '☎'], "gọi điện"),
-    ];
     for ch in raw.chars().rev() {
         if ch == '\u{fe0f}' || ch == '\u{200d}' || ch.is_whitespace() {
             continue;
         }
-        for &(chars, kw) in EMOJI_RULES {
-            if chars.contains(&ch) {
-                return Some(kw.to_string());
-            }
+        if let Some(kw) = sticker_keyword_for_emoji(ch) {
+            return Some(kw.to_string());
         }
         // Ký tự cuối không phải emoji -> dừng kiểm tra emoji để xét cụm chữ mới gõ ở cuối câu.
         break;
@@ -472,75 +463,6 @@ pub fn sticker_suggest_keyword(draft: &str) -> Option<String> {
     None
 }
 
-/// Một mục gợi ý shortcode emoji: `(code, unicode_insert, optional_sprite_pos)`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ShortcodeSuggestItem {
-    code: String,
-    insert: String,
-    sprite_pos: String,
-}
-
-fn compute_emoji_suggestions(
-    draft: &str,
-    entries: &[api::EmojiEntry],
-) -> (Option<usize>, Vec<ShortcodeSuggestItem>) {
-    let Some((colon_idx, partial)) = trailing_shortcode_query(draft) else {
-        return (None, Vec::new());
-    };
-    let q = partial.to_ascii_lowercase();
-    let full_prefix = format!(":{q}");
-    let mut out: Vec<ShortcodeSuggestItem> = Vec::new();
-    let mut seen_insert = std::collections::HashSet::<String>::new();
-
-    // 1) Ưu tiên bảng sprite Zalo đã tải (`:colon:` hoặc emoticon `:...`).
-    if !entries.is_empty() {
-        for (_idx, code, pos) in api::zalo_emoji_rows(entries) {
-            if out.len() >= 8 {
-                break;
-            }
-            let low = code.to_ascii_lowercase();
-            if !low.starts_with(':') {
-                continue;
-            }
-            if low.starts_with(&full_prefix) || low[1..].contains(&q) {
-                let ins = emoji_shortcode::resolve_picker_insert(&code, &pos);
-                if seen_insert.insert(ins.clone()) {
-                    out.push(ShortcodeSuggestItem {
-                        code,
-                        insert: ins,
-                        sprite_pos: pos,
-                    });
-                }
-            }
-        }
-    }
-
-    // 2) Bổ sung danh sách shortcode dựng sẵn (luôn ưu tiên tra sprite Zalo theo cả `code` lẫn `uni`).
-    for &(code, uni) in BUILTIN_SHORTCODE_SUGGESTIONS {
-        if out.len() >= 8 {
-            break;
-        }
-        let low = code.to_ascii_lowercase();
-        if low.starts_with(&full_prefix) || (low.len() > 1 && low[1..].contains(&q)) {
-            if seen_insert.insert(uni.to_string()) {
-                let sprite_pos = api::emoji_pos(code)
-                    .or_else(|| api::emoji_pos(uni))
-                    .unwrap_or_default();
-                out.push(ShortcodeSuggestItem {
-                    code: code.to_string(),
-                    insert: uni.to_string(),
-                    sprite_pos,
-                });
-            }
-        }
-    }
-
-    if out.is_empty() {
-        (None, out)
-    } else {
-        (Some(colon_idx), out)
-    }
-}
 
 fn move_cursor_to_end(
     state: &mut TextareaState,
@@ -796,8 +718,6 @@ pub struct ComposerView {
     draft_input: Entity<TextareaState>,
     dismissed_picker_tab: Option<(usize, Instant)>,
     show_symbols: bool,
-    emoji_suggest_start: Option<usize>,
-    emoji_suggestions: Vec<ShortcodeSuggestItem>,
     suggested_stickers: Vec<api::StickerHit>,
     suggest_kw_last: Option<String>,
     suggest_dismissed_kw: Option<String>,
@@ -805,6 +725,8 @@ pub struct ComposerView {
     last_typing_ping: Option<Instant>,
     last_send_on_enter: bool,
     last_placeholder_key: (bool, bool),
+    /// Đã đồng bộ token emoji sau khi bộ sprite Zalo nạp xong (nháp khôi phục lúc khởi động).
+    emoji_tokens_synced: bool,
     suppress_change: bool,
     mention_sel_idx: usize,
     mention_last_query: String,
@@ -856,7 +778,7 @@ impl ComposerView {
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
                     // Chỉ gọi `cx.notify()` trên `AppStore` toàn cục khi hội thoại vừa có nháp mới / vừa xoá hết nháp
                     // / vừa đổi vị trí lên đầu sidebar để giữ tốc độ gõ 120Hz.
-                    let (picker_open, pick_tab, emo_sugg) = store_in.update(cx, |s, cx| {
+                    let (picker_open, pick_tab) = store_in.update(cx, |s, cx| {
                         let prev = std::mem::replace(&mut s.draft, val.clone());
                         s.composer_fmt.sync_text_edit(&prev, &s.draft);
                         if s.composer_fmt_open || s.composer_fmt.has_any() {
@@ -867,12 +789,7 @@ impl ComposerView {
                         if s.sync_active_draft(chat_actions::now_ms()) {
                             cx.notify();
                         }
-                        let emo_sugg = if val.contains(':') {
-                            compute_emoji_suggestions(&val, &s.emoji_entries)
-                        } else {
-                            (None, Vec::new())
-                        };
-                        (s.sticker_open, s.pick_tab, emo_sugg)
+                        (s.sticker_open, s.pick_tab)
                     });
                     sync_editor_decorations(&store_in, &input, cx);
 
@@ -887,11 +804,6 @@ impl ComposerView {
                             chat_actions::typing_ping(store_in.clone(), cx);
                         }
                     }
-
-                    // Cập nhật gợi ý `:shortcode:` emoji (0 clone `emoji_entries`).
-                    let (start, items) = emo_sugg;
-                    this.emoji_suggest_start = start;
-                    this.emoji_suggestions = items;
 
                     // Gợi ý sticker tự động theo cụm từ mới / emoji (vẫn bật khi đang mở tab Emoji!).
                     this.refresh_sticker_suggestions(&val, picker_open && pick_tab != 1, cx);
@@ -979,8 +891,6 @@ impl ComposerView {
                     if !next.is_empty() {
                         sync_editor_decorations(store, &this.draft_input, cx);
                     }
-                    this.emoji_suggest_start = None;
-                    this.emoji_suggestions.clear();
                     this.suggested_stickers.clear();
                     this.suggest_kw_last = None;
                     cx.notify();
@@ -999,8 +909,6 @@ impl ComposerView {
             draft_input,
             dismissed_picker_tab: None,
             show_symbols: false,
-            emoji_suggest_start: None,
-            emoji_suggestions: Vec::new(),
             suggested_stickers: Vec::new(),
             suggest_kw_last: None,
             suggest_dismissed_kw: None,
@@ -1008,6 +916,7 @@ impl ComposerView {
             last_typing_ping: None,
             last_send_on_enter: send_on_enter,
             last_placeholder_key: (fmt_open, lang.is_en()),
+            emoji_tokens_synced: false,
             suppress_change: false,
             mention_sel_idx: 0,
             mention_last_query: String::new(),
@@ -1172,8 +1081,6 @@ impl ComposerView {
             s.focus(window, cx);
         });
         self.suppress_change = false;
-        self.emoji_suggest_start = None;
-        self.emoji_suggestions.clear();
         self.store.update(cx, |s, cx| {
             let prev = std::mem::replace(&mut s.draft, next);
             s.composer_fmt.sync_text_edit(&prev, &s.draft);
@@ -1304,13 +1211,6 @@ impl ComposerView {
                     s.sticker_open = false;
                     cx.notify();
                 });
-                cx.stop_propagation();
-                return;
-            }
-            if !self.emoji_suggestions.is_empty() {
-                self.emoji_suggest_start = None;
-                self.emoji_suggestions.clear();
-                cx.notify();
                 cx.stop_propagation();
                 return;
             }
@@ -1774,81 +1674,6 @@ impl ComposerView {
         }
 
         list.into_any_element()
-    }
-
-    fn render_shortcode_bar(
-        &self,
-        draft: &str,
-        start_idx: usize,
-        pal: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let prefix = if start_idx <= draft.len() && draft.is_char_boundary(start_idx) {
-            draft[..start_idx].to_string()
-        } else {
-            String::new()
-        };
-
-        let mut row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(4.0))
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(10.0))
-            .bg(pal.panel2)
-            .border_1()
-            .border_color(pal.border);
-
-        for (idx, item) in self.emoji_suggestions.iter().enumerate() {
-            let next_draft = format!("{prefix}{} ", item.insert);
-            let glyph: AnyElement = if !item.sprite_pos.is_empty() {
-                if let Some(cell) = request_emoji_for_store(&self.store, &item.sprite_pos, cx) {
-                    img(ImageSource::Render(cell))
-                        .size(px(18.0))
-                        .object_fit(ObjectFit::Contain)
-                        .into_any_element()
-                } else {
-                    div()
-                        .size(px(16.0))
-                        .rounded_full()
-                        .bg(hexa(0x94a3b8, if pal.is_dark { 0.12 } else { 0.14 }))
-                        .into_any_element()
-                }
-            } else {
-                div().text_size(px(15.0)).child(item.insert.clone()).into_any_element()
-            };
-
-            row = row.child(
-                div()
-                    .id(SharedString::from(format!("sc-emo-{idx}")))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface2)
-                    .border_1()
-                    .border_color(pal.border)
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.accent_soft).border_color(pal.accent))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.set_draft_and_focus(next_draft.clone(), window, cx);
-                    }))
-                    .child(glyph)
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.text2)
-                            .child(item.code.clone()),
-                    ),
-            );
-        }
-
-        row.into_any_element()
     }
 
     fn render_sticker_suggest_bar(
@@ -2562,6 +2387,11 @@ impl ComposerView {
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_textarea_settings(window, cx);
+        // Bộ sprite Zalo nạp trễ hơn nháp khôi phục: dựng lại token emoji đúng một lần khi sprite sẵn sàng.
+        if !self.emoji_tokens_synced && api::emoji_pos(":D").is_some() {
+            self.emoji_tokens_synced = true;
+            sync_composer_emoji_tokens(&self.draft_input, cx);
+        }
 
         let (
             lang,
@@ -2730,13 +2560,6 @@ impl Render for ComposerView {
                 pal,
                 cx,
             ));
-        }
-
-        // Gợi ý :shortcode: emoji khi đang gõ.
-        if let Some(start_idx) = self.emoji_suggest_start {
-            if !self.emoji_suggestions.is_empty() {
-                root = root.child(self.render_shortcode_bar(&draft, start_idx, pal, cx));
-            }
         }
 
         // Gợi ý sticker dạng thẻ nổi overlay (hiện cả khi đang mở Emoji Picker để bổ sung ngay khi chọn emoji!).
@@ -3080,9 +2903,17 @@ mod tests {
     }
 
     #[test]
-    fn builtin_emoji_suggestions_match_partial_shortcodes() {
-        let (start, items) = compute_emoji_suggestions("Chào :fir", &[]);
-        assert_eq!(start, Some(6));
-        assert!(items.iter().any(|it| it.code == ":fire:" && it.insert == "🔥"));
+    fn sticker_suggest_keyword_handles_ascii_emoticons_kept_in_draft() {
+        // Emoticon ASCII giữ nguyên trong nháp (icon chỉ vẽ inline) vẫn phải gợi ý sticker.
+        assert_eq!(sticker_suggest_keyword("haha :D").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("buồn quá :(").as_deref(), Some("buồn"));
+        assert_eq!(sticker_suggest_keyword("yêu <3").as_deref(), Some("yêu"));
+        assert_eq!(sticker_suggest_keyword("/-heart").as_deref(), Some("yêu"));
+        assert_eq!(sticker_suggest_keyword("ok :v").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword(":3").as_deref(), Some("yêu"));
+        // Không nhận nhầm giờ giấc / URL thành emoticon.
+        assert_eq!(sticker_keyword_for_ascii_emoticon("12:30"), None);
+        assert_eq!(sticker_suggest_keyword("https://zalo.me:3"), None);
     }
+
 }

@@ -7443,10 +7443,16 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
 
 /// Tìm các khoảng byte `(range, sprite_pos)` của emoji/emoticon Zalo trong ô soạn tin để hiển thị
 /// trực tiếp bằng ảnh sprite Zalo (`InlineToken`) ngay trong `Textarea`:
-/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): CHỈ khớp khi có ranh giới trái hợp lệ
-///   và ngay sau nó là khoảng trắng (`' '`, `'\n'`, `'\t'`), giúp người dùng gõ tự nhiên và thấy
-///   icon Zalo ngay sau khi bấm dấu cách (không cắt ngang khi đang gõ `:)` → `:))` hay `12:30`).
+/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): cần ranh giới trái hợp lệ (đầu chuỗi,
+///   khoảng trắng, emoji liền trước), và đổi ngay khi
+///   (a) ngay sau nó là khoảng trắng / xuống dòng, hoặc
+///   (b) nó nằm cuối nội dung và **không còn mã nào dài hơn** bắt đầu bằng nó
+///   (`:v`, `:D`, `<3` hiện icon ngay khi gõ xong; `:)` chờ để còn gõ tiếp thành `:))`).
+///   Nhờ vậy `12:30` hay `https://zalo.me:8080` không bao giờ bị nhận nhầm.
 /// - Emoji Unicode (chọn từ Emoji Picker hoặc dán vào): khớp ngay lập tức.
+///
+/// Chi phí `O(n)` cho văn bản thường: chỉ thử khớp tại vị trí có ký tự đầu trùng với ký tự đầu của
+/// một mã trong bảng (chữ cái tiếng Việt có dấu không bao giờ rơi vào nhánh tra cứu nặng).
 pub fn find_composer_emoji_spans_with_map(
     text: &str,
     map: &HashMap<String, String>,
@@ -7454,12 +7460,22 @@ pub fn find_composer_emoji_spans_with_map(
     if text.is_empty() || map.is_empty() {
         return Vec::new();
     }
+    let mut starters: std::collections::HashSet<char> = map
+        .keys()
+        .filter_map(|k| k.trim_start().chars().next())
+        .collect();
+    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut prev_was_emoji = false;
     while i < text.len() {
         let first_ch = text[i..].chars().next().unwrap_or(' ');
         if first_ch.is_whitespace() || first_ch == '\u{fe0f}' || first_ch == '\u{200d}' {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        if !starters.contains(&first_ch) {
             i += first_ch.len_utf8();
             prev_was_emoji = false;
             continue;
@@ -7484,11 +7500,17 @@ pub fn find_composer_emoji_spans_with_map(
                 continue;
             }
             if slice.is_ascii() {
-                let right_is_ws = text[end_idx..]
-                    .chars()
-                    .next()
-                    .is_some_and(char::is_whitespace);
-                if !right_is_ws || !is_emoji_sep_left(text, i, prev_was_emoji) {
+                if !is_emoji_sep_left(text, i, prev_was_emoji) {
+                    continue;
+                }
+                let right_ok = match text[end_idx..].chars().next() {
+                    Some(c) => c.is_whitespace(),
+                    // Cuối nội dung: đổi ngay nếu không còn mã dài hơn bắt đầu bằng `slice`.
+                    None => !map
+                        .keys()
+                        .any(|k| k.trim_end().len() > slice.len() && k.starts_with(slice)),
+                };
+                if !right_ok {
                     continue;
                 }
                 let pos = emoji_lookup(map, slice).or_else(|| {
@@ -9753,45 +9775,59 @@ mod tests {
     }
 
     #[test]
-    fn find_composer_emoji_spans_converts_ascii_only_after_whitespace_and_unicode_immediately() {
+    fn composer_emoji_spans_inline_rules() {
         let mut map = HashMap::new();
-        map.insert(":v".to_string(), "-100px -0px".to_string());
-        map.insert(":3".to_string(), "-200px -0px".to_string());
-        map.insert(":D".to_string(), "-300px -0px".to_string());
-        map.insert("😄".to_string(), "-300px -0px".to_string());
-        map.insert("❤".to_string(), "-400px -0px".to_string());
+        for (code, pos) in [
+            (":v", "-1px 0px"),
+            (":3", "-2px 0px"),
+            (":D", "-3px 0px"),
+            (":)", "-4px 0px"),
+            (":))", "-5px 0px"),
+            ("<3", "-6px 0px"),
+            ("/-heart", "-7px 0px"),
+            ("😄", "-3px 0px"),
+            ("❤", "-8px 0px"),
+        ] {
+            map.insert(code.to_string(), pos.to_string());
+        }
+        let spans = |t: &str| find_composer_emoji_spans_with_map(t, &map);
 
-        // Chưa bấm space sau mã ASCII → chưa biến thành token.
-        assert!(find_composer_emoji_spans_with_map(":v", &map).is_empty());
-        assert!(find_composer_emoji_spans_with_map("haha :3", &map).is_empty());
+        // Mã gõ xong và không còn mã dài hơn: đổi ngay, không cần dấu cách.
+        assert_eq!(spans(":v"), vec![(0..2, "-1px 0px".to_string())]);
+        assert_eq!(spans("haha :3"), vec![(5..7, "-2px 0px".to_string())]);
+        assert_eq!(spans("yêu <3"), vec![(5..7, "-6px 0px".to_string())]);
+        assert_eq!(spans("/-heart"), vec![(0..7, "-7px 0px".to_string())]);
 
-        // Bấm space (hoặc xuống dòng) sau mã ASCII → biến thành token sprite Zalo ngay.
+        // `:)` còn có thể gõ tiếp thành `:))` nên chờ dấu cách; `:))` đổi ngay.
+        assert!(spans(":)").is_empty());
+        assert_eq!(spans(":) "), vec![(0..2, "-4px 0px".to_string())]);
+        assert_eq!(spans(":))"), vec![(0..3, "-5px 0px".to_string())]);
+
+        // Có dấu cách / xuống dòng ngay sau thì đổi như thường.
         assert_eq!(
-            find_composer_emoji_spans_with_map(":v ", &map),
-            vec![(0..2, "-100px -0px".to_string())]
-        );
-        assert_eq!(
-            find_composer_emoji_spans_with_map("haha :3 :D\n", &map),
+            spans("haha :3 :D\n"),
             vec![
-                (5..7, "-200px -0px".to_string()),
-                (8..10, "-300px -0px".to_string()),
+                (5..7, "-2px 0px".to_string()),
+                (8..10, "-3px 0px".to_string()),
             ]
         );
 
-        // Giờ giấc và URL không bao giờ bị nhận nhầm.
-        assert!(find_composer_emoji_spans_with_map("12:30 ", &map).is_empty());
-        assert!(find_composer_emoji_spans_with_map("https://zalo.me:3 ", &map).is_empty());
+        // Không bao giờ nhận nhầm giờ giấc, URL, từ dính liền hay mã nằm giữa chữ.
+        assert!(spans("12:30 ").is_empty());
+        assert!(spans("https://zalo.me:3 ").is_empty());
+        assert!(spans("ok:v").is_empty());
+        assert!(spans(":vui").is_empty());
 
-        // Emoji Unicode (từ Emoji Picker hoặc dán vào) khớp ngay không cần space,
-        // và ôm trọn Variation Selector-16 (`❤️` = `❤` + `\u{fe0f}`) để không cắt đôi grapheme.
+        // Emoji Unicode khớp ngay và ôm trọn Variation Selector-16.
         assert_eq!(
-            find_composer_emoji_spans_with_map("ok 😄", &map),
-            vec![(3.."ok 😄".len(), "-300px -0px".to_string())]
+            spans("ok 😄"),
+            vec![(3.."ok 😄".len(), "-3px 0px".to_string())]
         );
         let heart = "❤️";
-        assert_eq!(
-            find_composer_emoji_spans_with_map(heart, &map),
-            vec![(0..heart.len(), "-400px -0px".to_string())]
-        );
+        assert_eq!(spans(heart), vec![(0..heart.len(), "-8px 0px".to_string())]);
+
+        // Văn bản tiếng Việt dài không chứa emoji không được quét nặng và không có kết quả giả.
+        let vi = "Tiếng Việt có dấu đầy đủ, không có emoji nào cả. ".repeat(400);
+        assert!(spans(&vi).is_empty());
     }
 }
