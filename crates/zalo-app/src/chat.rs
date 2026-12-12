@@ -8183,14 +8183,23 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
         "share.file" | "1" if !sfield(&["href", "url"]).is_empty() && kind == "share.file" => {
             let title = sfield(&["title", "fileName"]);
             let ext = title.rsplit('.').next().unwrap_or("").to_string();
-            let info = json!({
+            let f_type = pnum("fType").max(1);
+            let mut info = json!({
                 "url": clean_url(&sfield(&["href", "url"])),
                 "fileName": title,
                 "extension": if pstr("fileExt").is_empty() { ext } else { pstr("fileExt") },
                 "checksum": pstr("checksum"),
                 "size": pnum("fileSize").max(pnum("size")),
-                "fType": 1,
+                "fType": f_type,
             });
+            let fdata = pstr("fdata");
+            if !fdata.is_empty() {
+                info["fdata"] = json!(fdata);
+            }
+            let file_count = pnum("fileCount");
+            if file_count > 0 {
+                info["fileCount"] = json!(file_count);
+            }
             ("1", 1, info)
         }
         "chat.video.msg" | "5" => {

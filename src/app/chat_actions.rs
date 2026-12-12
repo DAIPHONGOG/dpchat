@@ -2748,17 +2748,12 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     let lang = store.read(cx).lang();
-    let title = i18n::t(
-        lang,
-        "Chọn tệp để gửi (tối đa 5)",
-        "Choose files to send (up to 5)",
-    )
-    .to_string();
+    let title = i18n::t(lang, "Chọn tệp để gửi", "Choose files to send").to_string();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut paths = spawn_bg(async move { pick_files_native(&title, false, true).await })
             .await
             .unwrap_or_default();
-        paths.truncate(5);
+        paths.truncate(50);
         if !paths.is_empty() {
             cx.update(|cx| send_files_now(store, paths, cx));
         }
@@ -2766,11 +2761,19 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Chọn một thư mục, nén thành `Tên.zip` ở nền rồi gửi như một tệp (Zalo PC gửi thư mục dạng một mục).
+/// Chọn một thư mục, nén ở nền rồi gửi đúng chuẩn tin nhắn thư mục Zalo PC (`fType = 2`, `fdata`),
+/// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
 pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
-    if store.read(cx).is_active_group_send_locked() {
+    let (sess_gen, tid_opt) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return;
+        }
+        (s.session_gen, s.active.clone())
+    };
+    let Some(tid) = tid_opt else {
         return;
-    }
+    };
     let lang = store.read(cx).lang();
     let title = i18n::t(lang, "Chọn thư mục để gửi", "Choose a folder to send").to_string();
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -2781,18 +2784,27 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         let Some(dir) = picked else {
             return;
         };
+        let folder_label = Path::new(&dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         cx.update(|cx| {
             store.update(cx, |s, cx| {
-                let msg = i18n::t(s.lang(), "Đang nén thư mục…", "Compressing folder…");
+                let msg = if s.lang().is_en() {
+                    format!("Preparing folder {folder_label}…")
+                } else {
+                    format!("Đang chuẩn bị thư mục {folder_label}…")
+                };
                 s.show_toast(msg, false, cx);
             });
         });
         let out_root = api::paste_dir();
+        let dir_for_zip = dir.clone();
         let zipped = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
                 crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
                 let out_dir = out_root.join(format!("folder-{}", now_ms()));
-                crate::app::folder_zip::zip_folder(Path::new(&dir), &out_dir)
+                crate::app::folder_zip::zip_folder(Path::new(&dir_for_zip), &out_dir)
             })
             .await
             .map_err(|e| e.to_string())
@@ -2800,10 +2812,54 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
-        cx.update(|cx| match zipped {
-            Ok(path) => send_files_now(store, vec![path.to_string_lossy().into_owned()], cx),
-            Err(e) => store.update(cx, |s, cx| s.show_toast(e, true, cx)),
+
+        let zipped = match zipped {
+            Ok(z) => z,
+            Err(e) => {
+                store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                return;
+            }
+        };
+
+        let tid_bg = tid.clone();
+        let zip_path_str = zipped.zip_path.to_string_lossy().into_owned();
+        let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
+        let meta = api::FolderSendMeta {
+            total_files: zipped.total_files,
+            image_count: zipped.image_count,
+            source_dir: Some(std::path::PathBuf::from(&dir)),
+        };
+        let send_res = spawn_bg(async move {
+            let res = api::send_folder(&tid_bg, &zip_path_str, &meta).await;
+            // Dọn tệp zip tạm ngay sau khi tải lên xong (đã lưu đường dẫn thư mục gốc trong `local_files`).
+            if let Some(parent) = zip_parent {
+                let _ = tokio::fs::remove_dir_all(parent).await;
+            }
+            res
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let ok = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            match send_res {
+                Ok(()) => {
+                    let msg = i18n::t(s.lang(), "Đã gửi thư mục", "Folder sent");
+                    s.show_toast(msg, false, cx);
+                    true
+                }
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                    false
+                }
+            }
         });
+        if ok {
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store, cx).await;
+        }
     })
     .detach();
 }
@@ -6342,6 +6398,141 @@ pub fn open_or_download_file(
         if reload_info {
             cx.update(|cx| load_info_now(store, cx));
         }
+    })
+    .detach();
+}
+
+/// Mở tin nhắn thư mục Zalo PC (`fType = 2`):
+/// - Nếu đã có thư mục trên máy (thư mục gốc do máy mình gửi, hoặc đã giải nén trước đó) → mở thẳng trình quản lý tệp.
+/// - Nếu chưa có → tải `.zip`, tự giải nén sạch vào thư mục tải xuống mặc định, lưu đường dẫn thư mục rồi mở ngay.
+pub fn open_or_download_folder(
+    store: Entity<AppStore>,
+    url: String,
+    name: String,
+    known_local: String,
+    cx: &mut App,
+) {
+    let known = known_local.trim().to_string();
+    if !known.is_empty() && Path::new(&known).is_dir() {
+        if !url.trim().is_empty() {
+            store.update(cx, |s, cx| {
+                s.saved_files.insert(url.trim().to_string(), known.clone());
+                cx.notify();
+            });
+        }
+        open_local(&known);
+        return;
+    }
+
+    let url = url.trim().to_string();
+    if url.is_empty() {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Tin nhắn không có link để tải thư mục",
+                "Message has no link to download folder",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
+
+    if let Some(existing) = store.read(cx).saved_files.get(&url).cloned() {
+        if !existing.is_empty() && Path::new(&existing).is_dir() {
+            open_local(&existing);
+            return;
+        }
+    }
+
+    let (started, sess_gen, active_tid) = store.update(cx, |s, cx| {
+        if !s.logged_in || s.downloading_files.contains(&url) {
+            return (false, 0, String::new());
+        }
+        s.downloading_files.insert(url.clone());
+        let tid = s.active.clone().unwrap_or_default();
+        cx.notify();
+        (true, s.session_gen, tid)
+    });
+    if !started {
+        return;
+    }
+
+    let name_clean = if name.trim().is_empty() {
+        file_name_hint("file", "", &url)
+    } else {
+        name.trim().to_string()
+    };
+    let folder_display = crate::app::folder_zip::safe_folder_display_name(&name_clean);
+    let download_root = crate::system::window_state::effective_download_dir();
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let url_bg = url.clone();
+        let name_bg = name_clean.clone();
+        let folder_bg = folder_display.clone();
+        let tid_bg = active_tid.clone();
+        let res = spawn_bg(async move {
+            // 1) Kiểm tra thư mục gốc / thư mục đã giải nén lưu trong `local_files`.
+            if let Some(local) = api::lookup_saved_file(&name_bg, &url_bg).await {
+                if !local.is_empty() && Path::new(&local).is_dir() {
+                    return Ok((local, true));
+                }
+            }
+            // 2) Tải file `.zip` tạm về `paste/folder-dl-*`, giải nén vào thư mục tải xuống, rồi xoá zip tạm.
+            let tmp_dir = api::paste_dir().join(format!("folder-dl-{}", now_ms()));
+            let _ = tokio::fs::create_dir_all(&tmp_dir).await;
+            let zip_tmp = tmp_dir.join(format!("{folder_bg}.zip"));
+            let dl_res = api::export_media_to_path(&tid_bg, &url_bg, &zip_tmp).await;
+            if let Err(e) = dl_res {
+                let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+                return Err(e);
+            }
+            let zip_size = tokio::fs::metadata(&zip_tmp)
+                .await
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let zip_for_extract = zip_tmp.clone();
+            let root_for_extract = download_root.clone();
+            let folder_for_extract = folder_bg.clone();
+            let extracted = tokio::task::spawn_blocking(move || {
+                crate::app::folder_zip::extract_folder_zip(
+                    &zip_for_extract,
+                    &root_for_extract,
+                    &folder_for_extract,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r.map_err(|e| e.to_string()));
+            let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+
+            let dir_path = extracted?;
+            api::register_local_folder(&tid_bg, &url_bg, &folder_bg, &dir_path, zip_size);
+            Ok::<_, String>((dir_path.to_string_lossy().into_owned(), false))
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            s.downloading_files.remove(&url);
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((dir_path, from_cache)) => {
+                    s.saved_files.insert(url, dir_path.clone());
+                    open_local(&dir_path);
+                    if !from_cache {
+                        let prefix = i18n::t(s.lang(), "Đã giải nén thư mục", "Extracted folder");
+                        s.show_toast(format!("{prefix}: {folder_display}"), false, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                Err(e) => {
+                    s.show_toast(e, true, cx);
+                }
+            }
+        });
     })
     .detach();
 }

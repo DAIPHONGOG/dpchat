@@ -1,18 +1,23 @@
-//! Nén một thư mục thành tệp `.zip` để gửi qua Zalo như một tệp thường.
+//! Nén và giải nén thư mục `.zip` theo chuẩn gửi thư mục Zalo PC (`fType = 2`,
+//! `fdata = {"type":1,"cntImg":...,"total":...,"ver":2,"suffix":"[ZaloPC_Folder]"}`).
 //!
-//! Zalo PC gửi thư mục dưới dạng một mục duy nhất; giao thức gốc chưa được xác minh nên Zalux nén
-//! thư mục (giữ nguyên cây thư mục bên trong, bọc trong thư mục gốc cùng tên) rồi gửi `Tên.zip`.
-//! Mọi người nhận đều mở được mà không phụ thuộc giao thức riêng.
-//!
-//! Hàm này chạy khối (blocking): luôn gọi từ `spawn_blocking`, không bao giờ trên luồng UI.
+//! Mọi hàm nén/giải nén đều chạy khối (blocking): luôn gọi từ `spawn_blocking`, không bao giờ trên luồng UI.
 
 use std::fs::{self, File};
-use std::io::{self, BufWriter};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufWriter, Read};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+/// Kết quả nén thư mục để gửi qua Zalo (kèm số tệp & số ảnh cho `fdata`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ZippedFolder {
+    pub zip_path: PathBuf,
+    pub total_files: usize,
+    pub image_count: usize,
+}
 
 /// Giới hạn tổng dung lượng nguồn (Zalo giới hạn 1 GB mỗi tệp).
 pub const MAX_SOURCE_BYTES: u64 = 1024 * 1024 * 1024;
@@ -150,8 +155,44 @@ fn is_already_compressed(path: &Path) -> bool {
     )
 }
 
-/// Nén `src` thành `<out_dir>/<TênThưMục>.zip` và trả đường dẫn tệp zip.
-pub fn zip_folder(src: &Path, out_dir: &Path) -> Result<PathBuf, FolderZipError> {
+/// Các định dạng ảnh để đếm `cntImg` trong `fdata` chuẩn Zalo PC.
+fn is_image_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "heic" | "heif" | "avif"
+    )
+}
+
+/// Tên thư mục an toàn trên Windows/Linux (bỏ đuôi `.zip` nếu có và ký tự cấm).
+pub fn safe_folder_display_name(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_suffix(".zip")
+        .or_else(|| raw.trim().strip_suffix(".ZIP"))
+        .unwrap_or_else(|| raw.trim());
+    let cleaned: String = stripped
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "thu-muc".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Nén `src` thành `<out_dir>/<TênThưMục>.zip` và trả về đường dẫn zip + thống kê tệp/ảnh.
+pub fn zip_folder(src: &Path, out_dir: &Path) -> Result<ZippedFolder, FolderZipError> {
     zip_folder_with_limits(src, out_dir, MAX_SOURCE_BYTES, MAX_ENTRIES)
 }
 
@@ -160,7 +201,7 @@ pub fn zip_folder_with_limits(
     out_dir: &Path,
     max_bytes: u64,
     max_entries: usize,
-) -> Result<PathBuf, FolderZipError> {
+) -> Result<ZippedFolder, FolderZipError> {
     if !src.is_dir() {
         return Err(FolderZipError::NotADirectory);
     }
@@ -169,9 +210,14 @@ pub fn zip_folder_with_limits(
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "thu-muc".to_string());
     let entries = collect_entries(src, &folder_name, max_bytes, max_entries)?;
-    if !entries.iter().any(|e| !e.is_dir) {
+    let total_files = entries.iter().filter(|e| !e.is_dir).count();
+    if total_files == 0 {
         return Err(FolderZipError::Empty);
     }
+    let image_count = entries
+        .iter()
+        .filter(|e| !e.is_dir && is_image_file(&e.path))
+        .count();
 
     fs::create_dir_all(out_dir)?;
     let zip_path = out_dir.join(zip_file_name(&folder_name));
@@ -179,7 +225,156 @@ pub fn zip_folder_with_limits(
     if result.is_err() {
         let _ = fs::remove_file(&zip_path);
     }
-    result.map(|()| zip_path)
+    result.map(|()| ZippedFolder {
+        zip_path,
+        total_files,
+        image_count,
+    })
+}
+
+/// Chọn thư mục đích chưa tồn tại trong `target_root` (`name`, `name (2)`, `name (3)`…).
+fn next_unique_dir(target_root: &Path, base_name: &str) -> PathBuf {
+    let first = target_root.join(base_name);
+    if !first.exists() {
+        return first;
+    }
+    for i in 2..=9999u32 {
+        let cand = target_root.join(format!("{base_name} ({i})"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    target_root.join(format!(
+        "{base_name}-{}",
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    ))
+}
+
+/// Giải nén tệp `.zip` của tin nhắn thư mục vào `<target_root>/<folder_name>` (tránh lồng đôi
+/// `folder/folder/` và chặn tuyệt đối zip-slip / zip bomb).
+pub fn extract_folder_zip(
+    zip_path: &Path,
+    target_root: &Path,
+    folder_name_hint: &str,
+) -> Result<PathBuf, FolderZipError> {
+    extract_folder_zip_with_limits(
+        zip_path,
+        target_root,
+        folder_name_hint,
+        MAX_SOURCE_BYTES,
+        MAX_ENTRIES,
+    )
+}
+
+pub fn extract_folder_zip_with_limits(
+    zip_path: &Path,
+    target_root: &Path,
+    folder_name_hint: &str,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<PathBuf, FolderZipError> {
+    let file = File::open(zip_path)?;
+    let mut ar = ZipArchive::new(file)?;
+    if ar.len() > max_entries {
+        return Err(FolderZipError::TooManyEntries(ar.len()));
+    }
+
+    // Kiểm tra trước mọi mục có cùng 1 thư mục gốc bọc ngoài không (để không tạo `plan/plan/...`).
+    let mut common_root: Option<String> = None;
+    let mut all_under_single_root = true;
+    let mut valid_count = 0usize;
+    for i in 0..ar.len() {
+        let entry = ar.by_index(i)?;
+        let Some(rel) = entry.enclosed_name() else {
+            return Err(FolderZipError::Io(
+                "tệp nén chứa đường dẫn không hợp lệ".to_string(),
+            ));
+        };
+        let mut comps = rel.components();
+        let Some(Component::Normal(first)) = comps.next() else {
+            continue;
+        };
+        valid_count += 1;
+        let has_more = comps.next().is_some();
+        let first_str = first.to_string_lossy().to_string();
+        if !entry.is_dir() && !has_more {
+            // Có tệp nằm thẳng ở gốc zip -> không bọc chung trong 1 thư mục.
+            all_under_single_root = false;
+        } else {
+            match &common_root {
+                None => common_root = Some(first_str),
+                Some(prev) if prev != &first_str => all_under_single_root = false,
+                _ => {}
+            }
+        }
+    }
+    if valid_count == 0 {
+        return Err(FolderZipError::Empty);
+    }
+
+    let base_name = safe_folder_display_name(folder_name_hint);
+    fs::create_dir_all(target_root)?;
+    let dest_root = next_unique_dir(target_root, &base_name);
+    fs::create_dir_all(&dest_root)?;
+
+    let strip_prefix = if all_under_single_root {
+        common_root
+    } else {
+        None
+    };
+
+    let mut total_written: u64 = 0;
+    let extract_res: Result<(), FolderZipError> = (|| {
+        for i in 0..ar.len() {
+            let mut entry = ar.by_index(i)?;
+            let Some(rel) = entry.enclosed_name() else {
+                return Err(FolderZipError::Io(
+                    "tệp nén chứa đường dẫn không hợp lệ".to_string(),
+                ));
+            };
+            let rel_stripped = if let Some(ref prefix) = strip_prefix {
+                match rel.strip_prefix(prefix) {
+                    Ok(sub) => sub.to_path_buf(),
+                    Err(_) => rel,
+                }
+            } else {
+                rel
+            };
+            if rel_stripped.as_os_str().is_empty() {
+                continue;
+            }
+            let out_path = dest_root.join(&rel_stripped);
+            if entry.is_dir() {
+                fs::create_dir_all(&out_path)?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mut out_file = File::create(&out_path)?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = entry.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_written = total_written.saturating_add(n as u64);
+                    if total_written > max_bytes {
+                        return Err(FolderZipError::TooLarge(total_written));
+                    }
+                    io::Write::write_all(&mut out_file, &buf[..n])?;
+                }
+            }
+        }
+        Ok(())
+    })();
+
+    if extract_res.is_err() {
+        let _ = fs::remove_dir_all(&dest_root);
+    }
+    extract_res.map(|()| dest_root)
 }
 
 fn write_zip(zip_path: &Path, root_name: &str, entries: &[Entry]) -> Result<(), FolderZipError> {
@@ -265,9 +460,11 @@ mod tests {
         fs::create_dir_all(src.join("rong")).unwrap();
 
         let out = zip_folder(&src, &base.join("out")).unwrap();
-        assert_eq!(out.file_name().unwrap(), "Báo cáo.zip");
+        assert_eq!(out.zip_path.file_name().unwrap(), "Báo cáo.zip");
+        assert_eq!(out.total_files, 3);
+        assert_eq!(out.image_count, 1);
 
-        let mut ar = zip::ZipArchive::new(File::open(&out).unwrap()).unwrap();
+        let mut ar = zip::ZipArchive::new(File::open(&out.zip_path).unwrap()).unwrap();
         let names: Vec<String> = (0..ar.len())
             .map(|i| ar.by_index(i).unwrap().name().to_string())
             .collect();
@@ -287,6 +484,44 @@ mod tests {
             .read_to_string(&mut s)
             .unwrap();
         assert_eq!(s, "xin chào");
+
+        // Giải nén không lồng đôi `Báo cáo/Báo cáo/`, và tự đánh số khi trùng tên.
+        let dl = base.join("dl");
+        let extracted1 = extract_folder_zip(&out.zip_path, &dl, "Báo cáo.zip").unwrap();
+        assert_eq!(extracted1, dl.join("Báo cáo"));
+        assert_eq!(fs::read_to_string(extracted1.join("sub/b.txt")).unwrap(), "xin chào");
+        let extracted2 = extract_folder_zip(&out.zip_path, &dl, "Báo cáo.zip").unwrap();
+        assert_eq!(extracted2, dl.join("Báo cáo (2)"));
+        assert!(extracted2.join("a.txt").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_handles_flat_zip_and_rejects_zip_slip() {
+        let base = tmp("extract-flat");
+        let flat_zip = base.join("plan.zip");
+        {
+            let mut z = ZipWriter::new(File::create(&flat_zip).unwrap());
+            z.start_file("readme.md", SimpleFileOptions::default()).unwrap();
+            z.write_all(b"ok").unwrap();
+            z.start_file("sub/item.txt", SimpleFileOptions::default()).unwrap();
+            z.write_all(b"nested").unwrap();
+            z.finish().unwrap();
+        }
+        let dl = base.join("dl");
+        let extracted = extract_folder_zip(&flat_zip, &dl, "plan.zip").unwrap();
+        assert_eq!(extracted, dl.join("plan"));
+        assert_eq!(fs::read_to_string(extracted.join("readme.md")).unwrap(), "ok");
+        assert_eq!(fs::read_to_string(extracted.join("sub/item.txt")).unwrap(), "nested");
+
+        let evil_zip = base.join("evil.zip");
+        {
+            let mut z = ZipWriter::new(File::create(&evil_zip).unwrap());
+            z.start_file("../escape.txt", SimpleFileOptions::default()).unwrap();
+            z.write_all(b"nope").unwrap();
+            z.finish().unwrap();
+        }
+        assert!(extract_folder_zip(&evil_zip, &dl, "evil.zip").is_err());
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -332,7 +567,7 @@ mod tests {
         write(&base.join("secret.txt"), b"nope");
         std::os::unix::fs::symlink(base.join("secret.txt"), src.join("link.txt")).unwrap();
         let out = zip_folder(&src, &base.join("out")).unwrap();
-        let ar = zip::ZipArchive::new(File::open(out).unwrap()).unwrap();
+        let ar = zip::ZipArchive::new(File::open(&out.zip_path).unwrap()).unwrap();
         let names: Vec<&str> = ar.file_names().collect();
         assert!(names.contains(&"d/real.txt"));
         assert!(!names.iter().any(|n| n.contains("link.txt")));

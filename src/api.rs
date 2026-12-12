@@ -281,6 +281,10 @@ pub struct Attachment {
     pub title: String,
     pub size: i64,
     pub detail: String,
+    /// Tin nhắn thư mục chuẩn Zalo PC (`share.file` có `fType == 2` hoặc `fdata.suffix == "[ZaloPC_Folder]"`).
+    pub is_folder: bool,
+    /// Tổng số tệp bên trong thư mục (từ `fdata.total` / `fileCount`).
+    pub file_count: usize,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -1700,6 +1704,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 },
                 size: 0,
                 detail: if !caption.is_empty() { caption } else { raw_desc },
+                ..Default::default()
             });
         }
         // `share.file` (nhận từ Zalo khác) và `chat.file` (Zalux tự gửi qua
@@ -1735,14 +1740,17 @@ pub fn message_from_row(v: &Value) -> Message {
                 let d = str_of(&c, "description");
                 if looks_like_raw_json(&d) { String::new() } else { d }
             };
+            let (is_folder, file_count) = parse_zalo_folder_meta(&params);
             attachment = Some(Attachment {
                 kind: if kind == "chat.video" { "video".into() } else { "file".into() },
                 url: href.clone(),
                 thumb: str_of(&c, "thumb"),
                 href: href.clone(),
                 title,
-                size: num_of(&params, "fileSize"),
+                size: num_of(&params, "fileSize").max(num_of(&params, "totalSize")),
                 detail: file_desc,
+                is_folder,
+                file_count,
             });
         }
         "chat.sticker" => {
@@ -1785,6 +1793,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: text.clone(),
                 size: raw_dur,
                 detail: String::new(),
+                ..Default::default()
             });
         }
         "chat.location" | "chat.location.new" => {
@@ -1825,6 +1834,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: addr,
                 size: 0,
                 detail: coords,
+                ..Default::default()
             });
         }
         "chat.recommended" | "chat.link" | "chat.webcontent" | "chat.contact" | "chat.vcard" => {
@@ -1891,6 +1901,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title,
                     size: num_of(&params, "duration"),
                     detail,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("recommened.user")
                 || action.eq_ignore_ascii_case("recommend.user")
@@ -1955,6 +1966,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: name,
                     size: 0,
                     detail: phone,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("zinstant.bankcard") {
                 let data_url = params
@@ -1979,6 +1991,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: "Tài khoản ngân hàng".into(),
                     size: 0,
                     detail: custom_msg,
+                    ..Default::default()
                 });
             } else {
                 let thumb = str_of(&c, "thumb");
@@ -2033,6 +2046,7 @@ pub fn message_from_row(v: &Value) -> Message {
                         title: card_title,
                         size: 0,
                         detail: desc,
+                        ..Default::default()
                     });
                 }
             }
@@ -4219,6 +4233,17 @@ pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
 }
 
+/// Ghi nhận thư mục đã giải nén trên máy vào bảng `local_files` (`kind = "folder"`).
+pub fn register_local_folder(
+    thread_id: &str,
+    url: &str,
+    folder_name: &str,
+    local_dir: &std::path::Path,
+    size_bytes: u64,
+) {
+    core().register_local_folder(thread_id, url, folder_name, local_dir, size_bytes);
+}
+
 /// Pha 1 siêu nhanh (`< 5ms`): thống kê ổ đĩa, dung lượng DB và chỉ mục `local_files`.
 pub fn storage_summary_fast() -> zalo_app::media::AccountStorageSummary {
     core().storage_summary_fast()
@@ -4423,7 +4448,19 @@ pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
     core().set_alias(uid, alias).await.map(|_| ())
 }
 
-pub use zalo_app::media::PhotoGroupMeta;
+pub use zalo_app::media::{FolderSendMeta, PhotoGroupMeta};
+
+pub async fn send_folder(
+    tid: &str,
+    zip_path: &str,
+    folder: &FolderSendMeta,
+) -> Result<(), String> {
+    let res = core().send_folder(tid, zip_path, folder).await.map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
 
 pub async fn send_file(tid: &str, path: &str) -> Result<(), String> {
     let res = core().send_file(tid, path).await.map(|_| ());
@@ -4455,6 +4492,26 @@ pub async fn send_file_with_options(
         invalidate_thread_msg_cache(tid);
     }
     res
+}
+
+/// Nhận diện tin nhắn thư mục chuẩn Zalo PC trong `params` của `share.file` (`fType == 2` hoặc
+/// `fdata` chứa `"suffix": "[ZaloPC_Folder]"`) và trích tổng số tệp (`fdata.total` / `fileCount`).
+fn parse_zalo_folder_meta(params: &Value) -> (bool, usize) {
+    let f_type = num_of(params, "fType");
+    let fdata = match params.get("fdata") {
+        Some(Value::String(s)) if !s.trim().is_empty() => parse_jsonish(s),
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    };
+    let has_suffix = str_of(&fdata, "suffix") == "[ZaloPC_Folder]";
+    let is_folder = f_type == 2 || has_suffix;
+    if !is_folder {
+        return (false, 0);
+    }
+    let total = num_of(&fdata, "total")
+        .max(num_of(params, "fileCount"))
+        .max(0) as usize;
+    (true, total)
 }
 
 /// Kiểm tra tin có phải ảnh hoặc video gom được vào cụm album (không gồm GIF/sticker/reply).
@@ -9660,5 +9717,39 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_groupable_photo(&m_e2ee_photo));
+    }
+
+    #[test]
+    fn parses_zalo_pc_folder_share_file_payload() {
+        let raw_content = r#"{"title":"plan.zip","description":"","href":"https://file-stal-21.dlfl.vn/no/abc/def","thumb":"","childnumber":0,"action":"","params":"{\"fileSize\":\"452441\", \"checksum\":\"8f5faf85fac78affcfe01e213a8f74b7\", \"checksumSha\":\"null\", \"fileExt\":\"zip\", \"fdata\":\"{\\\"type\\\":1,\\\"cntImg\\\":0,\\\"total\\\":17,\\\"ver\\\":2,\\\"suffix\\\":\\\"[ZaloPC_Folder]\\\"}\", \"fType\":2}","type":""}"#;
+        let row = json!({
+            "msgId": "8591819331699",
+            "from": "them",
+            "sender": "Dô La",
+            "text": "plan.zip",
+            "ts": 1797095265995i64,
+            "msg_type": "share.file",
+            "content": raw_content,
+        });
+        let msg = message_from_row(&row);
+        let att = msg.attachment.expect("folder attachment");
+        assert_eq!(att.kind, "file");
+        assert!(att.is_folder);
+        assert_eq!(att.file_count, 17);
+        assert_eq!(att.size, 452441);
+        assert_eq!(att.title, "plan.zip");
+
+        let plain_zip = json!({
+            "msgId": "8591803592000",
+            "from": "me",
+            "text": "cordis-tutorial.zip",
+            "ts": 1797094392955i64,
+            "msg_type": "share.file",
+            "content": r#"{"title":"cordis-tutorial.zip","href":"https://ot146.dlfl.vn/a/b","params":"{\"fileSize\":\"40550\",\"fileExt\":\"zip\",\"fdata\":\"{}\",\"fType\":1}"}"#,
+        });
+        let m_zip = message_from_row(&plain_zip);
+        let att_zip = m_zip.attachment.expect("zip attachment");
+        assert!(!att_zip.is_folder);
+        assert_eq!(att_zip.file_count, 0);
     }
 }

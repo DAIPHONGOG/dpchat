@@ -1911,7 +1911,6 @@ impl ComposerView {
         let item = |id: &'static str,
                     kind: IconKind,
                     title: &'static str,
-                    hint: &'static str,
                     folder: bool,
                     cx: &mut Context<Self>|
          -> AnyElement {
@@ -1920,9 +1919,9 @@ impl ComposerView {
                 .flex()
                 .items_center()
                 .gap(px(10.0))
-                .px(px(8.0))
+                .px(px(9.0))
                 .py(px(7.0))
-                .rounded(px(9.0))
+                .rounded(px(8.0))
                 .cursor_pointer()
                 .hover(move |s| s.bg(pal.hover_subtle))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1937,28 +1936,21 @@ impl ComposerView {
                 }))
                 .child(
                     div()
-                        .size(px(30.0))
+                        .size(px(26.0))
                         .flex_shrink_0()
-                        .rounded(px(8.0))
+                        .rounded(px(7.0))
                         .bg(pal.accent_soft)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(icon(kind, 16.0, pal.accent_fg)),
+                        .child(icon(kind, 15.0, pal.accent_fg)),
                 )
                 .child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .min_w(px(0.0))
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(pal.text)
-                                .child(title),
-                        )
-                        .child(div().text_size(px(11.0)).text_color(pal.muted).child(hint)),
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .child(title),
                 )
                 .into_any_element()
         };
@@ -1967,7 +1959,6 @@ impl ComposerView {
             "attach-file",
             IconKind::File,
             t(lang, "Chọn tệp", "Choose files"),
-            t(lang, "Tối đa 5 tệp một lượt", "Up to 5 files at once"),
             false,
             cx,
         );
@@ -1975,7 +1966,6 @@ impl ComposerView {
             "attach-folder",
             IconKind::Folder,
             t(lang, "Chọn thư mục", "Choose folder"),
-            t(lang, "Nén thành .zip rồi gửi", "Zipped, then sent"),
             true,
             cx,
         );
@@ -1986,7 +1976,7 @@ impl ComposerView {
                 .id("attach-menu")
                 .absolute()
                 .left(px(-4.0))
-                .w(px(224.0))
+                .w(px(184.0))
                 .p(px(5.0))
                 .rounded(px(12.0))
                 .bg(pal.glass)
