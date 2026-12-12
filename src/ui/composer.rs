@@ -2482,7 +2482,7 @@ impl ComposerView {
             .child(tool_btn(
                 "tool-contact-card",
                 t(lang, "Gửi danh thiếp", "Send contact card"),
-                IconKind::Users,
+                IconKind::Contacts,
                 false,
                 Box::new(move |_, cx| {
                     chat_actions::open_send_card(store_card.clone(), cx);

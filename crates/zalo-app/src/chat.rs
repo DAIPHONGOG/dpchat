@@ -2218,12 +2218,13 @@ impl AppCore {
 
     /// Gửi danh thiếp (`msgType = 6`, `msgInfo = {contactUid, qrCodeUrl}`) của một người bạn vào hội thoại.
     /// Lấy `qrCodeUrl` qua `POST /api/friend/mget-qr`, rồi gửi bằng `/api/message/forward`
-    /// (1-1) hoặc `/api/group/forward` (nhóm). Không đính kèm số điện thoại để không lộ thêm thông tin
-    /// ngoài những gì danh thiếp Zalo chính thức chia sẻ.
+    /// (1-1) hoặc `/api/group/forward` (nhóm). Chỉ đính kèm `phone` khi người dùng chủ động bật tuỳ
+    /// chọn gửi kèm SĐT (và SĐT đó là thông tin Zalo đã hiển thị cho người gửi).
     pub async fn send_contact_card(
         &self,
         thread_id: &str,
         contact_uid: &str,
+        phone: Option<&str>,
     ) -> Result<Value, String> {
         let thread_id = thread_id.trim();
         let contact_uid = contact_uid.trim();
@@ -2254,7 +2255,7 @@ impl AppCore {
 
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
             .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
-        let msg_info = json!({ "contactUid": contact_uid, "qrCodeUrl": qr_url }).to_string();
+        let msg_info = build_contact_card_msg_info(contact_uid, &qr_url, phone);
         let client_id = now_millis();
         let (path, payload) = if self.is_group(thread_id) {
             (
@@ -6015,6 +6016,12 @@ impl AppCore {
                 f.get("sdob").and_then(Value::as_str).unwrap_or(""),
                 f.get("dob").and_then(Value::as_i64),
             );
+            let phone = f
+                .get("phoneNumber")
+                .or_else(|| f.get("phone"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             user_ops.push(FriendDbEntry {
                 uid: uid.clone(),
                 name: name.clone(),
@@ -6031,6 +6038,7 @@ impl AppCore {
                 "online": online,
                 "gender": f.get("gender").and_then(Value::as_i64).unwrap_or(0),
                 "sdob": sdob,
+                "phone": phone,
             }));
         }
         if !user_ops.is_empty() {
@@ -8175,6 +8183,17 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
         non_empty("description").or_else(|| non_empty("title"))
     };
     found.unwrap_or_else(|| media_label(msg_type).to_string())
+}
+
+/// Dựng chuỗi JSON `msgInfo` gửi danh thiếp (`msgType = 6`), tuỳ chọn đính kèm `phone`.
+fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("contactUid".into(), json!(contact_uid));
+    obj.insert("qrCodeUrl".into(), json!(qr_url));
+    if let Some(p) = phone.map(str::trim).filter(|s| !s.is_empty()) {
+        obj.insert("phone".into(), json!(p));
+    }
+    Value::Object(obj).to_string()
 }
 
 /// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
@@ -12844,8 +12863,8 @@ mod live_debug_tests {
 
 #[cfg(test)]
 mod send_card_tests {
-    use super::extract_card_qr_url;
-    use serde_json::json;
+    use super::{build_contact_card_msg_info, extract_card_qr_url};
+    use serde_json::{Value, json};
 
     #[test]
     fn extracts_card_qr_url_from_every_known_response_shape() {
@@ -12866,5 +12885,27 @@ mod send_card_tests {
         assert_eq!(extract_card_qr_url(&json!({ "data": { "123": "  " } }), "123"), None);
         assert_eq!(extract_card_qr_url(&json!({ "data": { "999": url } }), "123"), None);
         assert_eq!(extract_card_qr_url(&json!({}), "123"), None);
+    }
+
+    #[test]
+    fn builds_contact_card_msg_info_with_optional_phone() {
+        let no_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", None)).unwrap();
+        assert_eq!(no_phone["contactUid"], "u1");
+        assert_eq!(no_phone["qrCodeUrl"], "https://qr");
+        assert!(no_phone.get("phone").is_none());
+
+        let blank_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", Some("   ")))
+                .unwrap();
+        assert!(blank_phone.get("phone").is_none());
+
+        let with_phone: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(" +84368983631 "),
+        ))
+        .unwrap();
+        assert_eq!(with_phone["phone"], "+84368983631");
     }
 }

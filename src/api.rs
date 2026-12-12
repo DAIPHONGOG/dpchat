@@ -3427,10 +3427,14 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
     .unwrap_or_default()
 }
 
-/// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`.
-pub async fn send_contact_card(thread_id: &str, contact_uid: &str) -> Result<(), String> {
+/// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`, tuỳ chọn kèm `phone`.
+pub async fn send_contact_card(
+    thread_id: &str,
+    contact_uid: &str,
+    phone: Option<&str>,
+) -> Result<(), String> {
     core()
-        .send_contact_card(thread_id, contact_uid)
+        .send_contact_card(thread_id, contact_uid, phone)
         .await
         .map(|_| ())
 }
@@ -4885,6 +4889,7 @@ pub struct FriendItem {
     pub online: bool,
     pub gender: i64,
     pub sdob: String,
+    pub phone: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4957,6 +4962,7 @@ pub async fn friends_list_refresh(force: bool) -> Result<Vec<FriendItem>, String
             online: flag_of(&v, "online"),
             gender: num_of(&v, "gender"),
             sdob: str_of(&v, "sdob"),
+            phone: str_of(&v, "phone"),
         })
         .collect())
 }
