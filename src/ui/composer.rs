@@ -2369,6 +2369,7 @@ impl ComposerView {
         };
 
         let store_img = self.store.clone();
+        let store_card = self.store.clone();
 
         let kbd_hint = if send_on_enter {
             t(
@@ -2471,6 +2472,16 @@ impl ComposerView {
             ))
             // 3. Gửi tệp / thư mục (menu chọn)
             .child(self.render_attach_button(lang, pal, cx))
+            // 3b. Gửi danh thiếp
+            .child(tool_btn(
+                "tool-contact-card",
+                t(lang, "Gửi danh thiếp", "Send contact card"),
+                IconKind::Contacts,
+                false,
+                Box::new(move |_, cx| {
+                    chat_actions::open_send_card(store_card.clone(), cx);
+                }),
+            ))
             // 4. Định dạng tin nhắn Aa
             .child(
                 div()

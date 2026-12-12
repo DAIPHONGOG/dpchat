@@ -90,6 +90,8 @@ pub struct AppStore {
     pub group_popup_settings: bool,
     pub group_popup_members: bool,
     pub group_call_invite_open: bool,
+    /// Hộp thoại "Gửi danh thiếp" đang mở.
+    pub send_card_open: bool,
     pub group_call_pick_open: bool,
     pub poll_detail_edit: bool,
     pub info_tab: usize,
@@ -344,6 +346,7 @@ impl AppStore {
             group_popup_settings: false,
             group_popup_members: false,
             group_call_invite_open: false,
+            send_card_open: false,
             group_call_pick_open: false,
             poll_detail_edit: false,
             info_tab: 0,
@@ -713,6 +716,7 @@ impl AppStore {
         self.group_popup_settings = false;
         self.group_popup_members = false;
         self.group_call_invite_open = false;
+        self.send_card_open = false;
         self.group_call_pick_open = false;
         self.add_to_group_for = None;
         self.confirm_thread_act = None;
@@ -1069,6 +1073,7 @@ impl AppStore {
         self.group_popup_settings = false;
         self.group_popup_members = false;
         self.group_call_invite_open = false;
+        self.send_card_open = false;
         self.group_call_pick_open = false;
         self.create_group_open = false;
         self.invite_group_open = false;

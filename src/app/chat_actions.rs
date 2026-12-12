@@ -2897,6 +2897,65 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Mở hộp thoại "Gửi danh thiếp" cho hội thoại đang mở.
+pub fn open_send_card(store: Entity<AppStore>, cx: &mut App) {
+    let need_load_friends = store.update(cx, |s, cx| {
+        if !s.logged_in || s.active.is_none() || s.is_active_group_send_locked() {
+            return false;
+        }
+        s.close_popovers();
+        s.send_card_open = true;
+        let empty = s.friends.is_empty() && !s.friends_loading;
+        cx.notify();
+        empty
+    });
+    if need_load_friends {
+        crate::app::social_actions::load_contacts_now(store, cx);
+    }
+}
+
+/// Gửi danh thiếp của `contact_uid` vào hội thoại đang mở (tuỳ chọn kèm `phone`, chạy nền, báo kết quả bằng toast).
+pub fn send_contact_card_now(
+    store: Entity<AppStore>,
+    contact_uid: String,
+    phone: Option<String>,
+    cx: &mut App,
+) {
+    let (sess_gen, tid) = {
+        let s = store.read(cx);
+        match (s.logged_in, s.active.clone()) {
+            (true, Some(tid)) if !s.is_active_group_send_locked() => (s.session_gen, tid),
+            _ => return,
+        }
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let res = spawn_bg(async move {
+            api::send_contact_card(&tid_bg, &contact_uid, phone.as_deref()).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let sent = res.is_ok();
+        let valid = store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return false;
+            }
+            match res {
+                Ok(()) => {
+                    let msg = i18n::t(s.lang(), "Đã gửi danh thiếp", "Contact card sent");
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+            true
+        });
+        if valid && sent {
+            reload_chat_async(store, tid, cx).await;
+        }
+    })
+    .detach();
+}
+
 pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
     if store.read(cx).is_active_group_send_locked() {
         return;
