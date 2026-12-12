@@ -4081,6 +4081,20 @@ pub fn set_message_trashed(
     core().set_message_trashed(tid, msg_id, cli_id, ts, trashed)
 }
 
+pub fn permanently_delete_trashed_message(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    ts: i64,
+) -> Result<usize, String> {
+    invalidate_thread_msg_cache(tid);
+    core().permanently_delete_trashed_message(tid, msg_id, cli_id, ts)
+}
+
+pub fn clear_all_trashed_messages() -> Result<usize, String> {
+    core().clear_all_trashed_messages()
+}
+
 pub use zalo_app::db::ThreadInteractionStat;
 
 fn parse_hidden_msg_item(v: Value) -> Option<HiddenMsgItem> {

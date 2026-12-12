@@ -127,7 +127,7 @@ fn set_react_filter(msg_idx: usize, code: String) {
     }
 }
 
-fn snapshot_react_profiles() -> HashMap<String, api::UserMini> {
+pub(crate) fn snapshot_react_profiles() -> HashMap<String, api::UserMini> {
     REACT_PROFILES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()

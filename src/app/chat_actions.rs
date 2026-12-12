@@ -1439,7 +1439,7 @@ pub fn apply_loaded_messages(
         store.messages = final_list;
         store.bump_messages_rev();
     }
-    if !unchanged && !preserve_older && (force_scroll || store.at_bottom) {
+    if force_scroll || (!unchanged && !preserve_older && store.at_bottom) {
         store.scroll_seq = store.scroll_seq.saturating_add(1);
         store.at_bottom = true;
         cx.emit(AppEvent::ScrollChatBottom);
@@ -5082,6 +5082,104 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
                         api::invalidate_thread_msg_cache(&tid);
                     }
                     let msg = i18n::t(s.lang(), "Đã khôi phục tin nhắn", "Message restored");
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Xoá hẳn một tin nhắn đang nằm trong Thùng rác (xoá vĩnh viễn khỏi SQLite + ghi tombstone).
+pub fn permanently_delete_trashed_msg_now(
+    store: Entity<AppStore>,
+    item: api::HiddenMsgItem,
+    cx: &mut App,
+) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                let removed = api::permanently_delete_trashed_message(
+                    &item.thread_id,
+                    &item.msg_id,
+                    &item.cli_id,
+                    item.ts,
+                )?;
+                let cache = api::hidden_or_trashed_messages(500);
+                Ok::<_, String>((removed, cache))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((removed, cache)) => {
+                    s.hidden_msgs_cache = cache;
+                    let msg = if removed > 0 {
+                        i18n::t(s.lang(), "Đã xóa vĩnh viễn tin nhắn", "Message permanently deleted")
+                    } else {
+                        i18n::t(s.lang(), "Tin nhắn không còn trong Thùng rác", "Message is no longer in Trash")
+                    };
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+        });
+    })
+    .detach();
+}
+
+/// Dọn sạch toàn bộ tin nhắn đang ở Thùng rác (`trashed = 1`), giữ nguyên các tin nhắn ẩn (`hidden = 1`).
+pub fn clear_all_trashed_msgs_now(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                let removed = api::clear_all_trashed_messages()?;
+                let cache = api::hidden_or_trashed_messages(500);
+                Ok::<_, String>((removed, cache))
+            })
+            .await
+            .map_err(|e| e.to_string())?
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            match res {
+                Ok((removed, cache)) => {
+                    s.hidden_msgs_cache = cache;
+                    let msg = if removed == 0 {
+                        i18n::t(s.lang(), "Thùng rác hiện đang trống", "Trash is already empty")
+                            .to_string()
+                    } else if s.lang().is_en() {
+                        format!("Permanently cleared {removed} trashed messages")
+                    } else {
+                        format!("Đã dọn sạch {removed} tin trong Thùng rác")
+                    };
                     s.show_toast(msg, false, cx);
                 }
                 Err(e) => s.show_toast(e, true, cx),
