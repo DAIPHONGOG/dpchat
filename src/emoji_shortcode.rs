@@ -41,7 +41,6 @@ const EMOTICONS: &[(&str, &str)] = &[
     (":p", "😛"),
     (":-p", "😛"),
     (";p", "😜"),
-    (":3", "😗"),
     (":*", "😘"),
     (":-*", "😘"),
     (":$", "😳"),
@@ -408,5 +407,9 @@ mod tests {
         assert_eq!(convert_instant_shortcode(":v"), None);
         assert_eq!(convert_trailing_shortcode("haha :v "), None);
         assert_eq!(convert_all_shortcodes("haha :v"), "haha :v");
+        // Giữ nguyên mã Zalo bản địa `:v` (Pac-Man) và `:3` (mặt mèo đỏ má), không đổi nhầm sang 😏/😗.
+        assert_eq!(lookup_shortcode(":v"), None);
+        assert_eq!(lookup_shortcode(":3"), None);
+        assert_eq!(convert_all_shortcodes("haha :v :3"), "haha :v :3");
     }
 }
