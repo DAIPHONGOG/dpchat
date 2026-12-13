@@ -540,7 +540,10 @@ impl RootShell {
             return;
         }
         self.droplet_dragging = false;
+        // Hủy mọi timer rời hover phát sinh do lớp drag-capture phủ tạm trong lúc kéo
+        self.hover_edge_seq = self.hover_edge_seq.wrapping_add(1);
         if self.droplet_drag_moved {
+            self.droplet_hovered = false;
             let ratio = self.droplet_target_y_ratio.clamp(0.12, 0.88);
             let updated = system::SystemManager::update_shell_settings(
                 serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
@@ -1320,6 +1323,9 @@ impl Render for RootShell {
                 .flex_shrink_0()
                 .overflow_hidden()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.droplet_dragging {
+                        return;
+                    }
                     if *hovered {
                         this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                         if !this.nav_hovered {
@@ -1504,6 +1510,9 @@ impl Render for RootShell {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        if this.droplet_dragging {
+                            return;
+                        }
                         this.nav_hovered = *hovered;
                         if *hovered {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
@@ -1711,6 +1720,9 @@ impl Render for RootShell {
                 },
                 move |hovered, _, cx| {
                     view_hover.update(cx, |this, cx| {
+                        if this.droplet_dragging {
+                            return;
+                        }
                         let entering_hover = *hovered && !this.droplet_hovered;
                         this.droplet_hovered = *hovered;
                         if entering_hover && !this.droplet_dragging {
@@ -1767,44 +1779,46 @@ impl Render for RootShell {
                 },
             );
             body = body.child(droplet_el);
-
-            // 4) Lớp bắt chuột toàn khung `body` trong lúc đang giữ/kéo giọt nước
-            //    để không bị `.occlude()` của scrim / drawer / sidebar / chat chặn `mouse_move` hay `mouse_up`.
-            if self.droplet_dragging {
-                let drag_capture = div()
-                    .id("droplet-drag-capture")
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .cursor(gpui::CursorStyle::ClosedHand)
-                    .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
-                        if !this.droplet_dragging {
-                            return;
-                        }
-                        let y = f32::from(ev.position.y);
-                        let dy = y - this.droplet_drag_start_y;
-                        if dy.abs() >= 5.0 {
-                            this.droplet_drag_moved = true;
-                        }
-                        this.droplet_target_y_ratio = (this.droplet_drag_start_ratio
-                            + dy / this.last_stage_h)
-                            .clamp(0.12, 0.88);
-                        this.start_slime_spring(cx);
-                    }))
-                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.finish_droplet_drag_or_click(cx);
-                    }))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                        this.finish_droplet_drag_or_click(cx);
-                    }));
-                body = body.child(drag_capture);
-            }
         }
 
         root = root.child(body);
 
         // --- Tab nổi cuộc gọi đang diễn ra neo mép phải khung chat (hover bung chi tiết, kéo lên/xuống) ---
         root = root.child(self.call_pill.clone());
+
+        // Lớp bắt chuột toàn cửa sổ trong lúc đang giữ/kéo giọt nước (nằm trên cùng của `root`,
+        // trên cả titlebar, scrim, drawer, sidebar, chat & call pill để kéo lên/xuống mượt ở mọi chế độ).
+        if self.droplet_dragging {
+            let drag_capture = div()
+                .id("droplet-drag-capture")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor(gpui::CursorStyle::ClosedHand)
+                .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                    if !this.droplet_dragging {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let y = f32::from(ev.position.y);
+                    let dy = y - this.droplet_drag_start_y;
+                    if dy.abs() >= 5.0 {
+                        this.droplet_drag_moved = true;
+                    }
+                    this.droplet_target_y_ratio = (this.droplet_drag_start_ratio
+                        + dy / this.last_stage_h)
+                        .clamp(0.12, 0.88);
+                    this.start_slime_spring(cx);
+                }))
+                .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.finish_droplet_drag_or_click(cx);
+                }))
+                .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                    this.finish_droplet_drag_or_click(cx);
+                }));
+            root = root.child(drag_capture);
+        }
 
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,
         // nằm DƯỚI mọi Context Menu và Modal toàn cục để không bao giờ đè lên Modal/Menu khác) ---

@@ -473,6 +473,7 @@ pub fn render_droplet_preview_stage(
     let glyph_el: AnyElement = if preview_unread {
         div()
             .text_size(px(11.0))
+            .line_height(px(11.5))
             .font_weight(FontWeight::BOLD)
             .text_color(contrast_ink_for_rgb(drop_base_rgb))
             .child("7")
@@ -624,29 +625,11 @@ pub fn render_droplet_preview_stage(
                     .gap(px(1.5))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(t(lang, "Nhóm dự án", "Project Team")),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(pal.accent)
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.accent_ink)
-                                    .child("+2"),
-                            ),
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(t(lang, "Nhóm dự án", "Project Team")),
                     )
                     .child(
                         div()
@@ -659,7 +642,8 @@ pub fn render_droplet_preview_stage(
                                 "Floating message preview…",
                             )),
                     ),
-            );
+            )
+            .child(count_badge("+2", pal.accent, pal.accent_ink, false));
         if show_timer_bar {
             bbl = bbl.child(
                 div()
@@ -776,6 +760,7 @@ pub fn render_slime_droplet(
         let fg = contrast_ink_for_rgb(drop_base_rgb);
         div()
             .text_size(px(if unread > 99 { 9.5 } else { 11.0 }))
+            .line_height(px(if unread > 99 { 10.0 } else { 11.5 }))
             .font_weight(FontWeight::BOLD)
             .text_color(fg)
             .child(count_txt)
@@ -793,28 +778,14 @@ pub fn render_slime_droplet(
         .into_any_element()
     };
 
-    let base_btn = div()
-        .id("sidebar-slime-droplet")
+    // Khi đang bám mép phải sidebar (`left_px > 2`), mở rộng vùng bấm lùi vào 4px
+    // để xoá hoàn toàn khe hở giữa sidebar và giọt nước, tránh hover-bounce đẩy hitbox lệch khỏi mép.
+    let seam_pad = if left_px > 2.0 { 4.0f32 } else { 0.0f32 };
+    let visual_inner = div()
         .relative()
+        .ml(px(seam_pad))
         .w(px(cw))
         .h(px(ch))
-        .occlude()
-        .cursor(if is_dragging {
-            gpui::CursorStyle::ClosedHand
-        } else {
-            gpui::CursorStyle::PointingHand
-        })
-        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
-            cx.stop_propagation();
-            on_mouse_down(ev, window, cx);
-        })
-        .on_mouse_up(MouseButton::Left, move |ev, window, cx| {
-            cx.stop_propagation();
-            on_mouse_up(ev, window, cx);
-        })
-        .on_hover(move |hovered, window, cx| {
-            on_hover(hovered, window, cx);
-        })
         .child(canvas_el)
         .child(
             div()
@@ -834,6 +805,7 @@ pub fn render_slime_droplet(
             // Thu gọn mượt giọt `<` khi chuột rời khỏi sidebar thay vì biến mất đột ngột
             div()
                 .relative()
+                .ml(px(seam_pad))
                 .w(px(cw))
                 .h(px(ch))
                 .child(build_droplet_canvas(
@@ -846,15 +818,15 @@ pub fn render_slime_droplet(
                 .with_animation(
                     ("sidebar-droplet-anim", anim_gen),
                     Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
-                    |el, delta| {
+                    move |el, delta| {
                         el.opacity((1.0 - delta).max(0.0))
-                            .ml(px(-delta * 6.0))
+                            .ml(px(seam_pad - delta * 6.0))
                     },
                 )
                 .into_any_element()
         } else {
             div()
-                .w(px(cw))
+                .w(px(cw + seam_pad))
                 .h(px(ch))
                 .opacity(0.0)
                 .into_any_element()
@@ -865,32 +837,54 @@ pub fn render_slime_droplet(
             1 => 235,
             _ => 220,
         };
-        base_btn
-            .with_animation(
-                ("sidebar-droplet-anim", anim_gen),
-                Animation::new(Duration::from_millis(dur_ms)).with_easing(ease_out_quint()),
-                move |el, delta| match anim_mode {
-                    2 => {
-                        let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.2;
-                        el.ml(px(bounce))
-                    }
-                    1 => {
-                        let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 2.5;
-                        el.ml(px(bounce))
-                    }
-                    _ => el
-                        .opacity(0.25 + 0.75 * delta)
-                        .ml(px(-(1.0 - delta) * 6.0)),
-                },
-            )
+        let animated_visual = visual_inner.with_animation(
+            ("sidebar-droplet-anim", anim_gen),
+            Animation::new(Duration::from_millis(dur_ms)).with_easing(ease_out_quint()),
+            move |el, delta| match anim_mode {
+                2 => {
+                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.2;
+                    el.ml(px(seam_pad + bounce))
+                }
+                1 => {
+                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 2.5;
+                    el.ml(px(seam_pad + bounce))
+                }
+                _ => el
+                    .opacity(0.25 + 0.75 * delta)
+                    .ml(px(seam_pad - (1.0 - delta) * 6.0)),
+            },
+        );
+        div()
+            .id("sidebar-slime-droplet")
+            .relative()
+            .w(px(cw + seam_pad))
+            .h(px(ch))
+            .occlude()
+            .cursor(if is_dragging {
+                gpui::CursorStyle::ClosedHand
+            } else {
+                gpui::CursorStyle::PointingHand
+            })
+            .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_mouse_down(ev, window, cx);
+            })
+            .on_mouse_up(MouseButton::Left, move |ev, window, cx| {
+                cx.stop_propagation();
+                on_mouse_up(ev, window, cx);
+            })
+            .on_hover(move |hovered, window, cx| {
+                on_hover(hovered, window, cx);
+            })
+            .child(animated_visual)
             .into_any_element()
     };
 
     div()
         .absolute()
-        .left(px(left_px))
+        .left(px(left_px - seam_pad))
         .top(px(anchor_top))
-        .w(px(cw))
+        .w(px(cw + seam_pad))
         .h(px(ch))
         .child(anim_btn)
         .into_any_element()
@@ -1203,31 +1197,11 @@ pub fn render_peek_bubble_stack(
                     .gap(px(2.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(b.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(5.5))
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(pal.accent)
-                                    .text_size(px(10.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.accent_ink)
-                                    .child(badge_txt),
-                            ),
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .truncate()
+                            .child(b.name.clone()),
                     )
                     .child(
                         div()
@@ -1237,6 +1211,7 @@ pub fn render_peek_bubble_stack(
                             .child(b.preview.clone()),
                     ),
             )
+            .child(count_badge(badge_txt, pal.accent, pal.accent_ink, false))
             .child(
                 div()
                     .id(ElementId::Name(SharedString::from(format!(
