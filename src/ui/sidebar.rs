@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -561,6 +561,8 @@ pub struct SidebarView {
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
     clear_trash_confirm: bool,
+    clear_trash_gen: u64,
+    clear_trash_closed_at: Option<Instant>,
     recalled_filter_kind: usize,
     notif_filter: usize,
     search_seq: u64,
@@ -646,6 +648,8 @@ impl SidebarView {
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
             clear_trash_confirm: false,
+            clear_trash_gen: 0,
+            clear_trash_closed_at: None,
             recalled_filter_kind: 0,
             notif_filter: 0,
             search_seq: 0,
@@ -4144,10 +4148,12 @@ impl SidebarView {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(9.0))
-                            .child(icon(
+                            .child(div().flex_shrink_0().child(icon(
                                 if cur_sub == 0 {
                                     IconKind::History
                                 } else {
@@ -4155,9 +4161,11 @@ impl SidebarView {
                                 },
                                 18.0,
                                 pal.accent_fg,
-                            ))
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -4165,6 +4173,7 @@ impl SidebarView {
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
+                                            .truncate()
                                             .child(if cur_sub == 0 {
                                                 t(lang, "Tin nhắn thu hồi", "Recalled messages")
                                             } else {
@@ -4175,33 +4184,235 @@ impl SidebarView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.muted)
+                                            .truncate()
                                             .child(count_lbl),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .id("trash-refresh-btn")
-                            .size(px(30.0))
-                            .rounded(px(8.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pal.surface3))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(t(
-                                    lang,
-                                    "Quét lại tin thu hồi & thùng rác",
-                                    "Rescan recalled & trash",
-                                ))
-                                .build(window, cx)
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(cur_sub == 1 && trashed_only_count > 0, |el| {
+                                let open = self.clear_trash_confirm;
+                                let gen = self.clear_trash_gen;
+                                let st_clr = self.store.clone();
+                                let btn = div()
+                                    .id("trash-clear-all")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(if open {
+                                        hexa(0xf05d67, 0.22)
+                                    } else {
+                                        hexa(0xf05d67, 0.12)
+                                    })
+                                    .border_1()
+                                    .border_color(if open {
+                                        hexa(0xf05d67, 0.45)
+                                    } else {
+                                        hexa(0xf05d67, 0.28)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                                    .when(!open, |b| {
+                                        b.tooltip(move |window, cx| {
+                                            Tooltip::new(t(
+                                                lang,
+                                                "Xoá hẳn toàn bộ tin trong thùng rác",
+                                                "Permanently delete all trash items",
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.clear_trash_closed_at.take().is_some_and(|at| {
+                                            at.elapsed() < Duration::from_millis(300)
+                                        }) {
+                                            return;
+                                        }
+                                        this.clear_trash_confirm = !this.clear_trash_confirm;
+                                        if this.clear_trash_confirm {
+                                            this.clear_trash_gen =
+                                                this.clear_trash_gen.wrapping_add(1);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconKind::Trash, 12.0, pal.danger))
+                                    .child(t(lang, "Dọn sạch", "Clear"));
+
+                                let mut wrap = div().relative().flex_shrink_0().child(btn);
+                                if open {
+                                    let popover = div()
+                                        .id("trash-clear-popover")
+                                        .absolute()
+                                        .top(px(34.0))
+                                        .right(px(-36.0))
+                                        .w(px(236.0))
+                                        .p(px(11.0))
+                                        .rounded(px(12.0))
+                                        .bg(pal.glass)
+                                        .border_1()
+                                        .border_color(pal.border_strong)
+                                        .shadow(vec![BoxShadow {
+                                            color: hexa(
+                                                0x000000,
+                                                if pal.is_dark { 0.44 } else { 0.16 },
+                                            ),
+                                            offset: point(px(0.0), px(8.0)),
+                                            blur_radius: px(22.0),
+                                            spread_radius: px(0.0),
+                                            inset: false,
+                                        }])
+                                        .occlude()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            if this.clear_trash_confirm {
+                                                this.clear_trash_confirm = false;
+                                                this.clear_trash_closed_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.text)
+                                                        .child(if lang.is_en() {
+                                                            format!(
+                                                                "Delete {trashed_only_count} items permanently?"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Xoá hẳn {trashed_only_count} tin trong thùng rác?"
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(pal.muted)
+                                                        .child(t(
+                                                            lang,
+                                                            "Không thể khôi phục sau khi xoá. Tin nhắn ẩn vẫn được giữ lại.",
+                                                            "Cannot be undone. Hidden messages will be kept.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-cancel")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.surface2)
+                                                        .border_1()
+                                                        .border_color(pal.border)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.text2)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(pal.surface3))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.clear_trash_confirm = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(t(lang, "Huỷ", "Cancel")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-confirm")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.danger)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hex(0xffffff))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.clear_trash_confirm = false;
+                                                                chat_actions::clear_all_trashed_msgs_now(
+                                                                    st_clr.clone(),
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(t(lang, "Xoá hẳn", "Delete")),
+                                                ),
+                                        )
+                                        .with_animation(
+                                            ("trash-clear-pop", gen),
+                                            Animation::new(Duration::from_millis(160))
+                                                .with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+                                            |el, delta| {
+                                                el.opacity(delta).mt(px((1.0 - delta) * -6.0))
+                                            },
+                                        );
+                                    wrap = wrap.child(gpui::deferred(popover).with_priority(30));
+                                }
+                                el.child(wrap)
                             })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
-                            })
-                            .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            .child(
+                                div()
+                                    .id("trash-refresh-btn")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(
+                                            lang,
+                                            "Quét lại tin thu hồi & thùng rác",
+                                            "Rescan recalled & trash",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
+                                    })
+                                    .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            ),
                     ),
             )
             .child(
@@ -4242,6 +4453,7 @@ impl SidebarView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.trash_sub_tab = 0;
+                                this.clear_trash_confirm = false;
                                 cx.notify();
                             }))
                             .child(icon(
@@ -4362,118 +4574,6 @@ impl SidebarView {
                         .child(chip("rec-flt-med", t(lang, "Ảnh/Video", "Media"), 2))
                         .child(chip("rec-flt-file", t(lang, "Tệp", "Files"), 3)),
                 )
-            })
-            .when(cur_sub == 1 && trashed_only_count > 0, |el| {
-                let st_clr = self.store.clone();
-                if self.clear_trash_confirm {
-                    el.child(
-                        div()
-                            .w_full()
-                            .px(px(8.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(hexa(0xf05d67, 0.12))
-                            .border_1()
-                            .border_color(hexa(0xf05d67, 0.35))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.danger)
-                                    .child(if lang.is_en() {
-                                        format!("Permanently delete {trashed_only_count} items?")
-                                    } else {
-                                        format!("Xoá hẳn {trashed_only_count} tin thùng rác?")
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .id("trash-clear-cancel")
-                                            .px(px(7.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
-                                            .bg(pal.surface2)
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text2)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(pal.surface3))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.clear_trash_confirm = false;
-                                                cx.notify();
-                                            }))
-                                            .child(t(lang, "Huỷ", "Cancel")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("trash-clear-confirm")
-                                            .px(px(8.0))
-                                            .py(px(3.5))
-                                            .rounded(px(6.0))
-                                            .bg(pal.danger)
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(hex(0xffffff))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.clear_trash_confirm = false;
-                                                chat_actions::clear_all_trashed_msgs_now(
-                                                    st_clr.clone(),
-                                                    cx,
-                                                );
-                                                cx.notify();
-                                            }))
-                                            .child(t(lang, "Xoá hẳn", "Delete")),
-                                    ),
-                            ),
-                    )
-                } else {
-                    el.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(
-                                div()
-                                    .id("trash-clear-all")
-                                    .px(px(9.0))
-                                    .py(px(4.5))
-                                    .rounded(px(7.0))
-                                    .bg(hexa(0xf05d67, 0.12))
-                                    .border_1()
-                                    .border_color(hexa(0xf05d67, 0.30))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.danger)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.clear_trash_confirm = true;
-                                        cx.notify();
-                                    }))
-                                    .child(icon(IconKind::Trash, 12.0, pal.danger))
-                                    .child(t(lang, "Dọn sạch thùng rác", "Clear trash")),
-                            ),
-                    )
-                }
             });
 
         let scroll_handle_chk = self.trash_scroll.clone();
