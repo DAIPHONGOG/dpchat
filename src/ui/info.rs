@@ -5765,10 +5765,9 @@ pub fn render_group_card(
 
         let vp_m = window.viewport_size();
         let mem_max_h = (f32::from(vp_m.height) - 130.0).max(200.0);
+        let mem_list_h = ((members.len() as f32) * 52.0 + 4.0).min(mem_max_h);
         let mut mlist = div()
             .id("gc-mem-scroll")
-            .max_h(px(mem_max_h))
-            .overflow_y_scroll()
             .p(px(14.0))
             .flex()
             .flex_col()
@@ -5819,97 +5818,131 @@ pub fn render_group_card(
                         }),
                 );
             }
-            for (mi, mem) in members.iter().enumerate() {
-                let is_owner_m = !group.creator_id.is_empty() && mem.uid == group.creator_id;
-                let is_adm_m = mem.admin || group.admin_ids.iter().any(|id| id == &mem.uid);
-                let can_kick =
-                    is_admin && !mem.uid.is_empty() && mem.uid != my_uid && !is_owner_m && !is_adm_m;
+            let mem_count = members.len();
+            let members_rc = std::rc::Rc::new(members);
+            let creator_id = group.creator_id.clone();
+            let admin_ids: HashSet<String> = group.admin_ids.iter().cloned().collect();
+            let store_m = store.clone();
+            let gid_m = gid.clone();
+            let my_uid_m = my_uid.clone();
 
-                let display_name = if !api::looks_unresolved_uid_name(&mem.name, &mem.uid) {
-                    mem.name.clone()
-                } else {
-                    t(lang, "Thành viên Zalo", "Zalo Member").to_string()
-                };
-                let st_p = store.clone();
-                let mut mem_c = mem.clone();
-                if api::looks_unresolved_uid_name(&mem_c.name, &mem_c.uid) {
-                    mem_c.name = display_name.clone();
-                }
-                let st_k = store.clone();
-                let gid_k = gid.clone();
-                let muid_k = mem.uid.clone();
-                let mname_k = display_name.clone();
+            let vlist = gpui::uniform_list(
+                "gc-mem-uniform-list",
+                mem_count,
+                move |range, _window, cx| {
+                    let mut out = Vec::with_capacity(range.len());
+                    for mi in range {
+                        let Some(mem) = members_rc.get(mi) else {
+                            continue;
+                        };
+                        let is_owner_m = !creator_id.is_empty() && mem.uid == creator_id;
+                        let is_adm_m = mem.admin || admin_ids.contains(&mem.uid);
+                        let can_kick = is_admin
+                            && !mem.uid.is_empty()
+                            && mem.uid != my_uid_m
+                            && !is_owner_m
+                            && !is_adm_m;
 
-                let mut row = div()
-                    .id(SharedString::from(format!("gc-mfull-{mi}")))
-                    .w_full()
-                    .px(px(9.0))
-                    .py(px(7.0))
-                    .rounded(px(9.0))
-                    .bg(pal.surface2)
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(pal.surface3))
-                    .on_click(move |_, _, cx| {
-                        close_popup(&st_p, cx);
-                        social_actions::open_person_card(st_p.clone(), mem_c.clone(), cx);
-                    })
-                    .child(render_avatar(
-                        store, &mem.avatar, &display_name, 32.0, false, pal, cx,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.text)
-                            .truncate()
-                            .child(display_name),
-                    );
+                        let display_name = if !api::looks_unresolved_uid_name(&mem.name, &mem.uid) {
+                            mem.name.clone()
+                        } else {
+                            t(lang, "Thành viên Zalo", "Zalo Member").to_string()
+                        };
+                        let st_p = store_m.clone();
+                        let mut mem_c = mem.clone();
+                        if api::looks_unresolved_uid_name(&mem_c.name, &mem_c.uid) {
+                            mem_c.name = display_name.clone();
+                        }
+                        let st_k = store_m.clone();
+                        let gid_k = gid_m.clone();
+                        let muid_k = mem.uid.clone();
+                        let mname_k = display_name.clone();
 
-                if is_owner_m {
-                    row = row.child(pill_badge(
-                        t(lang, "Trưởng nhóm", "Owner"),
-                        pal.accent_soft,
-                        pal.accent_fg,
-                    ));
-                } else if is_adm_m {
-                    row = row.child(pill_badge(
-                        t(lang, "Phó nhóm", "Admin"),
-                        pal.accent_soft,
-                        pal.accent_fg,
-                    ));
-                }
-                if can_kick {
-                    row = row.child(
-                        div()
-                            .id(SharedString::from(format!("gc-mkick-{mi}")))
-                            .size(px(24.0))
-                            .rounded(px(6.0))
+                        let mut row = div()
+                            .id(SharedString::from(format!("gc-mfull-{mi}")))
+                            .w_full()
+                            .h(px(46.0))
+                            .px(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
                             .flex()
                             .items_center()
-                            .justify_center()
+                            .gap(px(9.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(hexa(0xf05d67, 0.18)))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .hover(move |s| s.bg(pal.surface3))
                             .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                social_actions::group_kick_member_now(
-                                    st_k.clone(),
-                                    gid_k.clone(),
-                                    muid_k.clone(),
-                                    mname_k.clone(),
-                                    cx,
-                                );
+                                close_popup(&st_p, cx);
+                                social_actions::open_person_card(st_p.clone(), mem_c.clone(), cx);
                             })
-                            .child(icon(IconKind::Close, 12.0, pal.danger)),
-                    );
-                }
-                mlist = mlist.child(row);
-            }
+                            .child(render_avatar(
+                                &store_m,
+                                &mem.avatar,
+                                &display_name,
+                                32.0,
+                                false,
+                                pal,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(display_name),
+                            );
+
+                        if is_owner_m {
+                            row = row.child(pill_badge(
+                                t(lang, "Trưởng nhóm", "Owner"),
+                                pal.accent_soft,
+                                pal.accent_fg,
+                            ));
+                        } else if is_adm_m {
+                            row = row.child(pill_badge(
+                                t(lang, "Phó nhóm", "Admin"),
+                                pal.accent_soft,
+                                pal.accent_fg,
+                            ));
+                        }
+                        if can_kick {
+                            row = row.child(
+                                div()
+                                    .id(SharedString::from(format!("gc-mkick-{mi}")))
+                                    .size(px(24.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hexa(0xf05d67, 0.18)))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        social_actions::group_kick_member_now(
+                                            st_k.clone(),
+                                            gid_k.clone(),
+                                            muid_k.clone(),
+                                            mname_k.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Close, 12.0, pal.danger)),
+                            );
+                        }
+                        out.push(div().w_full().h(px(52.0)).pb(px(6.0)).child(row));
+                    }
+                    out
+                },
+            )
+            .w_full()
+            .h(px(mem_list_h));
+
+            mlist = mlist.child(vlist);
         }
 
         div()
