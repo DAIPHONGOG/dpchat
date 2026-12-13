@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, ElementId, Entity, FontWeight,
-    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Path, PathBuilder,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement, Path, PathBuilder,
     Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, div,
     ease_out_quint, linear_color_stop, linear_gradient, point, px,
 };
@@ -742,6 +742,7 @@ pub fn render_slime_droplet(
     anim_gen: u64,
     pal: Palette,
     on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_mouse_up: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     // Khi hover nhẹ nhàng nở rộng thêm +1.6px để tạo cảm giác đàn hồi sống động kể cả khi chưa có số
@@ -797,6 +798,7 @@ pub fn render_slime_droplet(
         .relative()
         .w(px(cw))
         .h(px(ch))
+        .occlude()
         .cursor(if is_dragging {
             gpui::CursorStyle::ClosedHand
         } else {
@@ -805,6 +807,10 @@ pub fn render_slime_droplet(
         .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
             cx.stop_propagation();
             on_mouse_down(ev, window, cx);
+        })
+        .on_mouse_up(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_mouse_up(ev, window, cx);
         })
         .on_hover(move |hovered, window, cx| {
             on_hover(hovered, window, cx);
