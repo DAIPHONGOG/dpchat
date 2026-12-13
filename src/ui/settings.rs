@@ -1782,6 +1782,60 @@ impl SettingsModalView {
                                     )),
                             ),
                     )
+                    // 5. Thanh đếm ngược phía dưới bubble (mặc định tắt)
+                    .child({
+                        let st_bar = self.store.clone();
+                        let bar_on = cfg.sidebar_bubble_timer_bar;
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Thanh đếm ngược dưới bubble",
+                                                "Bubble countdown bar",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .child(t(
+                                                lang,
+                                                "Hiện vạch thời gian chạy cạn dưới mép thẻ thông báo",
+                                                "Show remaining time bar along the bottom edge",
+                                            )),
+                                    ),
+                            )
+                            .child(studio_switch(
+                                "scfg-timer-bar-sw",
+                                bar_on,
+                                false,
+                                pal,
+                                move |v, window, cx| {
+                                    apply_shell_patch(
+                                        &st_bar,
+                                        json!({ "sidebar_bubble_timer_bar": v }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                },
+                            ))
+                    })
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -1829,6 +1883,7 @@ impl SettingsModalView {
                                         "sidebar_droplet_fullness": 35,
                                         "sidebar_droplet_color": "red",
                                         "sidebar_bubble_ttl_ms": 3000,
+                                        "sidebar_bubble_timer_bar": false,
                                         "sidebar_droplet_y_ratio": 0.46
                                     }),
                                     Some(window),
