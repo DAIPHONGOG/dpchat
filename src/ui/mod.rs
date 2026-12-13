@@ -92,11 +92,18 @@ pub struct RootShell {
     was_droplet_sprouted: bool,
     droplet_dragging: bool,
     droplet_drag_start_y: f32,
-    droplet_drag_last_y: f32,
     droplet_drag_start_ratio: f32,
     droplet_drag_moved: bool,
+    droplet_target_y_ratio: f32,
     droplet_y_ratio: f32,
+    droplet_vel_y: f32,
     droplet_slime_skew: f32,
+    droplet_slime_skew_vel: f32,
+    slime_spring_running: bool,
+    last_stage_h: f32,
+    dock_slide_progress: f32,
+    dock_slide_target: f32,
+    dock_slide_seq: u64,
     hover_edge_seq: u64,
     _subs: Vec<Subscription>,
 }
@@ -233,14 +240,16 @@ impl RootShell {
             }
         }));
 
-        let (initial_theme, initial_primary, initial_drop_y) = {
+        let (initial_theme, initial_primary, initial_drop_y, initial_collapsed) = {
             let s = store.read(cx);
             (
                 s.shell_settings.theme.clone(),
                 s.shell_settings.primary_color.clone(),
                 s.shell_settings.sidebar_droplet_y_ratio.clamp(0.12, 0.88),
+                s.desktop_sidebar_collapsed,
             )
         };
+        let initial_dock_p = if initial_collapsed { 0.0 } else { 1.0 };
         theme::set_primary_color(&initial_primary);
         theme::sync_window_appearance(window.appearance());
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
@@ -287,14 +296,105 @@ impl RootShell {
             was_droplet_sprouted: false,
             droplet_dragging: false,
             droplet_drag_start_y: 0.0,
-            droplet_drag_last_y: 0.0,
             droplet_drag_start_ratio: initial_drop_y,
             droplet_drag_moved: false,
+            droplet_target_y_ratio: initial_drop_y,
             droplet_y_ratio: initial_drop_y,
+            droplet_vel_y: 0.0,
             droplet_slime_skew: 0.0,
+            droplet_slime_skew_vel: 0.0,
+            slime_spring_running: false,
+            last_stage_h: 640.0,
+            dock_slide_progress: initial_dock_p,
+            dock_slide_target: initial_dock_p,
+            dock_slide_seq: 0,
             hover_edge_seq: 0,
             _subs: subs,
         }
+    }
+
+    /// Khởi chạy vòng vật lý lò xo slime 120Hz (bám Y mềm + rung thạch khi thả tay, tự ngủ về 0% CPU khi dừng).
+    fn start_slime_spring(&mut self, cx: &mut Context<Self>) {
+        if self.slime_spring_running {
+            return;
+        }
+        self.slime_spring_running = true;
+        cx.spawn(async move |weak, cx| {
+            let mut last = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let now = std::time::Instant::now();
+                let dt = now.duration_since(last).as_secs_f32().clamp(0.004, 0.032);
+                last = now;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        let settled = sidebar_edge::step_slime_spring(
+                            dt,
+                            this.droplet_dragging,
+                            this.last_stage_h,
+                            this.droplet_target_y_ratio,
+                            &mut this.droplet_y_ratio,
+                            &mut this.droplet_vel_y,
+                            &mut this.droplet_slime_skew,
+                            &mut this.droplet_slime_skew_vel,
+                        );
+                        cx.notify();
+                        if settled {
+                            this.slime_spring_running = false;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Trượt mượt thanh Rail + Sidebar cố định (`0.0 <-> 1.0`, 260ms 120Hz `ease_drawer`),
+    /// hỗ trợ đảo chiều ngay giữa chừng khi người dùng bấm nhanh hoặc nhấn `Ctrl+B`.
+    fn start_dock_slide(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        let target = if collapsed { 0.0f32 } else { 1.0f32 };
+        self.dock_slide_target = target;
+        let from = self.dock_slide_progress;
+        if (from - target).abs() < 0.002 {
+            self.dock_slide_progress = target;
+            return;
+        }
+        self.dock_slide_seq = self.dock_slide_seq.wrapping_add(1);
+        let seq = self.dock_slide_seq;
+        let total_secs = 0.26f32 * (from - target).abs().clamp(0.35, 1.0);
+        cx.spawn(async move |weak, cx| {
+            let start = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let t = (start.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
+                let eased = sidebar_edge::ease_drawer(t);
+                let val = from + (target - from) * eased;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.dock_slide_seq != seq {
+                            return false;
+                        }
+                        this.dock_slide_progress = if t >= 1.0 { target } else { val };
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_key_down(
@@ -820,8 +920,13 @@ impl Render for RootShell {
             )
         };
 
-        if !self.droplet_dragging && (self.droplet_y_ratio - cfg_drop_y_ratio).abs() > 0.001 {
-            self.droplet_y_ratio = cfg_drop_y_ratio.clamp(0.12, 0.88);
+        if !self.droplet_dragging
+            && !self.slime_spring_running
+            && (self.droplet_y_ratio - cfg_drop_y_ratio).abs() > 0.001
+        {
+            let clamped = cfg_drop_y_ratio.clamp(0.12, 0.88);
+            self.droplet_y_ratio = clamped;
+            self.droplet_target_y_ratio = clamped;
         }
 
         if theme_name != self.last_theme || primary_color != self.last_primary {
@@ -910,6 +1015,10 @@ impl Render for RootShell {
 
         let has_call_bar = call_bar.is_some();
         let stage_h_f32 = (vh as f32 - if needs_csd { 34.0 } else { 0.0 } - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
+        self.last_stage_h = stage_h_f32;
+        if !is_compact && (desktop_sidebar_collapsed != (self.dock_slide_target < 0.5)) {
+            self.start_dock_slide(desktop_sidebar_collapsed, cx);
+        }
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
@@ -923,27 +1032,28 @@ impl Render for RootShell {
                 if dy.abs() >= 5.0 {
                     this.droplet_drag_moved = true;
                 }
-                let step = y - this.droplet_drag_last_y;
-                this.droplet_drag_last_y = y;
-                this.droplet_y_ratio = (this.droplet_drag_start_ratio + dy / stage_h_f32).clamp(0.12, 0.88);
-                this.droplet_slime_skew = (this.droplet_slime_skew * 0.55 + step * 1.45).clamp(-22.0, 22.0);
-                cx.notify();
+                this.droplet_target_y_ratio =
+                    (this.droplet_drag_start_ratio + dy / this.last_stage_h).clamp(0.12, 0.88);
+                this.start_slime_spring(cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if !this.droplet_dragging {
                     return;
                 }
                 this.droplet_dragging = false;
-                this.droplet_slime_skew = 0.0;
                 if this.droplet_drag_moved {
-                    let ratio = this.droplet_y_ratio.clamp(0.12, 0.88);
+                    let ratio = this.droplet_target_y_ratio.clamp(0.12, 0.88);
                     let updated = system::SystemManager::update_shell_settings(
                         serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
                     );
                     this.store.update(cx, |s, _| {
                         s.shell_settings = updated;
                     });
+                    // Giữ lò xo chạy tiếp ~300ms để tạo độ rung thạch (jelly wobble) mềm rồi tự ngủ
+                    this.start_slime_spring(cx);
                 } else {
+                    this.droplet_slime_skew = 0.0;
+                    this.droplet_slime_skew_vel = 0.0;
                     let (was_collapsed, was_drawer) = {
                         let s = this.store.read(cx);
                         (s.desktop_sidebar_collapsed, s.collapsed_drawer_open)
@@ -1015,15 +1125,23 @@ impl Render for RootShell {
             .min_w(px(0.0))
             .overflow_hidden();
 
+        let dock_p = if is_compact {
+            0.0
+        } else {
+            self.dock_slide_progress.clamp(0.0, 1.0)
+        };
+        let dock_sliding = !is_compact && dock_p > 0.002 && dock_p < 0.998;
         if is_compact {
             body = body.child(rail::render_rail(&self.store, window, cx));
-        } else if !desktop_collapsed {
+        } else if dock_p > 0.002 {
+            let nav_w = sidebar_edge::NAV_PANEL_WIDTH_PX * dock_p;
+            let shift_x = -sidebar_edge::NAV_PANEL_WIDTH_PX * (1.0 - dock_p);
             let nav_docked = div()
                 .id("desktop-nav-docked")
-                .flex()
-                .flex_row()
+                .w(px(nav_w))
                 .h_full()
                 .flex_shrink_0()
+                .overflow_hidden()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if *hovered {
                         this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
@@ -1048,8 +1166,16 @@ impl Render for RootShell {
                         .detach();
                     }
                 }))
-                .child(rail::render_rail(&self.store, window, cx))
-                .child(self.sidebar.clone());
+                .child(
+                    div()
+                        .w(px(sidebar_edge::NAV_PANEL_WIDTH_PX))
+                        .h_full()
+                        .ml(px(shift_x))
+                        .flex()
+                        .flex_row()
+                        .child(rail::render_rail(&self.store, window, cx))
+                        .child(self.sidebar.clone()),
+                );
             body = body.child(nav_docked);
         }
 
@@ -1212,10 +1338,10 @@ impl Render for RootShell {
             );
             let drop_center_y =
                 sidebar_edge::droplet_center_y(self.droplet_y_ratio, geom.height, stage_h_f32);
-            let drop_left = if nav_visually_open {
+            let drop_left = if show_desktop_floating_nav {
                 sidebar_edge::NAV_PANEL_WIDTH_PX
             } else {
-                0.0
+                sidebar_edge::NAV_PANEL_WIDTH_PX * dock_p
             };
             let is_hover_mode = sidebar_reveal_mode == "hover";
             let use_primary_dye = drop_color_mode == "primary";
@@ -1251,7 +1377,7 @@ impl Render for RootShell {
                     .id("desktop-floating-pin-btn")
                     .absolute()
                     .left(px(11.0))
-                    .bottom(px(58.0))
+                    .bottom(px(60.0))
                     .size(px(42.0))
                     .rounded(px(11.0))
                     .bg(pal.accent_soft)
@@ -1459,9 +1585,12 @@ impl Render for RootShell {
                 }
             }
 
-            // 3) Tay nắm giọt nước đàn hồi (luôn hiện khi thu gọn; khi mở chỉ mọc `<` lúc hover sidebar/giọt)
-            let sprouted =
-                !nav_visually_open || self.nav_hovered || self.droplet_hovered || self.droplet_dragging;
+            // 3) Tay nắm giọt nước đàn hồi (luôn hiện khi thu gọn hoặc đang trượt; khi mở chỉ mọc `<` lúc hover sidebar/giọt)
+            let sprouted = !nav_visually_open
+                || dock_sliding
+                || self.nav_hovered
+                || self.droplet_hovered
+                || self.droplet_dragging;
             if sprouted && !self.was_droplet_sprouted {
                 self.droplet_sprout_gen = self.droplet_sprout_gen.wrapping_add(1);
             }
@@ -1486,13 +1615,12 @@ impl Render for RootShell {
                     view_down.update(cx, |this, cx| {
                         this.droplet_dragging = true;
                         this.droplet_drag_start_y = y;
-                        this.droplet_drag_last_y = y;
-                        this.droplet_drag_start_ratio = this.droplet_y_ratio;
+                        this.droplet_drag_start_ratio = this.droplet_target_y_ratio;
                         this.droplet_drag_moved = false;
-                        this.droplet_slime_skew = 0.0;
                         this.store.update(cx, |s, _| {
                             s.unread_peek_open = false;
                         });
+                        this.start_slime_spring(cx);
                         cx.notify();
                     });
                 },
