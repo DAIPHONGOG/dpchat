@@ -268,7 +268,7 @@ pub fn render_reaction_pills(
         return None;
     }
 
-    let (quick_code, has_my_react, hover_has_self, hover_lines) = {
+    let (quick_code, has_my_react) = {
         let s = store.read(cx);
         let qc = if s.quick_react_code.trim().is_empty() {
             "/-heart".to_string()
@@ -276,38 +276,7 @@ pub fn render_reaction_pills(
             s.quick_react_code.clone()
         };
         let mine_rx = my_reaction(&s.messages, msg_idx, &s.my_uid).is_some();
-        let (saw_self, lines) = if total > 0 {
-            let lang = s.lang();
-            let (peer_name, is_group) = s
-                .active_thread()
-                .map(|th| (th.name.clone(), th.group))
-                .unwrap_or_default();
-            let extra_map = crate::ui::menu::snapshot_react_profiles();
-            let people = reaction_people(msg, &s.my_uid, &peer_name, is_group);
-            let mut saw_self = mine_rx;
-            let mut others = Vec::new();
-            for p in people {
-                if !s.my_uid.is_empty() && p.uid == s.my_uid {
-                    saw_self = true;
-                    continue;
-                }
-                let (resolved, _) =
-                    crate::ui::common::resolve_person_identity(s, &p.uid, &p.name, &extra_map);
-                let clean = resolved.trim().to_string();
-                let label = if clean.is_empty() {
-                    t(lang, "Người dùng", "User").to_string()
-                } else {
-                    clean
-                };
-                if !others.contains(&label) {
-                    others.push(label);
-                }
-            }
-            (saw_self, format_reaction_hover_lines(&others, saw_self, lang))
-        } else {
-            (mine_rx, Vec::new())
-        };
-        (qc, mine_rx, saw_self, lines)
+        (qc, mine_rx)
     };
 
     let previews = reaction_preview(msg, 3);
@@ -315,6 +284,8 @@ pub fn render_reaction_pills(
 
     if total > 0 {
         let st_detail = store.clone();
+        let st_tip = store.clone();
+        let msg_for_tip = msg.clone();
         let pill_bg = if pal.is_dark { pal.surface2 } else { hex(0xffffff) };
         let pill_hover = pal.surface3;
         let pill_border = if has_my_react {
@@ -322,7 +293,14 @@ pub fn render_reaction_pills(
         } else {
             pal.border_strong
         };
-        let pill_id = ElementId::Name(SharedString::from(format!("rx-pill-{msg_idx}")));
+        let pill_key = if !msg.id.is_empty() {
+            msg.id.clone()
+        } else if !msg.cli_id.is_empty() {
+            msg.cli_id.clone()
+        } else {
+            format!("idx-{msg_idx}")
+        };
+        let pill_id = ElementId::Name(SharedString::from(format!("rx-pill-{pill_key}")));
         let mut pill = div()
             .id(pill_id)
             .flex()
@@ -348,28 +326,72 @@ pub fn render_reaction_pills(
                     cx.notify();
                 });
             })
-            .when(!hover_lines.is_empty(), |el| {
-                let tip_lines = hover_lines.clone();
-                el.tooltip(move |_window, cx| {
-                    let lines = tip_lines.clone();
-                    let bg = if pal.is_dark { pal.surface2 } else { hex(0x1e293b) };
-                    let border = if pal.is_dark {
-                        pal.border_strong
-                    } else {
-                        hexa(0xffffff, 0.14)
-                    };
-                    let fg_main = if pal.is_dark { pal.text } else { hex(0xf8fafc) };
-                    let fg_muted = if pal.is_dark { pal.muted } else { hex(0xcbd5e1) };
-                    cx.new(|_| ReactionHoverTooltip {
-                        lines,
-                        has_self: hover_has_self,
-                        bg,
-                        border,
-                        fg_main,
-                        fg_muted,
-                    })
-                    .into()
+            .tooltip(move |_window, cx| {
+                let (saw_self, lines, has_more_row) = {
+                    let s = st_tip.read(cx);
+                    let lang = s.lang();
+                    let (peer_name, is_group) = s
+                        .active_thread()
+                        .map(|th| (th.name.clone(), th.group))
+                        .unwrap_or_default();
+                    let extra_map = crate::ui::menu::snapshot_react_profiles();
+                    let people = reaction_people(&msg_for_tip, &s.my_uid, &peer_name, is_group);
+                    let mut saw_self = has_my_react;
+                    let mut seen_uids = std::collections::HashSet::new();
+                    let mut others = Vec::new();
+                    for p in people {
+                        if !s.my_uid.is_empty() && p.uid == s.my_uid {
+                            saw_self = true;
+                            continue;
+                        }
+                        let dedup_key = if !p.uid.is_empty() {
+                            format!("uid:{}", p.uid)
+                        } else {
+                            format!("name:{}", p.name.trim())
+                        };
+                        if !seen_uids.insert(dedup_key) {
+                            continue;
+                        }
+                        let (resolved, _) = crate::ui::common::resolve_person_identity(
+                            s,
+                            &p.uid,
+                            &p.name,
+                            &extra_map,
+                        );
+                        let clean = resolved.trim().to_string();
+                        let label = if clean.is_empty() {
+                            t(lang, "Người dùng", "User").to_string()
+                        } else {
+                            clean
+                        };
+                        others.push(label);
+                    }
+                    let max_others = if saw_self { 4usize } else { 5usize };
+                    let has_more = others.len() > max_others;
+                    (
+                        saw_self,
+                        format_reaction_hover_lines(&others, saw_self, lang),
+                        has_more,
+                    )
+                };
+                let bg = if pal.is_dark { pal.surface2 } else { hex(0x1e293b) };
+                let border = if pal.is_dark {
+                    pal.border_strong
+                } else {
+                    hexa(0xffffff, 0.14)
+                };
+                let fg_main = if pal.is_dark { pal.text } else { hex(0xf8fafc) };
+                let fg_muted = if pal.is_dark { pal.muted } else { hex(0xcbd5e1) };
+                cx.new(|_| ReactionHoverTooltip {
+                    lines,
+                    has_self: saw_self,
+                    has_more_row,
+                    bg,
+                    border,
+                    fg_main,
+                    fg_muted,
                 })
+                .into()
             });
 
         for code in previews {
@@ -388,7 +410,7 @@ pub fn render_reaction_pills(
         );
         // Hiệu ứng pop 220ms mỗi khi tổng số reaction thay đổi (khớp `PILL_POP_MS = 220` trên `main`).
         let anim_pill = pill.with_animation(
-            ElementId::Name(SharedString::from(format!("rx-pop-{msg_idx}-{total}"))),
+            ElementId::Name(SharedString::from(format!("rx-pop-{pill_key}-{total}"))),
             Animation::new(Duration::from_millis(PILL_POP_MS)).with_easing(gpui::ease_out_quint()),
             |el, delta| {
                 let lift = (1.0 - delta) * 4.0;
@@ -575,6 +597,7 @@ pub fn render_heart_bursts(
 struct ReactionHoverTooltip {
     lines: Vec<String>,
     has_self: bool,
+    has_more_row: bool,
     bg: Hsla,
     border: Hsla,
     fg_main: Hsla,
@@ -605,9 +628,7 @@ impl Render for ReactionHoverTooltip {
 
         for (idx, line) in self.lines.iter().enumerate() {
             let is_self_row = self.has_self && idx == 0;
-            let is_more_row = total_lines > 1
-                && idx + 1 == total_lines
-                && (line.starts_with("và ") || line.starts_with("and "));
+            let is_more_row = self.has_more_row && total_lines > 1 && idx + 1 == total_lines;
             let mut row = div()
                 .text_size(px(12.0))
                 .line_height(px(16.0))

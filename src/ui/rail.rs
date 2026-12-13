@@ -66,7 +66,7 @@ fn rail_nav_btn(
     pal: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let light_ink_rgb = crate::ui::theme::contrast_ink_rgb(pal.accent_rgb);
+    let light_ink_rgb = pal.rail_ink_rgb;
     let (bg, border, icon_color, hover_bg) = if studio {
         if active {
             (
@@ -83,7 +83,7 @@ fn rail_nav_btn(
                 if pal.is_dark {
                     pal.accent_fg
                 } else {
-                    pal.accent_ink
+                    pal.rail_ink
                 },
                 if pal.is_dark {
                     hexa(pal.accent_rgb, 0.24)
@@ -106,7 +106,7 @@ fn rail_nav_btn(
                 if pal.is_dark {
                     pal.accent_fg
                 } else {
-                    pal.accent_ink
+                    pal.rail_ink
                 },
                 if pal.is_dark {
                     hexa(pal.accent_rgb, 0.22)
@@ -126,7 +126,7 @@ fn rail_nav_btn(
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                pal.accent_ink
+                pal.rail_ink
             },
             pal.rail_active,
         )
@@ -165,7 +165,7 @@ fn rail_nav_btn(
             let (badge_bg, badge_fg) = if pal.is_dark {
                 (pal.surface3, pal.muted)
             } else {
-                (hexa(0xffffff, 0.24), hex(0xffffff))
+                (hexa(pal.rail_ink_rgb, 0.22), pal.rail_ink)
             };
             btn = btn.child(
                 div()
@@ -263,9 +263,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     let name_click = me_name;
     let av_click = avatar.clone();
     let me_ring = if pal.is_dark {
-        hexa(0x7cb9ff, 0.30)
+        pal.accent_border
     } else {
-        hexa(0xffffff, 0.35)
+        hexa(pal.rail_ink_rgb, 0.35)
     };
     let me_tip = SharedString::from(display_name.clone());
     let me_btn = div()
@@ -439,7 +439,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         }
         _ => t(lang, "Thiết lập", "Settings").into(),
     };
-    let light_ink_rgb = crate::ui::theme::contrast_ink_rgb(pal.accent_rgb);
+    let light_ink_rgb = pal.rail_ink_rgb;
     let (set_bg, set_border, set_icon_color, set_hover_bg) = if settings_open {
         (
             if pal.is_dark {
@@ -455,7 +455,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                pal.accent_ink
+                pal.rail_ink
             },
             if pal.is_dark {
                 hexa(pal.accent_rgb, 0.24)
@@ -478,7 +478,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                pal.accent_ink
+                pal.rail_ink
             },
             if pal.is_dark {
                 hexa(pal.accent_rgb, 0.22)

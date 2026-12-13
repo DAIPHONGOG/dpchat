@@ -43,7 +43,11 @@ pub const PRIMARY_PRESETS: &[(&str, &str, &str)] = &[
 
 /// Giải mã chuỗi mã màu hex (`#rrggbb`, `rrggbb`, `#rgb`) thành RGB 24-bit.
 pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
-    let s = raw.trim().trim_start_matches('#');
+    let trimmed = raw.trim();
+    let s = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     if s.len() == 6 {
         u32::from_str_radix(s, 16).ok()
     } else if s.len() == 3 {
@@ -101,9 +105,9 @@ pub fn rgb_to_hsv(rgb: u32) -> (f32, f32, f32) {
 
 /// Chuyển hệ màu HSV (`h`: `0.0..360.0`, `s`: `0.0..=1.0`, `v`: `0.0..=1.0`) về RGB 24-bit.
 pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
-    let h = h.rem_euclid(360.0);
-    let s = s.clamp(0.0, 1.0);
-    let v = v.clamp(0.0, 1.0);
+    let h = if h.is_finite() { h.rem_euclid(360.0) } else { 0.0 };
+    let s = if s.is_finite() { s.clamp(0.0, 1.0) } else { 0.0 };
+    let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
     let c = v * s;
     let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
     let m = v - c;
@@ -129,7 +133,7 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
 /// Pha trộn tuyến tính hai màu RGB 24-bit (`t = 0.0 -> a`, `t = 1.0 -> b`).
 #[inline]
 pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
-    let t = t.clamp(0.0, 1.0);
+    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     let ar = ((a >> 16) & 0xff) as f32;
     let ag = ((a >> 8) & 0xff) as f32;
     let ab = (a & 0xff) as f32;
@@ -147,7 +151,7 @@ pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
 pub fn relative_luminance(rgb: u32) -> f32 {
     fn lin(c: u32) -> f32 {
         let s = (c as f32) / 255.0;
-        if s <= 0.03928 {
+        if s <= 0.04045 {
             s / 12.92
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
@@ -160,10 +164,10 @@ pub fn relative_luminance(rgb: u32) -> f32 {
 }
 
 /// Chọn màu chữ/icon đối lập tương phản cao trên nền `bg_rgb`:
-/// nền sáng (`L > 0.36`) dùng mực tối `#0b1220`, nền đậm dùng trắng `#ffffff`.
+/// nền sáng (`L > 0.24`) dùng mực tối `#0b1220`, nền đậm dùng trắng `#ffffff`.
 #[inline]
 pub fn contrast_ink_rgb(bg_rgb: u32) -> u32 {
-    if relative_luminance(bg_rgb) > 0.36 {
+    if relative_luminance(bg_rgb) > 0.24 {
         0x0b1220
     } else {
         0xffffff
@@ -278,6 +282,8 @@ pub struct Palette {
     pub bg2: Hsla,
     pub rail: Hsla,
     pub rail_fg: Hsla,
+    pub rail_ink_rgb: u32,
+    pub rail_ink: Hsla,
     pub rail_hover: Hsla,
     pub rail_active: Hsla,
     pub panel2: Hsla,
@@ -371,6 +377,8 @@ pub fn dark_palette() -> Palette {
         bg2: hex(0x0b0f17),
         rail: hex(0x07090f),
         rail_fg: hex(0x8a97ad),
+        rail_ink_rgb: 0xffffff,
+        rail_ink: hex(0xffffff),
         rail_hover: hexa(0xffffff, 0.07),
         rail_active: hexa(acc_rgb, 0.17),
         panel2: hex(0x121826),
@@ -454,6 +462,8 @@ pub fn light_palette() -> Palette {
         bg2: hex(0xffffff),
         rail: hex(rail_rgb),
         rail_fg: hexa(rail_ink, 0.86),
+        rail_ink_rgb: rail_ink,
+        rail_ink: hex(rail_ink),
         rail_hover: hexa(rail_ink, 0.14),
         rail_active: hexa(rail_ink, 0.22),
         panel2: hex(0xf7f7f5),
@@ -583,7 +593,7 @@ fn apply_component_palette(th: &mut Theme, pal: Palette) {
     c.danger = pal.danger;
     c.danger_hover = pal.danger;
     c.danger_active = pal.danger;
-    c.danger_foreground = pal.accent_ink;
+    c.danger_foreground = hex(0xffffff);
     c.link = pal.accent_fg;
     c.link_hover = pal.accent2;
     c.link_active = pal.accent;
@@ -675,13 +685,34 @@ mod tests {
         assert_eq!(parse_hex_rgb("#fff"), Some(0xffffff));
         assert_eq!(parse_hex_rgb("xyz"), None);
 
-        // Màu đậm dùng chữ/icon trắng; màu sáng dùng chữ/icon tối đối lập.
+        // Màu đậm dùng chữ/icon trắng; màu sáng (kể cả Cam năng động #f97316) dùng mực tối đối lập.
         assert_eq!(contrast_ink_rgb(0x0b7cff), 0xffffff);
         assert_eq!(contrast_ink_rgb(0x8b5cf6), 0xffffff);
         assert_eq!(contrast_ink_rgb(0xe11d48), 0xffffff);
+        assert_eq!(contrast_ink_rgb(0xf97316), 0x0b1220);
+        assert_eq!(contrast_ink_rgb(0x10b981), 0x0b1220);
         assert_eq!(contrast_ink_rgb(0xeab308), 0x0b1220);
         assert_eq!(contrast_ink_rgb(0x06b6d4), 0x0b1220);
         assert_eq!(contrast_ink_rgb(0xffffff), 0x0b1220);
+
+        // Chặn chuỗi hex giả dạng có dấu `+` hoặc nhiều `#`.
+        assert_eq!(parse_hex_rgb("#+12345"), None);
+        assert_eq!(parse_hex_rgb("###0b7cff"), None);
+        assert_eq!(parse_hex_rgb("+00000"), None);
+
+        // NaN / Inf không làm lệch màu hoặc panic.
+        assert_eq!(hsv_to_rgb(f32::NAN, f32::INFINITY, f32::NEG_INFINITY), 0x000000);
+        assert_eq!(mix_rgb(0x112233, 0xaabbcc, f32::NAN), 0x112233);
+
+        // Mọi preset màu chủ đạo phải có tỉ lệ tương phản >= 3.5:1 với contrast_ink_rgb.
+        for (hex_str, _, _) in PRIMARY_PRESETS {
+            let bg = parse_hex_rgb(hex_str).expect("valid preset");
+            let ink = contrast_ink_rgb(bg);
+            let l1 = relative_luminance(bg);
+            let l2 = relative_luminance(ink);
+            let ratio = (l1.max(l2) + 0.05) / (l1.min(l2) + 0.05);
+            assert!(ratio >= 3.5, "preset {hex_str} contrast ratio too low: {ratio:.2}");
+        }
 
         // Chữ accent trên nền tối luôn đủ sáng, trên nền sáng luôn đủ đậm.
         assert!(relative_luminance(readable_accent_fg_rgb(0x1e3a8a, true)) >= 0.34);

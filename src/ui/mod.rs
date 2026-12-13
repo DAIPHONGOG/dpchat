@@ -83,6 +83,7 @@ pub struct RootShell {
     prev_group_open: bool,
     last_theme: String,
     last_primary: String,
+    raw_nav_hovered: bool,
     nav_hovered: bool,
     droplet_hovered: bool,
     peek_popover_hovered: bool,
@@ -145,9 +146,6 @@ impl RootShell {
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
 
         let mut subs = Vec::new();
-        subs.push(cx.observe_window_activation(window, |_this, window, _cx| {
-            system::SystemManager::set_window_focused(window.is_window_active());
-        }));
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
             let unread = this.store.read(cx).unread_total();
             if unread != this.last_title_unread {
@@ -197,7 +195,9 @@ impl RootShell {
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
-            if active && this.store.read(cx).logged_in {
+            if !active {
+                this.cancel_droplet_drag(cx);
+            } else if this.store.read(cx).logged_in {
                 chat_actions::mark_active_read_now(this.store.clone(), cx);
             }
         }));
@@ -292,6 +292,7 @@ impl RootShell {
             prev_group_open: false,
             last_theme: initial_theme,
             last_primary: initial_primary,
+            raw_nav_hovered: false,
             nav_hovered: false,
             droplet_hovered: false,
             peek_popover_hovered: false,
@@ -524,13 +525,47 @@ impl RootShell {
         if !was_open {
             return;
         }
+        self.raw_nav_hovered = false;
         self.nav_hovered = false;
         self.droplet_hovered = false;
         self.store.update(cx, |s, cx| {
             s.collapsed_drawer_open = false;
+            s.side_filter_open = false;
             cx.notify();
         });
         self.start_floating_slide(false, cx);
+        cx.notify();
+    }
+
+    /// Kiểm tra xem sidebar đang mở popover/menu nổi nào cần giữ ngăn kéo hover không tự đóng.
+    fn has_sidebar_blocking_popover(&self, cx: &App) -> bool {
+        let s = self.store.read(cx);
+        s.side_filter_open
+            || s.thread_menu.is_some()
+            || s.side_ctx.is_some()
+            || self.sidebar.read(cx).has_open_popover()
+    }
+
+    /// Huỷ trạng thái kéo giọt nước an toàn (khi mất focus cửa sổ, nhấn Escape hoặc đăng xuất).
+    fn cancel_droplet_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.droplet_dragging {
+            return;
+        }
+        let moved = self.droplet_drag_moved;
+        self.droplet_dragging = false;
+        self.droplet_drag_moved = false;
+        self.droplet_hovered = false;
+        self.hover_edge_seq = self.hover_edge_seq.wrapping_add(1);
+        if moved {
+            let ratio = self.droplet_target_y_ratio.clamp(0.12, 0.88);
+            let updated = system::SystemManager::update_shell_settings(
+                serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
+            );
+            self.store.update(cx, |s, _| {
+                s.shell_settings = updated;
+            });
+        }
+        self.start_slime_spring(cx);
         cx.notify();
     }
 
@@ -605,6 +640,21 @@ impl RootShell {
         let shift = event.keystroke.modifiers.shift;
 
         if key == "escape" {
+            if self.droplet_dragging {
+                self.cancel_droplet_drag(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.store.read(cx).settings_open
+                && self.settings_modal.update(cx, |m, cx| m.handle_escape(cx))
+            {
+                cx.stop_propagation();
+                return;
+            }
+            if self.sidebar.update(cx, |s, cx| s.handle_escape(cx)) {
+                cx.stop_propagation();
+                return;
+            }
             crate::system::sound::stop_preview();
             let had_modal_or_popover = self.store.update(cx, |s, cx| {
                 if s.playing_voice_url.is_some() {
@@ -1154,14 +1204,31 @@ impl Render for RootShell {
             )
         };
 
+        let clamped_cfg_drop_y = cfg_drop_y_ratio.clamp(0.12, 0.88);
         if !self.droplet_dragging
             && !self.slime_spring_running
-            && (self.droplet_y_ratio - cfg_drop_y_ratio).abs() > 0.001
+            && (self.droplet_y_ratio - clamped_cfg_drop_y).abs() > 0.001
         {
-            let clamped = cfg_drop_y_ratio.clamp(0.12, 0.88);
-            self.droplet_y_ratio = clamped;
-            self.droplet_target_y_ratio = clamped;
+            self.droplet_y_ratio = clamped_cfg_drop_y;
+            self.droplet_target_y_ratio = clamped_cfg_drop_y;
         }
+
+        if self.droplet_dragging && (!logged_in || !window.is_window_active()) {
+            self.droplet_dragging = false;
+            self.droplet_drag_moved = false;
+            self.droplet_hovered = false;
+        }
+
+        let unread_peek_open = if unread_peek_open && total_visible_unread == 0 {
+            self.peek_popover_hovered = false;
+            self.unread_peek_closing = false;
+            self.store.update(cx, |s, _| {
+                s.unread_peek_open = false;
+            });
+            false
+        } else {
+            unread_peek_open
+        };
 
         if theme_name != self.last_theme || primary_color != self.last_primary {
             self.last_theme = theme_name.clone();
@@ -1245,6 +1312,18 @@ impl Render for RootShell {
         let stage_h_f32 = (vh as f32 - if needs_csd { 34.0 } else { 0.0 } - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
         self.last_stage_h = stage_h_f32;
         let effective_collapsed = is_compact || desktop_sidebar_collapsed;
+        if !effective_collapsed && self.floating_slide_progress > 0.002 {
+            // Bàn giao mượt tiến độ từ ngăn kéo nổi sang docked để không bao giờ gắn 2 SidebarView cùng lúc.
+            self.dock_slide_progress = self.dock_slide_progress.max(self.floating_slide_progress);
+            self.floating_slide_progress = 0.0;
+            self.floating_slide_target = 0.0;
+            self.floating_slide_seq = self.floating_slide_seq.wrapping_add(1);
+        } else if effective_collapsed && collapsed_drawer_open && self.dock_slide_progress > 0.002 {
+            self.floating_slide_progress = self.floating_slide_progress.max(self.dock_slide_progress);
+            self.dock_slide_progress = 0.0;
+            self.dock_slide_target = 0.0;
+            self.dock_slide_seq = self.dock_slide_seq.wrapping_add(1);
+        }
         if effective_collapsed != (self.dock_slide_target < 0.5) {
             self.start_dock_slide(effective_collapsed, cx);
         }
@@ -1258,6 +1337,10 @@ impl Render for RootShell {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
                 if !this.droplet_dragging {
+                    return;
+                }
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.finish_droplet_drag_or_click(cx);
                     return;
                 }
                 let y = f32::from(ev.position.y);
@@ -1299,10 +1382,11 @@ impl Render for RootShell {
         let nav_panel_w = 64.0 + sb_w;
         let dock_p = self.dock_slide_progress.clamp(0.0, 1.0);
         let float_p = self.floating_slide_progress.clamp(0.0, 1.0);
-        let show_floating_nav = float_p > 0.002;
-        let nav_open_p = dock_p.max(float_p);
-        let nav_sliding = (dock_p > 0.002 && dock_p < 0.998) || (float_p > 0.002 && float_p < 0.998);
-        let nav_visually_open = (!effective_collapsed && dock_p > 0.5) || (effective_collapsed && float_p > 0.5);
+        let show_docked_nav = dock_p > 0.002;
+        let show_floating_nav = !show_docked_nav && float_p > 0.002;
+        let nav_open_p = if show_docked_nav { dock_p } else { float_p };
+        let nav_sliding = (show_docked_nav && dock_p < 0.998) || (show_floating_nav && float_p < 0.998);
+        let nav_visually_open = (show_docked_nav && dock_p > 0.5) || (show_floating_nav && float_p > 0.5);
 
         let mut body = div()
             .relative()
@@ -1313,7 +1397,7 @@ impl Render for RootShell {
             .min_w(px(0.0))
             .overflow_hidden();
 
-        if dock_p > 0.002 {
+        if show_docked_nav {
             let nav_w = nav_panel_w * dock_p;
             let shift_x = -nav_panel_w * (1.0 - dock_p);
             let nav_docked = div()
@@ -1323,6 +1407,7 @@ impl Render for RootShell {
                 .flex_shrink_0()
                 .overflow_hidden()
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.raw_nav_hovered = *hovered;
                     if this.droplet_dragging {
                         return;
                     }
@@ -1340,7 +1425,11 @@ impl Render for RootShell {
                                 .timer(Duration::from_millis(160))
                                 .await;
                             let _ = weak.update(cx, |this, cx| {
-                                if this.hover_edge_seq == seq && !this.droplet_hovered && !this.droplet_dragging {
+                                if this.hover_edge_seq == seq
+                                    && !this.raw_nav_hovered
+                                    && !this.droplet_hovered
+                                    && !this.droplet_dragging
+                                {
                                     this.nav_hovered = false;
                                     cx.notify();
                                 }
@@ -1510,13 +1599,14 @@ impl Render for RootShell {
                     .on_scroll(|_, _, cx| cx.stop_propagation())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.raw_nav_hovered = *hovered;
                         if this.droplet_dragging {
                             return;
                         }
                         this.nav_hovered = *hovered;
                         if *hovered {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
-                        } else if is_hover_mode && this.store.read(cx).collapsed_drawer_open {
+                        } else {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                             let seq = this.hover_edge_seq;
                             cx.spawn(async move |weak, cx| {
@@ -1524,12 +1614,27 @@ impl Render for RootShell {
                                     .timer(Duration::from_millis(220))
                                     .await;
                                 let _ = weak.update(cx, |this, cx| {
+                                    let (hover_mode_now, drawer_open_now) = {
+                                        let s = this.store.read(cx);
+                                        (
+                                            s.shell_settings.sidebar_reveal_mode == "hover",
+                                            s.collapsed_drawer_open,
+                                        )
+                                    };
                                     if this.hover_edge_seq == seq
-                                        && !this.nav_hovered
+                                        && !this.raw_nav_hovered
                                         && !this.droplet_hovered
                                         && !this.droplet_dragging
                                     {
-                                        this.begin_close_floating_drawer(cx);
+                                        this.nav_hovered = false;
+                                        if hover_mode_now
+                                            && drawer_open_now
+                                            && !this.has_sidebar_blocking_popover(cx)
+                                        {
+                                            this.begin_close_floating_drawer(cx);
+                                        } else {
+                                            cx.notify();
+                                        }
                                     }
                                 });
                             })
@@ -1759,8 +1864,19 @@ impl Render for RootShell {
                                         && !this.droplet_hovered
                                         && !this.droplet_dragging
                                     {
-                                        if !this.nav_hovered && nav_visually_open {
-                                            if is_hover_mode && this.store.read(cx).collapsed_drawer_open {
+                                        if !this.raw_nav_hovered {
+                                            this.nav_hovered = false;
+                                            let (hover_mode_now, drawer_open_now) = {
+                                                let s = this.store.read(cx);
+                                                (
+                                                    s.shell_settings.sidebar_reveal_mode == "hover",
+                                                    s.collapsed_drawer_open,
+                                                )
+                                            };
+                                            if hover_mode_now
+                                                && drawer_open_now
+                                                && !this.has_sidebar_blocking_popover(cx)
+                                            {
                                                 this.begin_close_floating_drawer(cx);
                                             } else {
                                                 cx.notify();
@@ -1797,6 +1913,10 @@ impl Render for RootShell {
                 .cursor(gpui::CursorStyle::ClosedHand)
                 .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
                     if !this.droplet_dragging {
+                        return;
+                    }
+                    if ev.pressed_button != Some(MouseButton::Left) {
+                        this.finish_droplet_drag_or_click(cx);
                         return;
                     }
                     cx.stop_propagation();

@@ -2347,7 +2347,7 @@ pub fn render_quick_react_bar(
             .cursor_pointer()
             .hover(move |s| {
                 s.bg(if is_def {
-                    hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.16 })
+                    hexa(pal.accent_rgb, if pal.is_dark { 0.26 } else { 0.16 })
                 } else {
                     pal.surface3
                 })
