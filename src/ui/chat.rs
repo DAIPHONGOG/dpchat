@@ -412,8 +412,11 @@ impl ChatPaneView {
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
-            let compact_layout = self.store.read(cx).compact_layout;
-            return render_empty_pane(&self.store, compact_layout, lang, pal);
+            let show_open_btn = {
+                let s = self.store.read(cx);
+                s.compact_layout || s.desktop_sidebar_collapsed
+            };
+            return render_empty_pane(&self.store, show_open_btn, lang, pal);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -2549,11 +2552,25 @@ fn render_empty_pane(
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        st_open.update(cx, |s, cx| {
-                            s.compact_sidebar_open = true;
-                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                            cx.notify();
+                        let should_uncollapse = st_open.update(cx, |s, cx| {
+                            if s.compact_layout {
+                                s.collapsed_drawer_open = true;
+                                s.unread_peek_open = false;
+                                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                                cx.notify();
+                                false
+                            } else {
+                                s.set_desktop_sidebar_collapsed(false);
+                                cx.notify();
+                                true
+                            }
                         });
+                        if should_uncollapse {
+                            let updated = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ "sidebar_collapsed": false }),
+                            );
+                            st_open.update(cx, |s, _| s.shell_settings = updated);
+                        }
                     })
                     .child(icon(IconKind::Chat, 14.0, pal.accent_fg))
                     .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),

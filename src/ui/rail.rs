@@ -342,20 +342,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 let was_chat = s.rail_tab == 0;
                 s.chat_menu = false;
                 s.show_info = false;
-                if s.compact_layout {
-                    if was_chat && s.compact_sidebar_open {
-                        s.compact_sidebar_open = false;
-                    } else {
-                        s.rail_tab = 0;
-                        s.compact_sidebar_open = true;
-                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                    }
-                } else {
-                    s.rail_tab = 0;
-                    if was_chat && is_double {
-                        s.stranger_filter = false;
-                        cx.emit(AppEvent::ScrollSidebarTop);
-                    }
+                s.rail_tab = 0;
+                if was_chat && is_double {
+                    s.stranger_filter = false;
+                    cx.emit(AppEvent::ScrollSidebarTop);
                 }
                 cx.notify();
             });
@@ -377,20 +367,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         pal,
         move |_, cx| {
             st1.update(cx, |s, cx| {
-                let was_contacts = s.rail_tab == 1;
                 s.chat_menu = false;
                 s.show_info = false;
-                if s.compact_layout {
-                    if was_contacts && s.compact_sidebar_open {
-                        s.compact_sidebar_open = false;
-                    } else {
-                        s.rail_tab = 1;
-                        s.compact_sidebar_open = true;
-                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                    }
-                } else {
-                    s.rail_tab = 1;
-                }
+                s.rail_tab = 1;
                 cx.notify();
             });
             social_actions::load_contacts_now(st1.clone(), cx);
@@ -413,20 +392,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         pal,
         move |_, cx| {
             st2.update(cx, |s, cx| {
-                let was_notifs = s.rail_tab == 2;
                 s.chat_menu = false;
                 s.show_info = false;
-                if s.compact_layout {
-                    if was_notifs && s.compact_sidebar_open {
-                        s.compact_sidebar_open = false;
-                    } else {
-                        s.rail_tab = 2;
-                        s.compact_sidebar_open = true;
-                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                    }
-                } else {
-                    s.rail_tab = 2;
-                }
+                s.rail_tab = 2;
                 cx.notify();
             });
             social_actions::load_notifications_now(st2.clone(), cx);
@@ -448,20 +416,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         pal,
         move |_, cx| {
             st4.update(cx, |s, cx| {
-                let was_trash = s.rail_tab == 4;
                 s.chat_menu = false;
                 s.show_info = false;
-                if s.compact_layout {
-                    if was_trash && s.compact_sidebar_open {
-                        s.compact_sidebar_open = false;
-                    } else {
-                        s.rail_tab = 4;
-                        s.compact_sidebar_open = true;
-                        s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                    }
-                } else {
-                    s.rail_tab = 4;
-                }
+                s.rail_tab = 4;
                 cx.notify();
             });
             chat_actions::refresh_hidden_msgs_now(st4.clone(), cx);

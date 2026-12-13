@@ -25,8 +25,6 @@ use crate::ui::common::{count_badge, render_avatar};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, contrast_ink_for_rgb, hex, hexa, mix_rgb};
 
-/// Bề rộng cố định của cụm điều hướng desktop (`Rail 64px + Sidebar 320px`).
-pub const NAV_PANEL_WIDTH_PX: f32 = 384.0;
 /// Chiều cao khoảng đệm dọc trên/dưới dành cho đuôi slime khi kéo giãn.
 pub const DROPLET_PAD_Y: f32 = 32.0;
 /// Khoảng cách mỗi slot bubble nổi (60px thẻ + 8px khe hở).
