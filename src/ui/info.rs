@@ -14,8 +14,8 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Window, div,
-    ease_out_quint, linear_color_stop, linear_gradient, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Subscription, Window,
+    div, ease_out_quint, linear_color_stop, linear_gradient, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -29,7 +29,7 @@ use crate::app::{
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     action_btn, fmt_rel_time, fmt_size, fmt_time, modal_backdrop, pill_badge,
-    render_async_img, render_avatar, render_group_avatar,
+    render_async_img, render_avatar, render_group_avatar, vertical_scrollbar_auto,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::media as m;
@@ -363,6 +363,8 @@ pub struct InfoPanelView {
     poll_hyd_key: String,
     last_tid: String,
     last_lang: Lang,
+    body_scroll: ScrollHandle,
+    arch_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -480,6 +482,8 @@ impl InfoPanelView {
             poll_hyd_key: String::new(),
             last_tid: String::new(),
             last_lang: lang,
+            body_scroll: ScrollHandle::new(),
+            arch_scroll: ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -1238,7 +1242,9 @@ impl InfoPanelView {
             .id("info-arch-scroll")
             .flex_1()
             .min_h(px(0.0))
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.arch_scroll)
             .p(px(12.0))
             .flex()
             .flex_col()
@@ -1433,7 +1439,22 @@ impl InfoPanelView {
             .flex_col()
             .child(header)
             .child(tabs_row)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(vertical_scrollbar_auto(
+                        "info-arch-scrollbar",
+                        &self.arch_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 }
@@ -2109,7 +2130,9 @@ impl Render for InfoPanelView {
             .id("info-body-scroll")
             .flex_1()
             .min_h(px(0.0))
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.body_scroll)
             .px(px(12.0))
             .py(px(10.0))
             .flex()
@@ -3673,7 +3696,22 @@ impl Render for InfoPanelView {
             .child(top_header)
             .child(identity)
             .child(quick_row)
-            .child(body)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(body)
+                    .child(vertical_scrollbar_auto(
+                        "info-body-scrollbar",
+                        &self.body_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 }

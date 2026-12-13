@@ -9,8 +9,8 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FontWeight, ImageSource,
-    MouseButton, ObjectFit, Pixels, Render, SharedString, Subscription, Window, canvas, div, img,
-    linear_color_stop, linear_gradient, px, relative,
+    MouseButton, ObjectFit, Pixels, Render, ScrollHandle, SharedString, Subscription, Window,
+    canvas, div, img, linear_color_stop, linear_gradient, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -21,7 +21,7 @@ use crate::app::{AppStore, call_actions, media_cache, open_external, social_acti
 use crate::i18n::{Lang, t};
 use crate::system::updater::{self, UpdatePhase, UpdateState};
 use crate::system::{SystemManager, sound, window_state};
-use crate::ui::common::{action_btn, modal_backdrop, modal_header, pill_badge};
+use crate::ui::common::{action_btn, modal_backdrop, modal_header, pill_badge, vertical_scrollbar};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette, sync_gpui_component_theme};
 
@@ -696,6 +696,7 @@ pub struct SettingsModalView {
     account_seen_saving: bool,
     account_seen_loaded_gen: u64,
     last_lang: Lang,
+    body_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -822,6 +823,7 @@ impl SettingsModalView {
             account_seen_saving: false,
             account_seen_loaded_gen: 0,
             last_lang: lang,
+            body_scroll: ScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -5821,14 +5823,31 @@ impl Render for SettingsModalView {
             .child(tab_bar)
             .child(
                 div()
-                    .id("settings-body-scroll")
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .px(px(16.0))
-                    .pt(px(6.0))
-                    .pb(px(10.0))
-                    .child(body),
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id("settings-body-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.body_scroll)
+                            .px(px(16.0))
+                            .pt(px(6.0))
+                            .pb(px(10.0))
+                            .child(body),
+                    )
+                    .child(vertical_scrollbar(
+                        "settings-body-scrollbar",
+                        &self.body_scroll,
+                        pal,
+                    )),
             )
             .when(self.sidebar_config_open, |el| {
                 el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))
