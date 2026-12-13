@@ -637,12 +637,15 @@ pub fn render_unread_peek_popover(
 }
 
 /// Stack tối đa 4 bubble tin nhắn mới nổi cạnh giọt nước (đẩy xuống dần hoặc bay lên đỉnh Slot 0).
+#[allow(clippy::too_many_arguments)]
 pub fn render_peek_bubble_stack(
     store: &Entity<AppStore>,
     bubbles: &[CollapsedPeekBubble],
     drop_w: f32,
     drop_y: f32,
     stage_h: f32,
+    ttl_ms: u32,
+    show_timer_bar: bool,
     pal: Palette,
     cx: &mut App,
 ) -> Option<AnyElement> {
@@ -677,7 +680,7 @@ pub fn render_peek_bubble_stack(
             format!("+{}", b.unread_delta)
         };
 
-        let card = div()
+        let mut card_inner = div()
             .id(ElementId::Name(SharedString::from(format!(
                 "peek-bbl-{}",
                 b.thread_id
@@ -688,6 +691,7 @@ pub fn render_peek_bubble_stack(
             .h(px(PEEK_SLOT_H))
             .px(px(10.0))
             .rounded(px(13.0))
+            .overflow_hidden()
             .bg(pal.glass)
             .border_1()
             .border_color(if promoted {
@@ -786,7 +790,28 @@ pub fn render_peek_bubble_stack(
                         });
                     })
                     .child(icon(IconKind::Close, 11.0, pal.muted)),
-            )
+            );
+
+        if show_timer_bar {
+            let dur_ms = ttl_ms.clamp(1500, 15000) as u64;
+            let bar = div()
+                .absolute()
+                .left_0()
+                .bottom_0()
+                .h(px(2.0))
+                .bg(pal.accent)
+                .with_animation(
+                    ElementId::Name(SharedString::from(format!(
+                        "peek-bbl-bar-{}-{}",
+                        b.thread_id, b.anim_gen
+                    ))),
+                    Animation::new(Duration::from_millis(dur_ms)),
+                    |el, delta| el.w(px((1.0 - delta).max(0.0) * 286.0)),
+                );
+            card_inner = card_inner.child(bar);
+        }
+
+        let card = card_inner
             .with_animation(
                 ElementId::Name(SharedString::from(format!(
                     "peek-bbl-anim-{}-{}",

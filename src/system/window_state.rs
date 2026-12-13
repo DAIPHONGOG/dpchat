@@ -159,6 +159,8 @@ pub struct ShellSettings {
     pub sidebar_droplet_color: String,
     /// Thời gian tự thu gọn bubble tin nhắn mới (ms, mặc định 3000).
     pub sidebar_bubble_ttl_ms: u32,
+    /// Hiển thị vạch đếm ngược thời gian phía dưới mỗi bubble tin mới (mặc định `false` = tắt).
+    pub sidebar_bubble_timer_bar: bool,
     /// Tỉ lệ vị trí dọc của giọt nước khi người dùng kéo lên/xuống (`0.12..=0.88`, mặc định 0.46).
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
@@ -225,6 +227,7 @@ impl Default for ShellSettings {
             sidebar_droplet_fullness: 35,
             sidebar_droplet_color: "red".into(),
             sidebar_bubble_ttl_ms: 3000,
+            sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
         }
@@ -264,7 +267,8 @@ impl ShellSettings {
                 | "quick_reply_enabled"
                 | "allow_unencrypted_storage"
                 | "account_display_seen"
-                | "sidebar_collapsed" => {
+                | "sidebar_collapsed"
+                | "sidebar_bubble_timer_bar" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -282,6 +286,7 @@ impl ShellSettings {
                         "allow_unencrypted_storage" => out.allow_unencrypted_storage = b,
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
+                        "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -1009,13 +1014,15 @@ mod tests {
             sidebar_droplet_fullness: 35,
             sidebar_droplet_color: "primary".into(),
             sidebar_bubble_ttl_ms: 3000,
+            sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 35);
+        assert_eq!(obj.len(), 36);
+        assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");
         assert_eq!(v["sidebar_droplet_width"], 20);
