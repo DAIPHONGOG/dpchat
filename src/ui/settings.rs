@@ -1761,10 +1761,34 @@ impl SettingsModalView {
         let st_deliv = self.store.clone();
         let st_seen = self.store.clone();
 
+        #[cfg(target_os = "windows")]
+        let pin_row = {
+            let store = self.store.clone();
+            let lock = &store.read(cx).app_lock;
+            let desc = if lock.enabled {
+                if lang.is_en() {
+                    format!("Ctrl+L to lock · Auto-lock after {} min", lock.minutes)
+                } else {
+                    format!("Ctrl+L để khoá · Tự khoá sau {} phút", lock.minutes)
+                }
+            } else {
+                t(lang, "Dùng PIN riêng cho Zalux trên máy này", "Use a separate PIN for Zalux on this PC").to_string()
+            };
+            toggle_row("app-pin", IconKind::Lock, t(lang, "Khoá ứng dụng", "App lock"),
+                desc, lock.enabled, false, pal, move |_, _, cx| {
+                    super::app_lock::configure(&store, cx);
+                })
+        };
+
         div()
             .flex()
             .flex_col()
             .gap(px(9.0))
+            .map(|row| {
+                #[cfg(target_os = "windows")]
+                let row = row.child(pin_row);
+                row
+            })
             .child(section_title(
                 t(
                     lang,

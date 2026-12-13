@@ -1,6 +1,8 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
+#[cfg(target_os = "windows")]
+pub mod app_lock;
 pub mod bubbles;
 pub mod call;
 pub mod call_window;
@@ -166,6 +168,10 @@ impl RootShell {
         subs.push(cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             system::SystemManager::set_window_focused(active);
+            #[cfg(target_os = "windows")]
+            if this.store.read(cx).app_lock.locked() {
+                return;
+            }
             if active && this.store.read(cx).logged_in {
                 chat_actions::mark_active_read_now(this.store.clone(), cx);
             }
@@ -732,6 +738,15 @@ impl Render for RootShell {
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }
 
+        #[cfg(target_os = "windows")]
+        if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
+            if self.last_window_title != "Zalux" {
+                self.last_window_title = "Zalux".to_string();
+                window.set_window_title("Zalux");
+            }
+            return app_lock::render(&self.store, &self.focus_handle, window, cx);
+        }
+
         let title = if logged_in && !me_name.is_empty() {
             format!("Zalux - {me_name}")
         } else {
@@ -771,6 +786,10 @@ impl Render for RootShell {
                 });
             if needs_csd && !window.is_maximized() {
                 login_root = append_csd_resize_handles(login_root);
+            }
+            #[cfg(target_os = "windows")]
+            if self.store.read(cx).app_lock.enabled {
+                login_root = app_lock::track(login_root, &self.store);
             }
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
@@ -822,6 +841,10 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
+        #[cfg(target_os = "windows")]
+        if self.store.read(cx).app_lock.enabled {
+            root = app_lock::track(root, &self.store);
+        }
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {

@@ -1,6 +1,8 @@
 //! Lớp ứng dụng (`src/app/`) — quản lý trạng thái GPUI, Tokio runtime,
 //! điều phối sự kiện realtime và toàn bộ luồng nghiệp vụ bất đồng bộ.
 
+#[cfg(any(target_os = "windows", test))]
+pub mod app_lock;
 pub mod bank_qr;
 pub mod call_actions;
 pub mod chat_actions;

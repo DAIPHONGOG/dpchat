@@ -57,7 +57,11 @@ fn open_main_window(
 ) {
     let (logged_in, me_name) = {
         let s = store.read(cx);
-        (s.logged_in, s.me.name.trim().to_string())
+        #[cfg(target_os = "windows")]
+        let name = if s.app_lock.locked() { "" } else { s.me.name.trim() };
+        #[cfg(not(target_os = "windows"))]
+        let name = s.me.name.trim();
+        (s.logged_in, name.to_string())
     };
     let (w, h, maximized) = if logged_in {
         let (sw, sh, smax) = system::saved_chat_window_size();
@@ -602,6 +606,9 @@ fn main() {
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
+        #[cfg(target_os = "windows")]
+        ui::app_lock::start(store.clone(), cx);
+        #[cfg(not(target_os = "windows"))]
         app::events::boot_session(store.clone(), cx);
 
         // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
@@ -615,6 +622,8 @@ fn main() {
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
+                    #[cfg(target_os = "windows")]
+                    ui::app_lock::lock(&store_closed, cx);
                 }
                 drop(guard);
 

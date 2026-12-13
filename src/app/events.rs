@@ -1161,6 +1161,10 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        #[cfg(target_os = "windows")]
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, false);
     }
 
@@ -1441,6 +1445,10 @@ fn handle_group_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        #[cfg(target_os = "windows")]
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, true);
     }
 }
@@ -1594,6 +1602,10 @@ fn handle_post_sync_or_reconnect(
             return;
         }
         load_threads_async(store_s.clone(), cx).await;
+        #[cfg(target_os = "windows")]
+        if store_s.read_with(cx, |s, _| s.app_lock.locked()) {
+            return;
+        }
         let active_tid = store_s.read_with(cx, |s, _| {
             (s.logged_in && s.session_gen == sess_gen)
                 .then(|| s.active.clone())
@@ -1719,6 +1731,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         api::invalidate_thread_msg_cache(&tid);
     }
     let active = store.read(cx).active.as_deref() == Some(tid.as_str());
+    #[cfg(target_os = "windows")]
+    let active = active && !store.read(cx).app_lock.locked();
 
     match kind {
         "message" => {
@@ -1739,7 +1753,11 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine {
+            #[cfg(target_os = "windows")]
+            let notify = !m.mine && !store.read(cx).app_lock.locked();
+            #[cfg(not(target_os = "windows"))]
+            let notify = !m.mine;
+            if notify {
                 let found_thread = store
                     .read(cx)
                     .threads
@@ -2482,6 +2500,11 @@ pub fn update_thread_from_message(
 
 pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    #[cfg(target_os = "windows")]
+    if store.read(cx).app_lock.locked() && action != "quit" {
+        store.update(cx, |_, cx| cx.emit(AppEvent::FocusMainWindow));
+        return;
+    }
     if system::startup_grace_active() && matches!(action, "open-settings" | "open-sync") {
         return;
     }
