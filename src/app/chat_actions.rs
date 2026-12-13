@@ -1421,6 +1421,12 @@ pub fn apply_loaded_messages(
         list
     };
 
+    // Reconnect có thể nạp lại lịch sử trước khi POST đang chờ kết nối hoàn tất.
+    #[cfg(target_os = "windows")]
+    if !preserve_older {
+        retain_unsent_text(&existing, &mut final_list);
+    }
+
     // Giữ cờ delivered/seen live qua vòng reload.
     let prev: HashMap<String, (bool, bool)> = existing
         .iter()
@@ -1445,6 +1451,17 @@ pub fn apply_loaded_messages(
         cx.emit(AppEvent::ScrollChatBottom);
     }
     cx.notify();
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn retain_unsent_text(previous: &[api::Message], loaded: &mut Vec<api::Message>) {
+    for m in previous {
+        if m.mine && m.kind == "webchat" && (m.pending || m.failed)
+            && m.id.starts_with("pending-") && !loaded.iter().any(|x| x.id == m.id)
+        {
+            loaded.push(m.clone());
+        }
+    }
 }
 
 fn collect_unresolved_group_sender_uids(s: &mut AppStore, gtid: &str) -> Vec<String> {
@@ -2658,6 +2675,15 @@ pub fn send_text_payload(
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
         let text_bg = text.clone();
+        // Trên Windows, lỗi nhận phản hồi không chứng minh yêu cầu chưa tới máy chủ.
+        // Gửi lại không kèm trích dẫn ở đây sẽ tạo clientId mới và có thể nhân đôi tin.
+        #[cfg(target_os = "windows")]
+        let (sent_res, quote_fallback_used) = spawn_bg(async move {
+            (api::send_text_full(&tid_bg, &text_bg, quote, mentions, rich_styles).await, false)
+        })
+        .await
+        .unwrap_or_else(|e| (Err(e.to_string()), false));
+        #[cfg(not(target_os = "windows"))]
         let (sent_res, quote_fallback_used) = spawn_bg(async move {
             if rich_styles.is_some() || mentions.is_some() {
                 match api::send_text_full(
@@ -6589,6 +6615,24 @@ pub(crate) fn build_group_mentions_json(
     } else {
         Some(serde_json::Value::Array(items))
     }
+}
+
+#[test]
+fn reload_keeps_only_local_unsent_text_once() {
+    let pending = api::Message {
+        id: "pending-1".into(), kind: "webchat".into(), mine: true, pending: true,
+        ..Default::default()
+    };
+    let failed = api::Message {
+        id: "pending-2".into(), pending: false, failed: true, ..pending.clone()
+    };
+    let sent = api::Message { id: "server".into(), pending: false, ..pending.clone() };
+    let mut loaded = vec![sent.clone()];
+    let before = [pending, failed, sent];
+    retain_unsent_text(&before, &mut loaded);
+    retain_unsent_text(&before, &mut loaded);
+    assert_eq!(loaded.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        ["server", "pending-1", "pending-2"]);
 }
 
 #[cfg(test)]

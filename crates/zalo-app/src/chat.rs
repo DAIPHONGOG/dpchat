@@ -1348,6 +1348,14 @@ impl AppCore {
         }
         let host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
             .unwrap_or_else(|| fallback_host.to_string());
+        #[cfg(target_os = "windows")]
+        let inner = zalo_core::api::post_text(
+            &ctx, &secret, &host, path, &payload, &cookies,
+            || self.check_session_guard(&guard),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        #[cfg(not(target_os = "windows"))]
         let inner = zalo_core::api::pc_post(
             &ctx,
             &secret,
