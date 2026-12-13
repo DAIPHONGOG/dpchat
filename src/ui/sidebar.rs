@@ -26,6 +26,7 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
@@ -62,6 +63,7 @@ pub fn preview_parts(last: &str) -> Option<(&'static str, &'static str)> {
         "[Danh thiếp]" => Some(("users", "Danh thiếp")),
         "[Cuộc gọi]" => Some(("phone", "Cuộc gọi")),
         "[Liên kết]" => Some(("link", "Liên kết")),
+        "[Tin nhắn mã hoá đầu cuối]" => Some(("lock", "Tin nhắn được mã hoá đầu cuối")),
         "[Tin nhắn]" => Some(("message", "Tin nhắn")),
         _ => None,
     }
@@ -78,6 +80,7 @@ fn preview_icon_kind(key: &str) -> IconKind {
         "users" => IconKind::Users,
         "phone" => IconKind::Phone,
         "link" => IconKind::Link,
+        "lock" => IconKind::Lock,
         _ => IconKind::Chat,
     }
 }
@@ -97,6 +100,7 @@ fn localize_preview(last: &str, lang: Lang) -> Option<&'static str> {
         "[Danh thiếp]" => Some("[Contact card]"),
         "[Cuộc gọi]" => Some("[Call]"),
         "[Liên kết]" => Some("[Link]"),
+        "[Tin nhắn mã hoá đầu cuối]" => Some("End-to-end encrypted message"),
         "[Tin nhắn]" => Some("[Message]"),
         _ => None,
     }
@@ -1951,7 +1955,42 @@ impl SidebarView {
                 .w_full()
                 .h_full();
 
-                list_col = list_col.child(vlist);
+                let thumb_bg = if pal.is_dark {
+                    hexa(0x94a3b8, 0.34)
+                } else {
+                    hexa(0x64748b, 0.30)
+                };
+                let thumb_hover = if pal.is_dark {
+                    hexa(0xcbd5e1, 0.56)
+                } else {
+                    hexa(0x475569, 0.52)
+                };
+                let thumb_active = if pal.is_dark {
+                    hexa(0xe2e8f0, 0.72)
+                } else {
+                    hexa(0x334155, 0.68)
+                };
+                let sidebar_scrollbar = Scrollbar::vertical(&self.thread_scroll)
+                    .id("sidebar-threads-scrollbar")
+                    .mode(ScrollbarMode::Always)
+                    .styles(move |styles| {
+                        styles
+                            .track(|s| s.bg(gpui::transparent_black()))
+                            .thumb(move |s| s.bg(thumb_bg))
+                            .thumb_hover(move |s| s.bg(thumb_hover))
+                            .thumb_active(move |s| s.bg(thumb_active))
+                    });
+
+                list_col = list_col.child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .w_full()
+                        .overflow_hidden()
+                        .child(vlist)
+                        .child(sidebar_scrollbar),
+                );
             }
 
             list_col.into_any_element()
@@ -5199,13 +5238,26 @@ fn render_thread_row(
         p
     };
 
-    let preview_icon = preview_parts(&stripped_last).map(|(ic, _)| preview_icon_kind(ic));
+    let is_e2ee_preview = stripped_last == "[Tin nhắn mã hoá đầu cuối]"
+        || api::is_e2ee_ciphertext(&stripped_last);
+    let preview_icon = if is_e2ee_preview {
+        Some(IconKind::Lock)
+    } else {
+        preview_parts(&stripped_last).map(|(ic, _)| preview_icon_kind(ic))
+    };
     let preview = if stripped_last.is_empty() {
         if thread.group {
             t(lang, "Nhóm", "Group").to_string()
         } else {
             t(lang, "Chưa có tin nhắn", "No messages yet").to_string()
         }
+    } else if is_e2ee_preview {
+        t(
+            lang,
+            "Tin nhắn được mã hoá đầu cuối",
+            "End-to-end encrypted message",
+        )
+        .to_string()
     } else if let Some(loc) = localize_preview(&stripped_last, lang) {
         loc.to_string()
     } else {
