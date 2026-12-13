@@ -5,7 +5,7 @@ use super::{
     theme,
 };
 use crate::app::{
-    app_lock::{self, Mode, Outcome, DIGITS, INTERVALS},
+    app_lock::{self, IdleTimer, Mode, Outcome, DIGITS},
     chat_actions, events, spawn_bg, AppEvent, AppStore,
 };
 use crate::i18n::t;
@@ -66,26 +66,71 @@ pub fn lock(store: &Entity<AppStore>, cx: &mut App) {
     });
 }
 
-pub fn track(root: Stateful<Div>, store: &Entity<AppStore>) -> Stateful<Div> {
+pub fn set_timer(store: &Entity<AppStore>, timer: IdleTimer, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if !s.app_lock.begin_timer_save(timer) {
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let saved = matches!(
+                spawn_bg(async move { app_lock::save_timer(timer) }).await,
+                Ok(Ok(()))
+            );
+            let _ = this.update(cx, |s, cx| {
+                s.app_lock.finish_timer_save(saved.then_some(timer));
+                if !saved {
+                    s.show_toast(
+                        t(
+                            s.lang(),
+                            "Không lưu được cài đặt tự khoá.",
+                            "Could not save auto-lock settings.",
+                        ),
+                        true,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    });
+}
+
+pub fn track(root: Stateful<Div>, store: &Entity<AppStore>, cx: &App) -> Stateful<Div> {
     let keys = store.clone();
+    let lock = &store.read(cx).app_lock;
+    let track_idle = lock.enabled && lock.timer.enabled;
+    let root = root.capture_key_down(move |e, _, cx| {
+        if e.keystroke.modifiers == gpui::Modifiers::control()
+            && e.keystroke.key.eq_ignore_ascii_case("l")
+        {
+            cx.stop_propagation();
+            keys.update(cx, |s, cx| {
+                s.app_lock.shortcut();
+                if s.app_lock.locked() {
+                    s.emit_incoming_call_window(cx);
+                    s.emit_active_call_window(cx);
+                }
+                cx.notify();
+            });
+        } else if track_idle {
+            keys.update(cx, |s, _| s.app_lock.activity());
+        }
+    });
+    if !track_idle {
+        return root;
+    }
     let clicks = store.clone();
     let movement = store.clone();
     let wheel = store.clone();
-    root.capture_key_down(move |e, _, cx| {
-        if e.keystroke.modifiers.control && e.keystroke.key.eq_ignore_ascii_case("l") {
-            cx.stop_propagation();
-            lock(&keys, cx);
-        } else {
-            keys.update(cx, |s, _| s.app_lock.activity());
-        }
-    })
-    .capture_any_mouse_down(move |_, _, cx| clicks.update(cx, |s, _| s.app_lock.activity()))
-    .on_mouse_move(move |_, _, cx| movement.update(cx, |s, _| s.app_lock.activity()))
-    .on_scroll(move |_, _, cx| wheel.update(cx, |s, _| s.app_lock.activity()))
+    root.capture_any_mouse_down(move |_, _, cx| clicks.update(cx, |s, _| s.app_lock.activity()))
+        .on_mouse_move(move |_, _, cx| movement.update(cx, |s, _| s.app_lock.activity()))
+        .on_scroll(move |_, _, cx| wheel.update(cx, |s, _| s.app_lock.activity()))
 }
 
 fn submit(store: &Entity<AppStore>, cx: &mut App) {
-    let Some((mode, input, minutes)) = store.update(cx, |s, cx| {
+    let Some((mode, input)) = store.update(cx, |s, cx| {
         let job = s.app_lock.begin();
         cx.notify();
         job
@@ -94,7 +139,7 @@ fn submit(store: &Entity<AppStore>, cx: &mut App) {
     };
     let store = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let result = spawn_bg(async move { app_lock::run(mode, input, minutes) })
+        let result = spawn_bg(async move { app_lock::run(mode, input) })
             .await
             .unwrap_or(Outcome::StorageError);
         cx.update(|cx| {
@@ -193,28 +238,6 @@ pub fn render(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(title),
         );
-    if l.mode == Mode::Create {
-        let mut times = div().flex().gap(px(5.));
-        for minutes in INTERVALS {
-            let st = store.clone();
-            times = times.child(action_btn(
-                ("pin-idle", minutes as usize),
-                minutes.to_string(),
-                l.minutes == minutes,
-                false,
-                pal,
-                move |_, cx| {
-                    st.update(cx, |s, cx| {
-                        s.app_lock.minutes = minutes;
-                        cx.notify();
-                    })
-                },
-            ));
-        }
-        card = card
-            .child(t(lang, "Tự khoá sau (phút)", "Auto-lock after (minutes)"))
-            .child(times);
-    }
     if l.busy {
         card = card.child(t(lang, "Đang kiểm tra…", "Checking…"));
     } else if l.mode == Mode::Unavailable {

@@ -788,8 +788,8 @@ impl Render for RootShell {
                 login_root = append_csd_resize_handles(login_root);
             }
             #[cfg(target_os = "windows")]
-            if self.store.read(cx).app_lock.enabled {
-                login_root = app_lock::track(login_root, &self.store);
+            {
+                login_root = app_lock::track(login_root, &self.store, cx);
             }
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
@@ -842,8 +842,8 @@ impl Render for RootShell {
             .bg(pal.bg)
             .text_color(pal.text);
         #[cfg(target_os = "windows")]
-        if self.store.read(cx).app_lock.enabled {
-            root = app_lock::track(root, &self.store);
+        {
+            root = app_lock::track(root, &self.store, cx);
         }
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 

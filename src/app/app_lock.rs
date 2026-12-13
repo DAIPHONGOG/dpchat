@@ -10,11 +10,33 @@ use zalo_app::vault;
 pub const INTERVALS: [u8; 4] = [1, 5, 15, 30];
 pub const DIGITS: usize = 6;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleTimer {
+    #[serde(rename = "auto_lock", default = "legacy_auto_lock")]
+    pub enabled: bool,
+    pub minutes: u8,
+}
+
+// Cấu hình cũ chỉ có số phút và luôn tự khoá.
+fn legacy_auto_lock() -> bool {
+    true
+}
+
+impl Default for IdleTimer {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            minutes: 30,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Config {
     salt: String,
     hash: String,
-    pub minutes: u8,
+    #[serde(flatten)]
+    timer: IdleTimer,
 }
 
 impl Config {
@@ -26,7 +48,7 @@ impl Config {
         };
         let cfg: Self = serde_json::from_slice(&data).map_err(|_| ())?;
         let hash = cfg.hash.strip_prefix("argon2id$").ok_or(())?;
-        if !INTERVALS.contains(&cfg.minutes)
+        if !INTERVALS.contains(&cfg.timer.minutes)
             || cfg.salt.len() != 32
             || hash.len() != 64
             || !cfg
@@ -40,17 +62,31 @@ impl Config {
         Ok(Some(cfg))
     }
 
-    fn create(path: &Path, pin: &str, minutes: u8) -> Result<Self, ()> {
-        if !valid_pin(pin) || !INTERVALS.contains(&minutes) || path.try_exists().map_err(|_| ())? {
+    fn create(path: &Path, pin: &str) -> Result<Self, ()> {
+        if !valid_pin(pin) || path.try_exists().map_err(|_| ())? {
             return Err(());
         }
         let (salt, hash) = vault::hash_pin_argon2id(pin).map_err(|_| ())?;
         let cfg = Self {
             salt,
             hash,
-            minutes,
+            timer: IdleTimer::default(),
         };
-        let bytes = serde_json::to_vec(&cfg).map_err(|_| ())?;
+        cfg.save(path)?;
+        Ok(cfg)
+    }
+
+    fn update_timer(path: &Path, timer: IdleTimer) -> Result<(), ()> {
+        let mut cfg = Self::load(path)?.ok_or(())?;
+        cfg.timer = timer;
+        cfg.save(path)
+    }
+
+    fn save(&self, path: &Path) -> Result<(), ()> {
+        if !INTERVALS.contains(&self.timer.minutes) {
+            return Err(());
+        }
+        let bytes = serde_json::to_vec(self).map_err(|_| ())?;
         fs::create_dir_all(path.parent().ok_or(())?).map_err(|_| ())?;
         let nonce = vault::random_bytes::<8>().map_err(|_| ())?;
         let temp = path.with_extension(format!("{}.tmp", vault::encode_hex(&nonce)));
@@ -61,8 +97,13 @@ impl Config {
             let _ = fs::remove_file(temp);
             return Err(());
         }
-        Ok(cfg)
+        Ok(())
     }
+}
+
+pub fn save_timer(timer: IdleTimer) -> Result<(), ()> {
+    let dir = zalo_app::default_data_dir().map_err(|_| ())?;
+    Config::update_timer(&dir.join("app-lock.json"), timer)
 }
 
 fn valid_pin(pin: &str) -> bool {
@@ -82,7 +123,7 @@ pub enum Mode {
 
 pub struct AppLock {
     pub mode: Mode,
-    pub minutes: u8,
+    pub timer: IdleTimer,
     pub enabled: bool,
     pub busy: bool,
     pub input: String,
@@ -99,7 +140,7 @@ impl Default for AppLock {
     fn default() -> Self {
         Self {
             mode: Mode::Loading,
-            minutes: 5,
+            timer: IdleTimer::default(),
             enabled: false,
             busy: false,
             input: String::new(),
@@ -127,6 +168,37 @@ impl AppLock {
         self.last_input = Instant::now();
     }
 
+    pub fn shortcut(&mut self) {
+        if self.mode == Mode::Ready {
+            self.enter(if self.enabled {
+                Mode::Unlock
+            } else {
+                Mode::Create
+            });
+        }
+    }
+
+    pub fn begin_timer_save(&mut self, timer: IdleTimer) -> bool {
+        if self.mode != Mode::Ready
+            || !self.enabled
+            || self.busy
+            || self.timer == timer
+            || self.due()
+        {
+            return false;
+        }
+        self.busy = true;
+        true
+    }
+
+    pub fn finish_timer_save(&mut self, saved: Option<IdleTimer>) {
+        self.busy = false;
+        if let Some(timer) = saved {
+            self.timer = timer;
+            self.last_input = Instant::now();
+        }
+    }
+
     pub fn activity(&mut self) {
         if !self.due() {
             self.last_input = Instant::now();
@@ -135,8 +207,9 @@ impl AppLock {
 
     pub fn due(&self) -> bool {
         self.enabled
+            && self.timer.enabled
             && !self.locked()
-            && self.last_input.elapsed() >= Duration::from_secs(self.minutes as u64 * 60)
+            && self.last_input.elapsed() >= Duration::from_secs(self.timer.minutes as u64 * 60)
     }
 
     pub fn cooling_down(&self) -> bool {
@@ -152,7 +225,7 @@ impl AppLock {
         false
     }
 
-    pub fn begin(&mut self) -> Option<(Mode, String, u8)> {
+    pub fn begin(&mut self) -> Option<(Mode, String)> {
         if self.busy || self.cooling_down() || self.mode == Mode::Ready {
             return None;
         }
@@ -172,7 +245,7 @@ impl AppLock {
         }
         self.busy = true;
         self.closed = false;
-        Some((self.mode, input, self.minutes))
+        Some((self.mode, input))
     }
 
     pub fn finish(&mut self, result: Outcome) {
@@ -181,11 +254,9 @@ impl AppLock {
             Outcome::Ready(None) if self.enabled && self.mode == Mode::Unavailable => {
                 self.enter(Mode::Unavailable);
             }
-            Outcome::Ready(minutes) => {
-                self.enabled = minutes.is_some();
-                if let Some(m) = minutes {
-                    self.minutes = m;
-                }
+            Outcome::Ready(timer) => {
+                self.enabled = timer.is_some();
+                self.timer = timer.unwrap_or_default();
                 self.failures = 0;
                 self.retry_at = None;
                 self.enter(if self.enabled && self.closed {
@@ -194,9 +265,9 @@ impl AppLock {
                     Mode::Ready
                 });
             }
-            Outcome::Locked(minutes) => {
+            Outcome::Locked(timer) => {
                 self.enabled = true;
-                self.minutes = minutes;
+                self.timer = timer;
                 self.enter(Mode::Unlock);
             }
             Outcome::Invalid => {
@@ -224,28 +295,28 @@ impl AppLock {
 }
 
 pub enum Outcome {
-    Ready(Option<u8>),
-    Locked(u8),
+    Ready(Option<IdleTimer>),
+    Locked(IdleTimer),
     Invalid,
     StorageError,
 }
 
-pub fn run(mode: Mode, input: String, minutes: u8) -> Outcome {
+pub fn run(mode: Mode, input: String) -> Outcome {
     let Ok(dir) = zalo_app::default_data_dir() else {
         return Outcome::StorageError;
     };
-    perform(&dir.join("app-lock.json"), mode, &input, minutes).unwrap_or(Outcome::StorageError)
+    perform(&dir.join("app-lock.json"), mode, &input).unwrap_or(Outcome::StorageError)
 }
 
-fn perform(path: &Path, mode: Mode, pin: &str, minutes: u8) -> Result<Outcome, ()> {
+fn perform(path: &Path, mode: Mode, pin: &str) -> Result<Outcome, ()> {
     if mode == Mode::Confirm {
-        let cfg = Config::create(path, pin, minutes)?;
-        return Ok(Outcome::Ready(Some(cfg.minutes)));
+        let cfg = Config::create(path, pin)?;
+        return Ok(Outcome::Ready(Some(cfg.timer)));
     }
     let saved = Config::load(path)?;
     if matches!(mode, Mode::Loading | Mode::Unavailable) {
         return Ok(match saved {
-            Some(cfg) => Outcome::Locked(cfg.minutes),
+            Some(cfg) => Outcome::Locked(cfg.timer),
             None => Outcome::Ready(None),
         });
     }
@@ -260,7 +331,7 @@ fn perform(path: &Path, mode: Mode, pin: &str, minutes: u8) -> Result<Outcome, (
         fs::remove_file(path).map_err(|_| ())?;
         Ok(Outcome::Ready(None))
     } else {
-        Ok(Outcome::Ready(Some(cfg.minutes)))
+        Ok(Outcome::Ready(Some(cfg.timer)))
     }
 }
 
@@ -281,35 +352,37 @@ mod tests {
     fn pin_roundtrip_requires_old_pin_to_disable() {
         let path = test_path();
         assert!(matches!(
-            perform(&path, Mode::Loading, "", 5),
+            perform(&path, Mode::Loading, ""),
             Ok(Outcome::Ready(None))
         ));
         assert!(matches!(
-            perform(&path, Mode::Confirm, "012345", 15),
-            Ok(Outcome::Ready(Some(15)))
+            perform(&path, Mode::Confirm, "012345"),
+            Ok(Outcome::Ready(Some(timer))) if timer == IdleTimer::default()
         ));
         let data = fs::read_to_string(&path).unwrap();
         let json: serde_json::Value = serde_json::from_str(&data).unwrap();
-        assert_eq!(json.as_object().unwrap().len(), 3);
+        assert_eq!(json.as_object().unwrap().len(), 4);
+        assert_eq!(json["auto_lock"], false);
+        assert_eq!(json["minutes"], 30);
         assert!(json["hash"].as_str().unwrap().starts_with("argon2id$"));
         assert!(matches!(
-            perform(&path, Mode::Loading, "", 5),
-            Ok(Outcome::Locked(15))
+            perform(&path, Mode::Loading, ""),
+            Ok(Outcome::Locked(timer)) if timer == IdleTimer::default()
         ));
-        assert!(perform(&path, Mode::Confirm, "123456", 1).is_err());
+        assert!(perform(&path, Mode::Confirm, "123456").is_err());
         for mode in [Mode::Disable, Mode::Unlock] {
             assert!(matches!(
-                perform(&path, mode, "654321", 1),
+                perform(&path, mode, "654321"),
                 Ok(Outcome::Invalid)
             ));
             assert_eq!(fs::read_to_string(&path).unwrap(), data);
         }
         assert!(matches!(
-            perform(&path, Mode::Unlock, "012345", 1),
-            Ok(Outcome::Ready(Some(15)))
+            perform(&path, Mode::Unlock, "012345"),
+            Ok(Outcome::Ready(Some(timer))) if timer == IdleTimer::default()
         ));
         assert!(matches!(
-            perform(&path, Mode::Disable, "012345", 1),
+            perform(&path, Mode::Disable, "012345"),
             Ok(Outcome::Ready(None))
         ));
         assert!(!path.exists());
@@ -317,19 +390,112 @@ mod tests {
     }
 
     #[test]
+    fn timer_changes_preserve_pin_and_legacy_intervals() {
+        let path = test_path();
+        let cfg = Config::create(&path, "012345").unwrap();
+        let mut legacy = serde_json::to_value(&cfg).unwrap();
+        legacy.as_object_mut().unwrap().remove("auto_lock");
+        legacy["minutes"] = 5.into();
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert!(matches!(
+            perform(&path, Mode::Loading, ""),
+            Ok(Outcome::Locked(IdleTimer {
+                enabled: true,
+                minutes: 5
+            }))
+        ));
+        for minutes in INTERVALS {
+            for enabled in [true, false] {
+                let timer = IdleTimer { enabled, minutes };
+                Config::update_timer(&path, timer).unwrap();
+                let saved = Config::load(&path).unwrap().unwrap();
+                assert_eq!(saved.timer, timer);
+                assert_eq!(saved.salt, cfg.salt);
+                assert_eq!(saved.hash, cfg.hash);
+            }
+        }
+        let data = fs::read(&path).unwrap();
+        assert!(Config::update_timer(
+            &path,
+            IdleTimer {
+                enabled: true,
+                minutes: 0
+            }
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), data);
+        assert!(matches!(
+            perform(&path, Mode::Unlock, "012345"),
+            Ok(Outcome::Ready(Some(_)))
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn shortcut_creates_then_locks_without_turning_on_timer() {
+        let mut lock = AppLock::default();
+        lock.finish(Outcome::Ready(None));
+        lock.shortcut();
+        assert!(lock.mode == Mode::Create);
+        lock.finish(Outcome::Ready(Some(IdleTimer::default())));
+        lock.last_input -= Duration::from_secs(3600);
+        assert!(!lock.due());
+        lock.shortcut();
+        assert!(lock.locked());
+        lock.shortcut();
+        assert!(lock.locked());
+        lock.finish(Outcome::Ready(Some(IdleTimer::default())));
+        assert!(lock.enabled && !lock.timer.enabled && !lock.locked());
+    }
+
+    #[test]
+    fn timer_switch_resets_idle_time_and_cannot_undo_a_lock() {
+        let mut lock = AppLock::default();
+        let on = IdleTimer {
+            enabled: true,
+            minutes: 15,
+        };
+        let off = IdleTimer {
+            enabled: false,
+            ..on
+        };
+        lock.finish(Outcome::Ready(None));
+        assert!(!lock.begin_timer_save(on));
+        lock.finish(Outcome::Ready(Some(IdleTimer::default())));
+        lock.last_input -= Duration::from_secs(3600);
+        assert!(lock.begin_timer_save(on));
+        assert!(!lock.begin_timer_save(off));
+        lock.finish_timer_save(Some(on));
+        assert!(!lock.due());
+        assert!(lock.begin_timer_save(off));
+        lock.finish_timer_save(None);
+        assert_eq!(lock.timer, on);
+        lock.last_input -= Duration::from_secs(900);
+        assert!(lock.due());
+        assert!(!lock.begin_timer_save(off));
+        lock.enter(Mode::Ready);
+        assert!(lock.begin_timer_save(off));
+        lock.shortcut();
+        lock.finish_timer_save(Some(off));
+        assert!(lock.locked() && lock.enabled && !lock.timer.enabled);
+        assert!(!lock.begin_timer_save(on));
+    }
+
+    #[test]
     fn reject_broken_storage_and_invalid_setup() {
         let path = test_path();
         for bad in ["", "12345", "12345a", " 12345", "1234567"] {
-            assert!(perform(&path, Mode::Confirm, bad, 5).is_err());
+            assert!(perform(&path, Mode::Confirm, bad).is_err());
         }
-        assert!(perform(&path, Mode::Confirm, "987654", 0).is_err());
-        assert!(perform(&path, Mode::Unlock, "987654", 5).is_err());
+        assert!(Config::update_timer(&path, IdleTimer::default()).is_err());
+        assert!(perform(&path, Mode::Unlock, "987654").is_err());
         fs::create_dir_all(&path).unwrap();
         assert!(Config::load(&path).is_err());
         fs::remove_dir(&path).unwrap();
         for bad in ["{", r#"{"salt":"x","hash":"legacy","minutes":5}"#] {
             fs::write(&path, bad).unwrap();
-            assert!(perform(&path, Mode::Loading, "", 5).is_err());
+            assert!(perform(&path, Mode::Loading, "").is_err());
         }
         fs::remove_file(&path).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
@@ -341,22 +507,22 @@ mod tests {
         assert!(lock.locked() && lock.boot_pending);
         lock.finish(Outcome::StorageError);
         assert!(lock.locked());
-        lock.finish(Outcome::Locked(5));
+        lock.finish(Outcome::Locked(IdleTimer::default()));
         lock.finish(Outcome::StorageError);
         lock.finish(Outcome::Ready(None));
         assert!(lock.locked());
         lock.closed = true;
-        lock.finish(Outcome::Ready(Some(5)));
+        lock.finish(Outcome::Ready(Some(IdleTimer::default())));
         assert!(lock.locked());
         lock.closed = false;
-        lock.finish(Outcome::Ready(Some(5)));
+        lock.finish(Outcome::Ready(Some(IdleTimer::default())));
         assert!(!lock.locked());
     }
 
     #[test]
     fn setup_requires_two_matching_entries_and_blocks_double_submit() {
         let mut lock = AppLock::default();
-        assert!(matches!(lock.begin(), Some((Mode::Loading, _, _))));
+        assert!(matches!(lock.begin(), Some((Mode::Loading, _))));
         assert!(lock.locked() && lock.busy);
         lock.finish(Outcome::Ready(None));
         lock.enter(Mode::Create);
@@ -370,7 +536,7 @@ mod tests {
         lock.input = "123456".into();
         assert!(lock.begin().is_none());
         lock.input = "123456".into();
-        assert!(matches!(lock.begin(), Some((Mode::Confirm, _, 5))));
+        assert!(matches!(lock.begin(), Some((Mode::Confirm, _))));
         assert!(lock.busy && lock.first.is_empty() && lock.input.is_empty());
         assert!(lock.begin().is_none());
     }
@@ -378,7 +544,10 @@ mod tests {
     #[test]
     fn inactivity_and_failed_attempts() {
         let mut lock = AppLock::default();
-        lock.finish(Outcome::Ready(Some(1)));
+        lock.finish(Outcome::Ready(Some(IdleTimer {
+            enabled: true,
+            minutes: 1,
+        })));
         lock.last_input -= Duration::from_secs(60);
         assert!(lock.due());
         lock.activity();
