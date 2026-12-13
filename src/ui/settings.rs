@@ -1,13 +1,16 @@
 //! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, ElementId, Entity, FontWeight, ImageSource, MouseButton,
-    ObjectFit, Render, SharedString, Subscription, Window, div, img, px, relative,
+    AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FontWeight, ImageSource,
+    MouseButton, ObjectFit, Pixels, Render, SharedString, Subscription, Window, canvas, div, img,
+    linear_color_stop, linear_gradient, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -679,6 +682,13 @@ pub struct SettingsModalView {
     sidebar_preview_unread: bool,
     primary_hex_open: bool,
     primary_hex_input: Entity<InputState>,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    picker_drag_sv: bool,
+    picker_drag_hue: bool,
+    sv_bounds: Rc<Cell<Bounds<Pixels>>>,
+    hue_bounds: Rc<Cell<Bounds<Pixels>>>,
     account_display_seen: Option<bool>,
     account_seen_loading: bool,
     account_seen_saving: bool,
@@ -777,6 +787,13 @@ impl SettingsModalView {
             sidebar_preview_unread: true,
             primary_hex_open: false,
             primary_hex_input,
+            picker_h: 212.0,
+            picker_s: 0.96,
+            picker_v: 1.0,
+            picker_drag_sv: false,
+            picker_drag_hue: false,
+            sv_bounds: Rc::new(Cell::new(Bounds::default())),
+            hue_bounds: Rc::new(Cell::new(Bounds::default())),
             account_display_seen: None,
             account_seen_loading: false,
             account_seen_saving: false,
@@ -915,6 +932,8 @@ impl SettingsModalView {
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
+        self.picker_drag_sv = false;
+        self.picker_drag_hue = false;
         self.store.update(cx, |s, cx| {
             s.settings_open = false;
             s.settings_target_tab = None;
@@ -1060,6 +1079,10 @@ impl SettingsModalView {
     fn commit_primary_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.primary_hex_input.read(cx).value().trim().to_string();
         if let Some(rgb) = crate::ui::theme::parse_hex_rgb(&raw) {
+            let (h, s, v) = crate::ui::theme::rgb_to_hsv(rgb);
+            self.picker_h = h;
+            self.picker_s = s;
+            self.picker_v = v;
             let norm = format!("#{rgb:06x}");
             apply_shell_patch(
                 &self.store,
@@ -1083,6 +1106,68 @@ impl SettingsModalView {
                 );
             });
         }
+    }
+
+    /// Cập nhật màu chủ đạo tức thì trong RAM khi kéo trên bảng màu vuông 2D (không ghi đĩa mỗi frame).
+    fn apply_picker_hsv_live(&mut self, persist: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+        let norm = format!("#{rgb:06x}");
+        self.primary_hex_input
+            .update(cx, |inp, cx| inp.set_value(norm.clone(), window, cx));
+        if persist {
+            apply_shell_patch(
+                &self.store,
+                json!({ "primary_color": norm }),
+                Some(window),
+                cx,
+            );
+        } else {
+            crate::ui::theme::set_primary_color(&norm);
+            let theme_now = self.store.update(cx, |s, cx| {
+                s.shell_settings.primary_color = norm;
+                cx.notify();
+                s.shell_settings.theme.clone()
+            });
+            sync_gpui_component_theme(&theme_now, Some(window), cx);
+        }
+        cx.notify();
+    }
+
+    fn update_sv_from_pos(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.sv_bounds.get();
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let s = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+        let v = (1.0 - (f32::from(pos.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
+        self.picker_s = s;
+        self.picker_v = v;
+        self.apply_picker_hsv_live(persist, window, cx);
+    }
+
+    fn update_hue_from_pos(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.hue_bounds.get();
+        let w = f32::from(b.size.width);
+        if w <= 1.0 {
+            return;
+        }
+        let ratio = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 0.9999);
+        self.picker_h = ratio * 360.0;
+        self.apply_picker_hsv_live(persist, window, cx);
     }
 
     /// Popup cấu hình chi tiết cho tính năng ẩn thanh danh sách chat (giọt nước slime & bubble tin mới).
@@ -2438,14 +2523,24 @@ impl SettingsModalView {
                         .gap(px(5.0))
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(lang, "Chọn màu tuỳ chỉnh", "Pick custom color"))
+                                .build(window, cx)
+                        })
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
-                            let h = cur_hex_init.clone();
+                            let h_str = cur_hex_init.clone();
                             view_hex_btn.update(cx, |this, cx| {
                                 this.primary_hex_open = !this.primary_hex_open;
+                                this.picker_drag_sv = false;
+                                this.picker_drag_hue = false;
                                 if this.primary_hex_open {
+                                    let (hh, ss, vv) = crate::ui::theme::rgb_to_hsv(cur_pri_rgb);
+                                    this.picker_h = hh;
+                                    this.picker_s = ss;
+                                    this.picker_v = vv;
                                     this.primary_hex_input
-                                        .update(cx, |inp, cx| inp.set_value(h, window, cx));
+                                        .update(cx, |inp, cx| inp.set_value(h_str, window, cx));
                                 }
                                 cx.notify();
                             });
@@ -2467,58 +2562,263 @@ impl SettingsModalView {
                         ),
                 );
                 if hex_open {
+                    let sq_w = 216.0f32;
+                    let sq_h = 144.0f32;
+                    let hue_h = 14.0f32;
+                    let pure_hue_rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, 1.0, 1.0);
+                    let picked_rgb =
+                        crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                    let picked_ink = crate::ui::theme::contrast_ink_for_rgb(picked_rgb);
+                    let ret_x = (self.picker_s * sq_w - 6.5).clamp(-4.0, sq_w - 9.0);
+                    let ret_y = ((1.0 - self.picker_v) * sq_h - 6.5).clamp(-4.0, sq_h - 9.0);
+                    let hue_x = ((self.picker_h / 360.0) * sq_w - 7.0).clamp(0.0, sq_w - 14.0);
+
+                    let sv_bounds_cap = self.sv_bounds.clone();
+                    let hue_bounds_cap = self.hue_bounds.clone();
+                    let view_sv_down = cx.entity().clone();
+                    let view_hue_down = cx.entity().clone();
+                    let view_pop_move = cx.entity().clone();
+                    let view_pop_up = cx.entity().clone();
+                    let view_pop_up_out = cx.entity().clone();
+
+                    let sv_square = div()
+                        .id("set-pri-sv-square")
+                        .relative()
+                        .w(px(sq_w))
+                        .h(px(sq_h))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .cursor(gpui::CursorStyle::Crosshair)
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(hex(0xffffff), 0.0),
+                            linear_color_stop(hex(pure_hue_rgb), 1.0),
+                        ))
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            view_sv_down.update(cx, |this, cx| {
+                                this.picker_drag_sv = true;
+                                this.picker_drag_hue = false;
+                                this.update_sv_from_pos(pos, false, window, cx);
+                            });
+                        })
+                        // Phủ đen dọc từ trong suốt -> đen tạo không gian HSV 2D chuẩn
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(hexa(0x000000, 0.0), 0.0),
+                                    linear_color_stop(hex(0x000000), 1.0),
+                                )),
+                        )
+                        // Ghi nhận chính xác toạ độ khung 2D để chọn/kéo đúng pixel
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    sv_bounds_cap.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(sq_w))
+                            .h(px(sq_h)),
+                        )
+                        // Tâm tròn chỉ màu đang chọn
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(ret_x))
+                                .top(px(ret_y))
+                                .size(px(13.0))
+                                .rounded_full()
+                                .bg(hex(picked_rgb))
+                                .border_2()
+                                .border_color(hex(0xffffff))
+                                .shadow_md(),
+                        );
+
+                    let hue_seg = |a: u32, b: u32| {
+                        div().flex_1().h_full().bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(hex(a), 0.0),
+                            linear_color_stop(hex(b), 1.0),
+                        ))
+                    };
+                    let hue_bar = div()
+                        .id("set-pri-hue-bar")
+                        .relative()
+                        .w(px(sq_w))
+                        .h(px(hue_h))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            view_hue_down.update(cx, |this, cx| {
+                                this.picker_drag_hue = true;
+                                this.picker_drag_sv = false;
+                                this.update_hue_from_pos(pos, false, window, cx);
+                            });
+                        })
+                        .child(hue_seg(0xff0000, 0xffff00))
+                        .child(hue_seg(0xffff00, 0x00ff00))
+                        .child(hue_seg(0x00ff00, 0x00ffff))
+                        .child(hue_seg(0x00ffff, 0x0000ff))
+                        .child(hue_seg(0x0000ff, 0xff00ff))
+                        .child(hue_seg(0xff00ff, 0xff0000))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    hue_bounds_cap.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(sq_w))
+                            .h(px(hue_h)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(hue_x))
+                                .top(px(-0.5))
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(hex(pure_hue_rgb))
+                                .border_2()
+                                .border_color(hex(0xffffff))
+                                .shadow_sm(),
+                        );
+
                     let pop = div()
                         .id("set-pri-hex-popover")
                         .absolute()
                         .top(px(30.0))
                         .right(px(0.0))
-                        .w(px(196.0))
-                        .p(px(8.0))
-                        .rounded(px(10.0))
+                        .w(px(236.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
                         .bg(pal.glass)
                         .border_1()
                         .border_color(pal.border_strong)
                         .shadow_lg()
                         .occlude()
                         .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                        .flex_col()
+                        .gap(px(9.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_mouse_down_out(move |_, _, cx| {
+                        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
+                            let pos = ev.position;
+                            view_pop_move.update(cx, |this, cx| {
+                                if this.picker_drag_sv {
+                                    this.update_sv_from_pos(pos, false, window, cx);
+                                } else if this.picker_drag_hue {
+                                    this.update_hue_from_pos(pos, false, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                            view_pop_up.update(cx, |this, cx| {
+                                if this.picker_drag_sv || this.picker_drag_hue {
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    this.apply_picker_hsv_live(true, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                            view_pop_up_out.update(cx, |this, cx| {
+                                if this.picker_drag_sv || this.picker_drag_hue {
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    this.apply_picker_hsv_live(true, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_down_out(move |_, window, cx| {
                             view_hex_out.update(cx, |this, cx| {
                                 if this.primary_hex_open {
+                                    let was_drag = this.picker_drag_sv || this.picker_drag_hue;
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    if was_drag {
+                                        this.apply_picker_hsv_live(true, window, cx);
+                                    }
                                     this.primary_hex_open = false;
                                     cx.notify();
                                 }
                             });
                         })
+                        .child(sv_square)
+                        .child(hue_bar)
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.primary_hex_input).small()),
-                        )
-                        .child(
-                            div()
-                                .id("set-pri-hex-apply")
-                                .px(px(8.0))
-                                .h(px(26.0))
-                                .rounded(px(6.5))
-                                .bg(pal.accent)
+                                .w_full()
                                 .flex()
                                 .items_center()
-                                .justify_center()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.accent_ink)
-                                .cursor_pointer()
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    view_hex_ok.update(cx, |this, cx| {
-                                        this.commit_primary_hex(window, cx);
-                                    });
-                                })
-                                .child(t(lang, "Đổi", "Apply")),
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.5))
+                                        .bg(hex(picked_rgb))
+                                        .border_1()
+                                        .border_color(pal.border_strong)
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(picked_ink)
+                                        .child("Aa"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.primary_hex_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .id("set-pri-hex-apply")
+                                        .px(px(9.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.5))
+                                        .bg(pal.accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_ink)
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            view_hex_ok.update(cx, |this, cx| {
+                                                this.commit_primary_hex(window, cx);
+                                            });
+                                        })
+                                        .child(t(lang, "Xong", "Done")),
+                                ),
                         );
                     hex_wrap = hex_wrap.child(gpui::deferred(pop).with_priority(74));
                 }

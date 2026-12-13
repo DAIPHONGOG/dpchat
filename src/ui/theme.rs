@@ -78,6 +78,54 @@ pub fn current_primary_rgb(is_light: bool) -> u32 {
     }
 }
 
+/// Chuyển màu RGB 24-bit sang hệ HSV (`h`: `0.0..360.0`, `s`: `0.0..=1.0`, `v`: `0.0..=1.0`).
+pub fn rgb_to_hsv(rgb: u32) -> (f32, f32, f32) {
+    let r = (((rgb >> 16) & 0xff) as f32) / 255.0;
+    let g = (((rgb >> 8) & 0xff) as f32) / 255.0;
+    let b = ((rgb & 0xff) as f32) / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta <= 1e-6 {
+        0.0
+    } else if (max - r).abs() <= 1e-6 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() <= 1e-6 {
+        60.0 * (((b - r) / delta) + 2.0)
+    } else {
+        60.0 * (((r - g) / delta) + 4.0)
+    };
+    let s = if max <= 1e-6 { 0.0 } else { delta / max };
+    (h, s, max)
+}
+
+/// Chuyển hệ màu HSV (`h`: `0.0..360.0`, `s`: `0.0..=1.0`, `v`: `0.0..=1.0`) về RGB 24-bit.
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let r = ((r1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let g = ((g1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    let b = ((b1 + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | b
+}
+
 /// Pha trộn tuyến tính hai màu RGB 24-bit (`t = 0.0 -> a`, `t = 1.0 -> b`).
 #[inline]
 pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
@@ -638,5 +686,15 @@ mod tests {
         // Chữ accent trên nền tối luôn đủ sáng, trên nền sáng luôn đủ đậm.
         assert!(relative_luminance(readable_accent_fg_rgb(0x1e3a8a, true)) >= 0.34);
         assert!(relative_luminance(readable_accent_fg_rgb(0xeab308, false)) <= 0.22);
+
+        // Chuyển đổi RGB <-> HSV khứ hồi chính xác.
+        for sample in [0x0b7cff, 0x10b981, 0xeab308, 0xe11d48, 0x8b5cf6, 0x06b6d4] {
+            let (h, s, v) = rgb_to_hsv(sample);
+            let back = hsv_to_rgb(h, s, v);
+            let dr = (((sample >> 16) & 0xff) as i32 - ((back >> 16) & 0xff) as i32).abs();
+            let dg = (((sample >> 8) & 0xff) as i32 - ((back >> 8) & 0xff) as i32).abs();
+            let db = ((sample & 0xff) as i32 - (back & 0xff) as i32).abs();
+            assert!(dr <= 1 && dg <= 1 && db <= 1, "hsv roundtrip mismatch: {sample:#08x} vs {back:#08x}");
+        }
     }
 }

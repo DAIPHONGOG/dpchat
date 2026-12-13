@@ -208,12 +208,13 @@ impl DropletGeom {
             return None;
         }
         let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-        let mut pb = PathBuilder::stroke(px(1.3));
-        pb.move_to(pt(c.eff_w * 0.60, c.mid_y - c.belly_top * 0.68));
+        // Nét ánh sáng thuỷ tinh siêu mảnh (0.85px), ngắn gọn ôm vai trên-phải của giọt
+        let mut pb = PathBuilder::stroke(px(0.85));
+        pb.move_to(pt(c.eff_w * 0.62, c.mid_y - c.belly_top * 0.54));
         pb.cubic_bezier_to(
-            pt(c.eff_w - 2.6, c.mid_y + c.belly_bot * 0.12),
-            pt(c.eff_w - 2.2, c.mid_y - c.belly_top * 0.38),
-            pt(c.eff_w - 2.4, c.mid_y - c.belly_top * 0.08),
+            pt(c.eff_w - 2.3, c.mid_y - c.belly_top * 0.02),
+            pt(c.eff_w - 2.1, c.mid_y - c.belly_top * 0.36),
+            pt(c.eff_w - 2.2, c.mid_y - c.belly_top * 0.16),
         );
         pb.build().ok()
     }
@@ -322,74 +323,109 @@ pub fn droplet_center_y(y_ratio: f32, drop_h: f32, stage_h: f32) -> f32 {
 fn build_droplet_canvas(
     geom: DropletGeom,
     show_unread_dye: bool,
+    is_hovered: bool,
     drop_base_rgb: u32,
     pal: Palette,
 ) -> AnyElement {
     let cw = geom.canvas_width();
     let ch = geom.canvas_height();
     let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
+    // Khi có tin chưa đọc: liquid dye đậm căng ở bụng phải.
     let dye_left = if pal.is_dark {
-        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.28), 0.78)
+        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.26), 0.78)
     } else {
-        hexa(mix_rgb(0xffffff, drop_base_rgb, 0.28), 0.82)
+        hexa(mix_rgb(0xffffff, drop_base_rgb, 0.26), 0.82)
     };
     let dye_right = if pal.is_dark {
-        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.16))
+        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.14))
     } else {
-        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.18))
+        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.16))
     };
-    let glow_outer = hexa(drop_base_rgb, if pal.is_dark { 0.12 } else { 0.08 });
-    let glow_inner = hexa(drop_base_rgb, if pal.is_dark { 0.22 } else { 0.14 });
-    let rim_right = if show_unread_dye {
-        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.58), 0.76)
-    } else if pal.is_dark {
-        hexa(0xffffff, 0.125)
+    // Khi chưa có tin mới: phủ sắc nhạt theo màu Primary setup đủ tách biệt nhẹ khỏi nền chung.
+    let idle_left_mix = if pal.is_dark {
+        if is_hovered { 0.14 } else { 0.09 }
+    } else if is_hovered {
+        0.11
     } else {
-        hexa(0x0f172a, 0.12)
+        0.07
+    };
+    let idle_right_mix = if pal.is_dark {
+        if is_hovered { 0.34 } else { 0.24 }
+    } else if is_hovered {
+        0.25
+    } else {
+        0.17
+    };
+    let idle_left = hex(mix_rgb(sidebar_bg_rgb, pal.accent_rgb, idle_left_mix));
+    let idle_right = hex(mix_rgb(sidebar_bg_rgb, pal.accent_rgb, idle_right_mix));
+
+    // 3 lớp hào quang mỏng siêu dịu (không tạo bậc thô quanh giọt)
+    let glow_1 = hexa(drop_base_rgb, if pal.is_dark { 0.085 } else { 0.055 });
+    let glow_2 = hexa(drop_base_rgb, if pal.is_dark { 0.045 } else { 0.030 });
+    let glow_3 = hexa(drop_base_rgb, if pal.is_dark { 0.020 } else { 0.014 });
+
+    let rim_right = if show_unread_dye {
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.54), 0.62)
+    } else if pal.is_dark {
+        hexa(pal.accent_rgb, if is_hovered { 0.48 } else { 0.34 })
+    } else {
+        hexa(pal.accent_rgb, if is_hovered { 0.42 } else { 0.28 })
     };
     let rim_left = if show_unread_dye {
         hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.45), 0.0)
-    } else if pal.is_dark {
-        hexa(0xffffff, 0.0)
     } else {
-        hexa(0x0f172a, 0.0)
+        hexa(pal.accent_rgb, 0.0)
     };
 
-    let fill_bg = pal.bg2;
-    let spec_col = hexa(0xffffff, 0.46);
+    let spec_top = hexa(0xffffff, 0.28);
+    let spec_bot = hexa(0xffffff, 0.0);
     canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _, window, _cx| {
             let origin = bounds.origin;
-            // Lớp hào quang lỏng mềm phía sau giọt chưa đọc (tương đương drop-shadow liquid demo)
             if show_unread_dye {
-                let g_out = geom.expanded(5.5, 4.0);
-                if let Some(p_out) = g_out.build_fill_path(point(origin.x, origin.y - px(4.0))) {
-                    window.paint_path(p_out, glow_outer);
-                }
-                let g_in = geom.expanded(2.5, 2.0);
-                if let Some(p_in) = g_in.build_fill_path(point(origin.x, origin.y - px(2.0))) {
-                    window.paint_path(p_in, glow_inner);
+                for (pad_w, pad_h, col) in [
+                    (3.4f32, 2.4f32, glow_3),
+                    (2.1f32, 1.5f32, glow_2),
+                    (1.0f32, 0.8f32, glow_1),
+                ] {
+                    let g = geom.expanded(pad_w, pad_h);
+                    if let Some(p) = g.build_fill_path(point(origin.x, origin.y - px(pad_h))) {
+                        window.paint_path(p, col);
+                    }
                 }
             }
             if let Some(fill_path) = geom.build_fill_path(origin) {
                 if show_unread_dye {
-                    // Nền gốc khớp tường trái rồi phủ liquid dye dồn đậm về phía bụng phải (stop 0.46)
                     window.paint_path(
                         fill_path,
                         linear_gradient(
                             90.0,
                             linear_color_stop(dye_left, 0.0),
-                            linear_color_stop(dye_right, 0.46),
+                            linear_color_stop(dye_right, 0.48),
                         ),
                     );
                 } else {
-                    window.paint_path(fill_path, fill_bg);
+                    window.paint_path(
+                        fill_path,
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(idle_left, 0.0),
+                            linear_color_stop(idle_right, 0.62),
+                        ),
+                    );
                 }
             }
             if show_unread_dye {
                 if let Some(spec_path) = geom.build_specular_path(origin) {
-                    window.paint_path(spec_path, spec_col);
+                    window.paint_path(
+                        spec_path,
+                        linear_gradient(
+                            150.0,
+                            linear_color_stop(spec_top, 0.0),
+                            linear_color_stop(spec_bot, 0.85),
+                        ),
+                    );
                 }
             }
             if let Some(rim_path) = geom.build_rim_path(origin) {
@@ -398,7 +434,7 @@ fn build_droplet_canvas(
                     linear_gradient(
                         90.0,
                         linear_color_stop(rim_left, 0.0),
-                        linear_color_stop(rim_right, 0.52),
+                        linear_color_stop(rim_right, 0.55),
                     ),
                 );
             }
@@ -434,7 +470,7 @@ pub fn render_droplet_preview_stage(
     } else {
         0xe11d48
     };
-    let canvas_el = build_droplet_canvas(geom, preview_unread, drop_base_rgb, pal);
+    let canvas_el = build_droplet_canvas(geom, preview_unread, false, drop_base_rgb, pal);
     let glyph_w = (geom.glyph_center_x() * 2.0).max(16.0);
     let glyph_el: AnyElement = if preview_unread {
         div()
@@ -444,7 +480,7 @@ pub fn render_droplet_preview_stage(
             .child("7")
             .into_any_element()
     } else {
-        icon(IconKind::ChevronRight, 13.0, pal.text2).into_any_element()
+        icon(IconKind::ChevronRight, 13.0, pal.accent_fg).into_any_element()
     };
 
     let cb = std::rc::Rc::new(on_toggle_state);
@@ -702,16 +738,26 @@ pub fn render_slime_droplet(
     sprouted: bool,
     unread: u32,
     use_primary_dye: bool,
+    is_hovered: bool,
     is_dragging: bool,
-    sprout_gen: u64,
-    absorb_gen: u64,
+    anim_mode: u8,
+    anim_gen: u64,
     pal: Palette,
     on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let cw = geom.canvas_width();
-    let ch = geom.canvas_height();
-    let anchor_top = center_y_px - (DROPLET_PAD_Y + geom.height * 0.5);
+    // Khi hover nhẹ nhàng nở rộng thêm +1.6px để tạo cảm giác đàn hồi sống động kể cả khi chưa có số
+    let draw_geom = if is_hovered && !is_dragging {
+        DropletGeom {
+            width: (geom.width + 1.6).min(44.0),
+            ..geom
+        }
+    } else {
+        geom
+    };
+    let cw = draw_geom.canvas_width();
+    let ch = draw_geom.canvas_height();
+    let anchor_top = center_y_px - (DROPLET_PAD_Y + draw_geom.height * 0.5);
     let show_unread_dye = !nav_open && unread > 0;
 
     let drop_base_rgb = if use_primary_dye {
@@ -719,9 +765,9 @@ pub fn render_slime_droplet(
     } else {
         0xe11d48
     };
-    let canvas_el = build_droplet_canvas(geom, show_unread_dye, drop_base_rgb, pal);
+    let canvas_el = build_droplet_canvas(draw_geom, show_unread_dye, is_hovered, drop_base_rgb, pal);
 
-    let glyph_w = (geom.glyph_center_x() * 2.0).max(16.0);
+    let glyph_w = (draw_geom.glyph_center_x() * 2.0).max(16.0);
     let glyph_el: AnyElement = if show_unread_dye {
         let count_txt = if unread > 99 {
             "99+".to_string()
@@ -743,7 +789,7 @@ pub fn render_slime_droplet(
                 IconKind::ChevronRight
             },
             13.0,
-            pal.text2,
+            if is_hovered { pal.text } else { pal.accent_fg },
         )
         .into_any_element()
     };
@@ -780,28 +826,58 @@ pub fn render_slime_droplet(
         );
 
     let anim_btn: AnyElement = if !sprouted {
-        div()
-            .w(px(cw))
-            .h(px(ch))
-            .opacity(0.0)
-            .into_any_element()
-    } else if absorb_gen > 0 && show_unread_dye {
-        base_btn
-            .with_animation(
-                ("sidebar-droplet-absorb", absorb_gen),
-                Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()),
-                |el, delta| {
-                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.5;
-                    el.ml(px(bounce))
-                },
-            )
-            .into_any_element()
+        if anim_mode == 3 && anim_gen > 0 {
+            // Thu gọn mượt giọt `<` khi chuột rời khỏi sidebar thay vì biến mất đột ngột
+            div()
+                .relative()
+                .w(px(cw))
+                .h(px(ch))
+                .child(build_droplet_canvas(
+                    draw_geom,
+                    show_unread_dye,
+                    false,
+                    drop_base_rgb,
+                    pal,
+                ))
+                .with_animation(
+                    ("sidebar-droplet-anim", anim_gen),
+                    Animation::new(Duration::from_millis(170)).with_easing(ease_out_quint()),
+                    |el, delta| {
+                        el.opacity((1.0 - delta).max(0.0))
+                            .ml(px(-delta * 6.0))
+                    },
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(cw))
+                .h(px(ch))
+                .opacity(0.0)
+                .into_any_element()
+        }
     } else {
+        let dur_ms = match anim_mode {
+            2 => 300,
+            1 => 235,
+            _ => 220,
+        };
         base_btn
             .with_animation(
-                ("sidebar-droplet-sprout", sprout_gen),
-                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
-                |el, delta| el.opacity(0.25 + 0.75 * delta).ml(px(-(1.0 - delta) * 6.0)),
+                ("sidebar-droplet-anim", anim_gen),
+                Animation::new(Duration::from_millis(dur_ms)).with_easing(ease_out_quint()),
+                move |el, delta| match anim_mode {
+                    2 => {
+                        let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.2;
+                        el.ml(px(bounce))
+                    }
+                    1 => {
+                        let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 2.5;
+                        el.ml(px(bounce))
+                    }
+                    _ => el
+                        .opacity(0.25 + 0.75 * delta)
+                        .ml(px(-(1.0 - delta) * 6.0)),
+                },
             )
             .into_any_element()
     };
@@ -823,6 +899,8 @@ pub fn render_unread_peek_popover(
     drop_w: f32,
     drop_y: f32,
     stage_h: f32,
+    closing: bool,
+    anim_gen: u64,
     lang: Lang,
     pal: Palette,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
@@ -1005,9 +1083,20 @@ pub fn render_unread_peek_popover(
         )
         .child(rows)
         .with_animation(
-            "unread-peek-enter",
-            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-            |el, delta| el.opacity(delta).ml(px(-(1.0 - delta) * 10.0)),
+            (
+                if closing {
+                    "unread-peek-exit"
+                } else {
+                    "unread-peek-enter"
+                },
+                anim_gen,
+            ),
+            Animation::new(Duration::from_millis(if closing { 170 } else { 185 }))
+                .with_easing(ease_out_quint()),
+            move |el, delta| {
+                let p = if closing { 1.0 - delta } else { delta };
+                el.opacity(p).ml(px(-(1.0 - p) * 12.0))
+            },
         );
 
     Some(card.into_any_element())
@@ -1045,6 +1134,7 @@ pub fn render_peek_bubble_stack(
         let to_y = (b.slot_to as f32) * PEEK_SLOT_PITCH;
         let entering = b.entering;
         let promoted = b.promoted;
+        let exiting = b.exiting;
         let tid_open = b.thread_id.clone();
         let tid_close = b.thread_id.clone();
         let st_open = store.clone();
@@ -1160,10 +1250,23 @@ pub fn render_peek_bubble_stack(
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
+                        let tid_fin = tid_close.clone();
                         st_close.update(cx, |s, cx| {
                             s.peek_hover_paused = false;
-                            s.dismiss_peek_bubble(&tid_close, true);
-                            cx.notify();
+                            if s.mark_peek_bubble_exiting(&tid_close) {
+                                cx.notify();
+                                cx.spawn(async move |weak, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(195))
+                                        .await;
+                                    let _ = weak.update(cx, |s, cx| {
+                                        if s.dismiss_peek_bubble(&tid_fin, true) {
+                                            cx.notify();
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
                         });
                     })
                     .child(icon(IconKind::Close, 11.0, pal.muted)),
@@ -1194,11 +1297,21 @@ pub fn render_peek_bubble_stack(
                     "peek-bbl-anim-{}-{}",
                     b.thread_id, b.anim_gen
                 ))),
-                Animation::new(Duration::from_millis(if promoted { 280 } else { 230 }))
-                    .with_easing(ease_out_quint()),
+                Animation::new(Duration::from_millis(if exiting {
+                    190
+                } else if promoted {
+                    280
+                } else {
+                    230
+                }))
+                .with_easing(ease_out_quint()),
                 move |el, delta| {
                     let y = from_y + (to_y - from_y) * delta;
-                    if entering {
+                    if exiting {
+                        el.top(px(y))
+                            .ml(px(-delta * 22.0))
+                            .opacity((1.0 - delta).max(0.0))
+                    } else if entering {
                         el.top(px(y))
                             .ml(px(-(1.0 - delta) * 20.0))
                             .opacity(delta)
