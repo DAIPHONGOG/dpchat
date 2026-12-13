@@ -204,6 +204,14 @@ pub struct AppStore {
     pub compact_sidebar_open: bool,
     pub sidebar_drawer_gen: u64,
     pub info_drawer_gen: u64,
+    /// Chế độ thu gọn Rail + Sidebar desktop (#31) kèm ngăn kéo nổi & stack bubble tin mới.
+    pub desktop_sidebar_collapsed: bool,
+    pub collapsed_drawer_open: bool,
+    pub unread_peek_open: bool,
+    pub collapsed_peek_bubbles: Vec<CollapsedPeekBubble>,
+    pub peek_hover_paused: bool,
+    pub peek_bubble_seq: u64,
+    pub droplet_absorb_gen: u64,
 
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
@@ -435,7 +443,7 @@ impl AppStore {
             react_detail: None,
             msg_detail: None,
             flash_ts: 0,
-            shell_settings: settings,
+            shell_settings: settings.clone(),
             me: api::MeProfile::default(),
             person_card: None,
             rail_tab: 0,
@@ -445,6 +453,13 @@ impl AppStore {
             compact_sidebar_open: false,
             sidebar_drawer_gen: 0,
             info_drawer_gen: 0,
+            desktop_sidebar_collapsed: settings.sidebar_collapsed,
+            collapsed_drawer_open: false,
+            unread_peek_open: false,
+            collapsed_peek_bubbles: Vec::new(),
+            peek_hover_paused: false,
+            peek_bubble_seq: 0,
+            droplet_absorb_gen: 0,
             contacts_tab: 0,
             friends: Vec::new(),
             friends_loading: false,
@@ -488,6 +503,153 @@ impl AppStore {
             media_cache_rev: 0,
             keyring_warning: None,
         }
+    }
+
+    /// Đặt trạng thái thu gọn Rail + Sidebar desktop (`Ctrl+B` hoặc bấm giọt nước).
+    pub fn set_desktop_sidebar_collapsed(&mut self, collapsed: bool) {
+        self.desktop_sidebar_collapsed = collapsed;
+        self.collapsed_drawer_open = false;
+        self.unread_peek_open = false;
+        if !collapsed {
+            self.collapsed_peek_bubbles.clear();
+            self.peek_hover_paused = false;
+        }
+        self.sidebar_drawer_gen = self.sidebar_drawer_gen.wrapping_add(1);
+    }
+
+    /// Đẩy hội thoại có tin mới lên đỉnh Slot 0 (đẩy các bubble cũ xuống +1)
+    /// hoặc bay thẳng từ Slot `k > 0` lên Slot 0 nếu đã có mặt (tối đa 4 bubble).
+    pub fn push_or_promote_peek_bubble(
+        &mut self,
+        thread_id: String,
+        name: String,
+        avatar: String,
+        preview: String,
+        ttl_ms: u32,
+    ) -> u64 {
+        const MAX_PEEK_BUBBLES: usize = 4;
+        self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+        let gen = self.peek_bubble_seq;
+        let expires_at = std::time::Instant::now()
+            + std::time::Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64);
+
+        if let Some(pos) = self
+            .collapsed_peek_bubbles
+            .iter()
+            .position(|b| b.thread_id == thread_id)
+        {
+            let mut item = self.collapsed_peek_bubbles.remove(pos);
+            item.name = name;
+            if !avatar.is_empty() {
+                item.avatar = avatar;
+            }
+            item.preview = preview;
+            item.unread_delta = item.unread_delta.saturating_add(1);
+            item.slot_from = pos;
+            item.slot_to = 0;
+            item.anim_gen = gen;
+            item.entering = false;
+            item.promoted = pos > 0;
+            item.expires_at = expires_at;
+
+            for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+                if i < pos {
+                    b.slot_from = i;
+                    b.slot_to = i + 1;
+                    b.entering = false;
+                    b.promoted = false;
+                    b.anim_gen = gen;
+                } else {
+                    b.slot_from = i + 1;
+                    b.slot_to = i + 1;
+                }
+            }
+            self.collapsed_peek_bubbles.insert(0, item);
+        } else {
+            for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+                b.slot_from = i;
+                b.slot_to = i + 1;
+                b.entering = false;
+                b.promoted = false;
+                b.anim_gen = gen;
+            }
+            self.collapsed_peek_bubbles.insert(
+                0,
+                CollapsedPeekBubble {
+                    thread_id,
+                    name,
+                    avatar,
+                    preview,
+                    unread_delta: 1,
+                    slot_from: 0,
+                    slot_to: 0,
+                    anim_gen: gen,
+                    entering: true,
+                    promoted: false,
+                    expires_at,
+                },
+            );
+            if self.collapsed_peek_bubbles.len() > MAX_PEEK_BUBBLES {
+                self.collapsed_peek_bubbles.truncate(MAX_PEEK_BUBBLES);
+                self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
+            }
+        }
+        gen
+    }
+
+    /// Gỡ một bubble khỏi stack (khi người dùng mở hội thoại hoặc hết giờ thu về giọt nước).
+    pub fn dismiss_peek_bubble(&mut self, thread_id: &str, absorbed: bool) -> bool {
+        let Some(pos) = self
+            .collapsed_peek_bubbles
+            .iter()
+            .position(|b| b.thread_id == thread_id)
+        else {
+            return false;
+        };
+        self.collapsed_peek_bubbles.remove(pos);
+        self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+        let gen = self.peek_bubble_seq;
+        for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
+            let old = if i >= pos { i + 1 } else { i };
+            b.slot_from = old;
+            b.slot_to = i;
+            b.entering = false;
+            b.promoted = false;
+            b.anim_gen = gen;
+        }
+        if absorbed {
+            self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
+        }
+        true
+    }
+
+    /// Thu gọn mọi bubble đã hết thời gian hiển thị (khi không bị tạm dừng bởi hover).
+    pub fn expire_due_peek_bubbles(&mut self, now: std::time::Instant) -> bool {
+        if self.peek_hover_paused || self.collapsed_peek_bubbles.is_empty() {
+            return false;
+        }
+        let expired: Vec<String> = self
+            .collapsed_peek_bubbles
+            .iter()
+            .filter(|b| b.expires_at <= now)
+            .map(|b| b.thread_id.clone())
+            .collect();
+        if expired.is_empty() {
+            return false;
+        }
+        for tid in expired {
+            self.dismiss_peek_bubble(&tid, true);
+        }
+        true
+    }
+
+    /// Tổng số tin chưa đọc trên các hội thoại không ẩn để hiển thị trên giọt nước thu gọn.
+    pub fn total_visible_unread(&self) -> u32 {
+        self.threads
+            .iter()
+            .filter(|t| !t.hidden && !t.muted)
+            .map(|t| u32::try_from(t.unread.max(0)).unwrap_or(u32::MAX))
+            .fold(0u32, |acc, n| acc.saturating_add(n))
     }
 
     /// Cập nhật `group_info` đồng bộ cùng chỉ mục `Arc<GroupMemberIndex>` để render 120Hz tra cứu `O(1)`.

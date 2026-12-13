@@ -4,7 +4,7 @@
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use gpui::{App, FontFallbacks, Hsla, Window, WindowAppearance};
 use gpui_component::{Theme, ThemeMode};
@@ -25,6 +25,129 @@ static SYSTEM_LIGHT_APPEARANCE: AtomicBool = AtomicBool::new(false);
 static SYNCED_THEME_STATE: AtomicU8 = AtomicU8::new(0);
 // 0 = system (native), 1 = Inter, 2 = Be Vietnam Pro
 static ACTIVE_FONT_PREF: AtomicU8 = AtomicU8::new(0);
+/// Màu chủ đạo đang kích hoạt (`0x00RRGGBB`, `0xFF00_0000` = dùng mặc định Zalo Blue).
+const DEFAULT_PRIMARY_SENTINEL: u32 = 0xFF00_0000;
+static ACTIVE_PRIMARY_RGB: AtomicU32 = AtomicU32::new(DEFAULT_PRIMARY_SENTINEL);
+static SYNCED_PRIMARY_RGB: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Bộ màu chủ đạo (Primary) dựng sẵn cho Thiết lập -> Giao diện & hiển thị.
+pub const PRIMARY_PRESETS: &[(&str, &str, &str)] = &[
+    ("#0b7cff", "Xanh Zalo", "Zalo Blue"),
+    ("#10b981", "Ngọc lục bảo", "Emerald"),
+    ("#8b5cf6", "Tím oải hương", "Violet"),
+    ("#f97316", "Cam năng động", "Tangerine"),
+    ("#e11d48", "Đỏ hồng", "Crimson Rose"),
+    ("#06b6d4", "Xanh ngọc", "Cyan"),
+    ("#eab308", "Vàng nắng", "Sunburst"),
+];
+
+/// Giải mã chuỗi mã màu hex (`#rrggbb`, `rrggbb`, `#rgb`) thành RGB 24-bit.
+pub fn parse_hex_rgb(raw: &str) -> Option<u32> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        u32::from_str_radix(s, 16).ok()
+    } else if s.len() == 3 {
+        let mut out = 0u32;
+        for ch in s.chars() {
+            let d = ch.to_digit(16)?;
+            out = (out << 8) | (d << 4) | d;
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Cập nhật màu chủ đạo toàn cục từ cấu hình (`"#0b7cff"` hoặc mã `#rrggbb` bất kỳ).
+pub fn set_primary_color(raw: &str) {
+    let next = match parse_hex_rgb(raw) {
+        Some(rgb) if rgb != 0x0b7cff => rgb & 0x00ff_ffff,
+        _ => DEFAULT_PRIMARY_SENTINEL,
+    };
+    ACTIVE_PRIMARY_RGB.store(next, Ordering::Relaxed);
+}
+
+/// Mã RGB 24-bit của màu chủ đạo hiện hành (trả về mặc định Zalo Blue nếu chưa tuỳ chỉnh).
+#[inline]
+pub fn current_primary_rgb(is_light: bool) -> u32 {
+    let v = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed);
+    if v == DEFAULT_PRIMARY_SENTINEL {
+        if is_light { 0x0068ff } else { 0x0b7cff }
+    } else {
+        v & 0x00ff_ffff
+    }
+}
+
+/// Pha trộn tuyến tính hai màu RGB 24-bit (`t = 0.0 -> a`, `t = 1.0 -> b`).
+#[inline]
+pub fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ar = ((a >> 16) & 0xff) as f32;
+    let ag = ((a >> 8) & 0xff) as f32;
+    let ab = (a & 0xff) as f32;
+    let br = ((b >> 16) & 0xff) as f32;
+    let bg = ((b >> 8) & 0xff) as f32;
+    let bb = (b & 0xff) as f32;
+    let r = (ar + (br - ar) * t).round().clamp(0.0, 255.0) as u32;
+    let g = (ag + (bg - ag) * t).round().clamp(0.0, 255.0) as u32;
+    let bl = (ab + (bb - ab) * t).round().clamp(0.0, 255.0) as u32;
+    (r << 16) | (g << 8) | bl
+}
+
+/// Độ chói tương đối chuẩn WCAG 2.1 (`0.0` đen tuyệt đối .. `1.0` trắng tuyệt đối).
+#[inline]
+pub fn relative_luminance(rgb: u32) -> f32 {
+    fn lin(c: u32) -> f32 {
+        let s = (c as f32) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    let r = lin((rgb >> 16) & 0xff);
+    let g = lin((rgb >> 8) & 0xff);
+    let b = lin(rgb & 0xff);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+/// Chọn màu chữ/icon đối lập tương phản cao trên nền `bg_rgb`:
+/// nền sáng (`L > 0.36`) dùng mực tối `#0b1220`, nền đậm dùng trắng `#ffffff`.
+#[inline]
+pub fn contrast_ink_rgb(bg_rgb: u32) -> u32 {
+    if relative_luminance(bg_rgb) > 0.36 {
+        0x0b1220
+    } else {
+        0xffffff
+    }
+}
+
+/// Trả về `Hsla` chữ/icon đối lập cho bất kỳ màu nền RGB 24-bit nào.
+#[inline]
+pub fn contrast_ink_for_rgb(bg_rgb: u32) -> Hsla {
+    hex(contrast_ink_rgb(bg_rgb))
+}
+
+/// Tự động hiệu chỉnh sắc độ chữ/icon màu `rgb` để luôn rõ nét trên nền Dark hoặc Light.
+pub fn readable_accent_fg_rgb(rgb: u32, is_dark: bool) -> u32 {
+    let mut cur = rgb & 0x00ff_ffff;
+    if is_dark {
+        for _ in 0..8 {
+            if relative_luminance(cur) >= 0.34 {
+                break;
+            }
+            cur = mix_rgb(cur, 0xffffff, 0.22);
+        }
+    } else {
+        for _ in 0..8 {
+            if relative_luminance(cur) <= 0.22 {
+                break;
+            }
+            cur = mix_rgb(cur, 0x0b1220, 0.22);
+        }
+    }
+    cur
+}
 
 /// Cập nhật lựa chọn phông chữ toàn cục (`"system"` | `"inter"` | `"be_vietnam_pro"`).
 pub fn set_ui_font_pref(pref: &str) {
@@ -125,11 +248,17 @@ pub struct Palette {
     pub text2: Hsla,
     pub muted: Hsla,
     pub faint: Hsla,
+    pub accent_rgb: u32,
     pub accent: Hsla,
     pub accent2: Hsla,
     pub accent_fg: Hsla,
     pub accent_soft: Hsla,
+    pub accent_border: Hsla,
     pub accent_ink: Hsla,
+    pub accent_grad_start: Hsla,
+    pub accent_grad_end: Hsla,
+    pub accent_grad_hover_start: Hsla,
+    pub accent_grad_hover_end: Hsla,
     pub badge: Hsla,
     pub green: Hsla,
     pub mine: Hsla,
@@ -154,6 +283,40 @@ pub fn is_light_theme(theme: &str) -> bool {
 
 /// Bảng màu Obsidian Dark (mặc định).
 pub fn dark_palette() -> Palette {
+    let is_default = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed) == DEFAULT_PRIMARY_SENTINEL;
+    let acc_rgb = current_primary_rgb(false);
+    let acc2_rgb = if is_default {
+        0x3f9bff
+    } else {
+        mix_rgb(acc_rgb, 0xffffff, 0.20)
+    };
+    let acc_fg_rgb = if is_default {
+        0x7cb9ff
+    } else {
+        readable_accent_fg_rgb(acc_rgb, true)
+    };
+    let ink_rgb = contrast_ink_rgb(acc_rgb);
+    let mine_rgb = if is_default {
+        0x173e73
+    } else {
+        mix_rgb(0x0d1524, acc_rgb, 0.30)
+    };
+    let mine_bd_rgb = if is_default {
+        0x60a8ff
+    } else {
+        mix_rgb(acc_rgb, 0xffffff, 0.25)
+    };
+    let (g0, g1, gh0, gh1) = if is_default {
+        (0x1fa2ff, 0x1d4ed8, 0x38b6ff, 0x2563eb)
+    } else {
+        (
+            mix_rgb(acc_rgb, 0xffffff, 0.16),
+            mix_rgb(acc_rgb, 0x0b1220, 0.22),
+            mix_rgb(acc_rgb, 0xffffff, 0.26),
+            mix_rgb(acc_rgb, 0x0b1220, 0.12),
+        )
+    };
+
     Palette {
         is_dark: true,
         bg: hex(0x070a10),
@@ -161,7 +324,7 @@ pub fn dark_palette() -> Palette {
         rail: hex(0x07090f),
         rail_fg: hex(0x8a97ad),
         rail_hover: hexa(0xffffff, 0.07),
-        rail_active: hexa(0x0b7cff, 0.16),
+        rail_active: hexa(acc_rgb, 0.17),
         panel2: hex(0x121826),
         chat_bg: hex(0x080c13),
         surface: hex(0x111622),
@@ -178,15 +341,21 @@ pub fn dark_palette() -> Palette {
         text2: hex(0xbcc7d9),
         muted: hex(0x8a97ad),
         faint: hex(0x6f7c93),
-        accent: hex(0x0b7cff),
-        accent2: hex(0x3f9bff),
-        accent_fg: hex(0x7cb9ff),
-        accent_soft: hexa(0x0b7cff, 0.16),
-        accent_ink: hex(0xffffff),
+        accent_rgb: acc_rgb,
+        accent: hex(acc_rgb),
+        accent2: hex(acc2_rgb),
+        accent_fg: hex(acc_fg_rgb),
+        accent_soft: hexa(acc_rgb, 0.16),
+        accent_border: hexa(acc2_rgb, 0.32),
+        accent_ink: hex(ink_rgb),
+        accent_grad_start: hex(g0),
+        accent_grad_end: hex(g1),
+        accent_grad_hover_start: hex(gh0),
+        accent_grad_hover_end: hex(gh1),
         badge: hex(0xff3b3b),
         green: hex(0x22c55e),
-        mine: hex(0x173e73),
-        mine_border: hexa(0x60a8ff, 0.30),
+        mine: hex(mine_rgb),
+        mine_border: hexa(mine_bd_rgb, 0.30),
         danger: hex(0xf05d67),
         star: hex(0xeab954),
         amber: hex(0xf59e0b),
@@ -196,14 +365,49 @@ pub fn dark_palette() -> Palette {
 
 /// Bảng màu giao diện Sáng (Light Theme).
 pub fn light_palette() -> Palette {
+    let is_default = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed) == DEFAULT_PRIMARY_SENTINEL;
+    let acc_rgb = current_primary_rgb(true);
+    let acc2_rgb = if is_default {
+        0x1877ff
+    } else {
+        mix_rgb(acc_rgb, 0x0b1220, 0.10)
+    };
+    let acc_fg_rgb = if is_default {
+        0x005ae0
+    } else {
+        readable_accent_fg_rgb(acc_rgb, false)
+    };
+    let ink_rgb = contrast_ink_rgb(acc_rgb);
+    let rail_rgb = if is_default {
+        0x0068ff
+    } else {
+        mix_rgb(acc_rgb, 0x0b1220, 0.06)
+    };
+    let rail_ink = contrast_ink_rgb(rail_rgb);
+    let mine_rgb = if is_default {
+        0xe5f1ff
+    } else {
+        mix_rgb(0xffffff, acc_rgb, 0.13)
+    };
+    let (g0, g1, gh0, gh1) = if is_default {
+        (0x1fa2ff, 0x1d4ed8, 0x38b6ff, 0x2563eb)
+    } else {
+        (
+            mix_rgb(acc_rgb, 0xffffff, 0.14),
+            mix_rgb(acc_rgb, 0x0b1220, 0.20),
+            mix_rgb(acc_rgb, 0xffffff, 0.24),
+            mix_rgb(acc_rgb, 0x0b1220, 0.10),
+        )
+    };
+
     Palette {
         is_dark: false,
         bg: hex(0xf4f4f2),
         bg2: hex(0xffffff),
-        rail: hex(0x0068ff),
-        rail_fg: hexa(0xffffff, 0.85),
-        rail_hover: hexa(0xffffff, 0.16),
-        rail_active: hexa(0xffffff, 0.24),
+        rail: hex(rail_rgb),
+        rail_fg: hexa(rail_ink, 0.86),
+        rail_hover: hexa(rail_ink, 0.14),
+        rail_active: hexa(rail_ink, 0.22),
         panel2: hex(0xf7f7f5),
         chat_bg: hex(0xecebe7),
         surface: hex(0xffffff),
@@ -220,15 +424,21 @@ pub fn light_palette() -> Palette {
         text2: hex(0x374151),
         muted: hex(0x6b7280),
         faint: hex(0x8c95a3),
-        accent: hex(0x0068ff),
-        accent2: hex(0x1877ff),
-        accent_fg: hex(0x005ae0),
-        accent_soft: hexa(0x0068ff, 0.10),
-        accent_ink: hex(0xffffff),
+        accent_rgb: acc_rgb,
+        accent: hex(acc_rgb),
+        accent2: hex(acc2_rgb),
+        accent_fg: hex(acc_fg_rgb),
+        accent_soft: hexa(acc_rgb, 0.11),
+        accent_border: hexa(acc_rgb, 0.26),
+        accent_ink: hex(ink_rgb),
+        accent_grad_start: hex(g0),
+        accent_grad_end: hex(g1),
+        accent_grad_hover_start: hex(gh0),
+        accent_grad_hover_end: hex(gh1),
         badge: hex(0xff3b3b),
         green: hex(0x16a34a),
-        mine: hex(0xe5f1ff),
-        mine_border: hexa(0x0068ff, 0.18),
+        mine: hex(mine_rgb),
+        mine_border: hexa(acc_rgb, 0.20),
         danger: hex(0xd92d20),
         star: hex(0xd97706),
         amber: hex(0xd97706),
@@ -278,9 +488,11 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
         Theme::change(target, window, cx);
     }
     let active_font = current_ui_font_family();
+    let active_primary = ACTIVE_PRIMARY_RGB.load(Ordering::Relaxed);
     if cx.has_global::<Theme>()
         && (mode_changed
             || SYNCED_THEME_STATE.load(Ordering::Relaxed) != target_tag
+            || SYNCED_PRIMARY_RGB.load(Ordering::Relaxed) != active_primary
             || Theme::global(cx).font_family.as_ref() != active_font)
     {
         let pal = if light {
@@ -293,6 +505,7 @@ pub fn sync_gpui_component_theme(theme: &str, window: Option<&mut Window>, cx: &
             apply_component_palette(th, pal);
         });
         SYNCED_THEME_STATE.store(target_tag, Ordering::Relaxed);
+        SYNCED_PRIMARY_RGB.store(active_primary, Ordering::Relaxed);
     }
 }
 
@@ -405,5 +618,25 @@ mod tests {
             assert!(data.len() > 32_768);
             assert!(data.starts_with(&[0x00, 0x01, 0x00, 0x00]));
         }
+    }
+
+    #[test]
+    fn primary_color_contrast_ink_switches_for_bright_and_dark_hues() {
+        assert_eq!(parse_hex_rgb("#0b7cff"), Some(0x0b7cff));
+        assert_eq!(parse_hex_rgb("eab308"), Some(0xeab308));
+        assert_eq!(parse_hex_rgb("#fff"), Some(0xffffff));
+        assert_eq!(parse_hex_rgb("xyz"), None);
+
+        // Màu đậm dùng chữ/icon trắng; màu sáng dùng chữ/icon tối đối lập.
+        assert_eq!(contrast_ink_rgb(0x0b7cff), 0xffffff);
+        assert_eq!(contrast_ink_rgb(0x8b5cf6), 0xffffff);
+        assert_eq!(contrast_ink_rgb(0xe11d48), 0xffffff);
+        assert_eq!(contrast_ink_rgb(0xeab308), 0x0b1220);
+        assert_eq!(contrast_ink_rgb(0x06b6d4), 0x0b1220);
+        assert_eq!(contrast_ink_rgb(0xffffff), 0x0b1220);
+
+        // Chữ accent trên nền tối luôn đủ sáng, trên nền sáng luôn đủ đậm.
+        assert!(relative_luminance(readable_accent_fg_rgb(0x1e3a8a, true)) >= 0.34);
+        assert!(relative_luminance(readable_accent_fg_rgb(0xeab308, false)) <= 0.22);
     }
 }
