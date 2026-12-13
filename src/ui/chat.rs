@@ -559,9 +559,10 @@ impl ChatPaneView {
             // thay vì cắt ở đuôi để không làm lệch cache chiều cao các hàng phía dưới.
             self.list_state.splice(1..2, 0);
         } else if prepended_older {
-            // Chèn tin cũ lên đầu danh sách: dùng `splice` và neo lại đúng tin đầu cũ
-            // (nằm ngay đáy đoạn tin vừa lazy-load) để người dùng tiếp tục cuộn lên mạch lạc,
-            // không bị nhảy cóc lên đầu đoạn tin vừa tải.
+            // Chèn tin cũ lên đầu danh sách: nếu đang neo ở đáy (`is_following_tail()`) thì giữ nguyên
+            // ở cuối khung chat thay vì giật ngược lên đầu; chỉ neo lại `prev_first_msg_id` khi người
+            // dùng thực sự đang cuộn lên trên để tải thêm tin cũ.
+            let was_following = self.list_state.is_following_tail();
             let (insert_at, added) = if self.prev_has_older == has_older {
                 let ins = 1 + usize::from(has_older);
                 let add = total_entries - old_len;
@@ -576,32 +577,37 @@ impl ChatPaneView {
                 self.list_state.splice(1..1, add);
                 (1, add)
             };
-            let prev_id = self.prev_first_msg_id.as_str();
-            let prev_msg_idx = {
-                let s = self.store.read(cx);
-                s.messages.iter().position(|m| {
-                    let key = if !m.id.is_empty() {
-                        m.id.as_str()
-                    } else {
-                        m.cli_id.as_str()
-                    };
-                    key == prev_id
-                })
-            };
-            let anchor_ix = prev_msg_idx
-                .and_then(|target_idx| {
-                    self.cached_entries.iter().position(|entry| match entry {
-                        ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
-                            *idx == target_idx || run.contains(&target_idx)
-                        }
-                        _ => false,
+            if was_following {
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
+            } else {
+                let prev_id = self.prev_first_msg_id.as_str();
+                let prev_msg_idx = {
+                    let s = self.store.read(cx);
+                    s.messages.iter().position(|m| {
+                        let key = if !m.id.is_empty() {
+                            m.id.as_str()
+                        } else {
+                            m.cli_id.as_str()
+                        };
+                        key == prev_id
                     })
-                })
-                .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
-            self.list_state.scroll_to(ListOffset {
-                item_ix: anchor_ix,
-                offset_in_item: px(0.0),
-            });
+                };
+                let anchor_ix = prev_msg_idx
+                    .and_then(|target_idx| {
+                        self.cached_entries.iter().position(|entry| match entry {
+                            ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
+                                *idx == target_idx || run.contains(&target_idx)
+                            }
+                            _ => false,
+                        })
+                    })
+                    .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: anchor_ix,
+                    offset_in_item: px(0.0),
+                });
+            }
         } else if total_entries != old_len {
             if self.list_state.is_following_tail() {
                 self.list_state.splice(0..old_len, total_entries);
@@ -616,10 +622,11 @@ impl ChatPaneView {
                 self.list_state.splice(total_entries..old_len, 0);
             }
         } else if entries_rebuilt && old_len > 0 {
-            // Cùng số lượng dòng nhưng nội dung/thứ tự tin nhắn đổi (vd pending -> real ID,
-            // hoặc đồng bộ tin mới thay chỗ): ép `ListState` vẽ lại ngay để không bị kẹt frame cũ.
+            // Cùng số lượng dòng nhưng nội dung/trạng thái tin nhắn đổi (vd pending -> real ID,
+            // delivered/seen, hoặc mở menu chuột phải khi đồng bộ nền): dùng `remeasure_items`
+            // thay vì `splice(0..old_len)` để KHÔNG xoá `logical_scroll_top` gây giật lên đầu khung chat.
             let was_following = self.list_state.is_following_tail();
-            self.list_state.splice(0..old_len, total_entries);
+            self.list_state.remeasure_items(0..old_len);
             if was_following {
                 self.list_state.set_follow_mode(FollowMode::Tail);
                 self.list_state.scroll_to_end();
