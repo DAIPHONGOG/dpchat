@@ -1502,7 +1502,7 @@ impl SidebarView {
                             })
                             .border_1()
                             .border_color(if active {
-                                hexa(0x0b7cff, 0.26)
+                                hexa(pal.accent_rgb, 0.26)
                             } else {
                                 gpui::transparent_black()
                             })
@@ -1556,7 +1556,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if prior_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1613,7 +1613,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if other_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1757,7 +1757,7 @@ impl SidebarView {
                 .border_color(if has_active_filter {
                     active_bd
                 } else if filter_open {
-                    hexa(0x0b7cff, 0.28)
+                    hexa(pal.accent_rgb, 0.28)
                 } else {
                     gpui::transparent_black()
                 })
@@ -2617,7 +2617,7 @@ impl SidebarView {
                         .rounded(px(10.0))
                         .bg(pal.accent_soft)
                         .border_1()
-                        .border_color(hexa(0x0b7cff, 0.28))
+                        .border_color(hexa(pal.accent_rgb, 0.28))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -3900,9 +3900,9 @@ impl SidebarView {
             .rounded(px(10.0))
             .bg(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.13)
+                    hexa(pal.accent_rgb, 0.13)
                 } else {
-                    hexa(0x0068ff, 0.08)
+                    hexa(pal.accent_rgb, 0.08)
                 }
             } else {
                 pal.surface
@@ -3912,7 +3912,7 @@ impl SidebarView {
                 if pal.is_dark {
                     hexa(0x3b9eff, 0.40)
                 } else {
-                    hexa(0x0068ff, 0.28)
+                    hexa(pal.accent_rgb, 0.28)
                 }
             } else {
                 pal.line_soft
@@ -5702,9 +5702,9 @@ fn render_thread_row(
     };
     let row_border = if active {
         if pal.is_dark {
-            hexa(0x3f9bff, 0.28)
+            hexa(pal.accent_rgb, 0.28)
         } else {
-            hexa(0x0068ff, 0.24)
+            hexa(pal.accent_rgb, 0.24)
         }
     } else {
         gpui::transparent_black()

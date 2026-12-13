@@ -43,6 +43,22 @@ pub struct ForwardMediaTarget {
     pub is_link: bool,
 }
 
+/// Một bong bóng thông báo tin nhắn mới bay nổi cạnh giọt nước khi đang thu gọn Sidebar desktop (#31).
+#[derive(Clone, Debug)]
+pub struct CollapsedPeekBubble {
+    pub thread_id: String,
+    pub name: String,
+    pub avatar: String,
+    pub preview: String,
+    pub unread_delta: u32,
+    pub slot_from: usize,
+    pub slot_to: usize,
+    pub anim_gen: u64,
+    pub entering: bool,
+    pub promoted: bool,
+    pub expires_at: std::time::Instant,
+}
+
 /// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
 #[derive(Clone, Debug, Default)]
 pub struct ThreadDraft {

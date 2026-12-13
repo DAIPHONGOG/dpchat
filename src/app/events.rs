@@ -1900,6 +1900,62 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
                 });
+                // Khi Sidebar desktop đang thu gọn: búng bubble tin mới cạnh giọt nước (không đẩy hội thoại ẩn/tắt tiếng).
+                let peek_ttl_ms = store.update(cx, |s, cx| {
+                    if !s.desktop_sidebar_collapsed
+                        || s.collapsed_drawer_open
+                        || s.compact_layout
+                    {
+                        return None;
+                    }
+                    let th = s.threads.iter().find(|t| t.id == tid);
+                    if th.is_some_and(|t| t.hidden || t.muted) {
+                        return None;
+                    }
+                    let name = th
+                        .map(|t| t.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| m.sender.clone());
+                    let avatar = th.map(|t| t.avatar.clone()).unwrap_or_default();
+                    let prev = api::preview_text(&m);
+                    let ttl = s.shell_settings.sidebar_bubble_ttl_ms;
+                    s.push_or_promote_peek_bubble(tid.clone(), name, avatar, prev, ttl);
+                    cx.notify();
+                    Some(ttl)
+                });
+                if let Some(ttl_ms) = peek_ttl_ms {
+                    let store_exp = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let wait = Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64 + 60);
+                        cx.background_executor().timer(wait).await;
+                        loop {
+                            let next_wait = cx.update(|cx| {
+                                store_exp.update(cx, |s, cx| {
+                                    if s.collapsed_peek_bubbles.is_empty() {
+                                        return None;
+                                    }
+                                    if s.peek_hover_paused {
+                                        return Some(Duration::from_millis(500));
+                                    }
+                                    let now = Instant::now();
+                                    if s.expire_due_peek_bubbles(now) {
+                                        cx.notify();
+                                    }
+                                    s.collapsed_peek_bubbles
+                                        .iter()
+                                        .map(|b| b.expires_at.saturating_duration_since(now))
+                                        .min()
+                                        .map(|d| d.max(Duration::from_millis(120)))
+                                })
+                            });
+                            match next_wait {
+                                Some(d) => cx.background_executor().timer(d).await,
+                                None => break,
+                            }
+                        }
+                    })
+                    .detach();
+                }
             }
 
             // Khi có tin nhắn hệ thống/sự kiện nhóm (vd đổi tên nhóm, đổi ảnh nhóm, bật/tắt khoá gửi tin nhắn),

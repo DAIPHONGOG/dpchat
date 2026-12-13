@@ -66,6 +66,7 @@ fn rail_nav_btn(
     pal: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let light_ink_rgb = crate::ui::theme::contrast_ink_rgb(pal.accent_rgb);
     let (bg, border, icon_color, hover_bg) = if studio {
         if active {
             (
@@ -75,17 +76,17 @@ fn rail_nav_btn(
                     pal.rail_active
                 },
                 if pal.is_dark {
-                    hexa(0x3f9bff, 0.42)
+                    hexa(pal.accent_rgb, 0.48)
                 } else {
-                    hexa(0xffffff, 0.34)
+                    hexa(light_ink_rgb, 0.34)
                 },
                 if pal.is_dark {
-                    hex(0xffffff)
+                    pal.accent_fg
                 } else {
-                    hex(0xffffff)
+                    pal.accent_ink
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.24)
+                    hexa(pal.accent_rgb, 0.24)
                 } else {
                     pal.rail_active
                 },
@@ -93,24 +94,24 @@ fn rail_nav_btn(
         } else {
             (
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.09)
+                    hexa(pal.accent_rgb, 0.09)
                 } else {
-                    hexa(0xffffff, 0.14)
+                    hexa(light_ink_rgb, 0.14)
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.18)
+                    hexa(pal.accent_rgb, 0.20)
                 } else {
-                    hexa(0xffffff, 0.24)
+                    hexa(light_ink_rgb, 0.24)
                 },
                 if pal.is_dark {
                     pal.accent_fg
                 } else {
-                    hex(0xffffff)
+                    pal.accent_ink
                 },
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.22)
+                    hexa(pal.accent_rgb, 0.22)
                 } else {
-                    hexa(0xffffff, 0.22)
+                    hexa(light_ink_rgb, 0.22)
                 },
             )
         }
@@ -118,14 +119,14 @@ fn rail_nav_btn(
         (
             pal.rail_active,
             if pal.is_dark {
-                hexa(0x3f9bff, 0.28)
+                pal.accent_border
             } else {
-                hexa(0xffffff, 0.24)
+                hexa(light_ink_rgb, 0.24)
             },
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                hex(0xffffff)
+                pal.accent_ink
             },
             pal.rail_active,
         )
@@ -481,6 +482,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         }
         _ => t(lang, "Thiết lập", "Settings").into(),
     };
+    let light_ink_rgb = crate::ui::theme::contrast_ink_rgb(pal.accent_rgb);
     let (set_bg, set_border, set_icon_color, set_hover_bg) = if settings_open {
         (
             if pal.is_dark {
@@ -489,13 +491,17 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 pal.rail_active
             },
             if pal.is_dark {
-                hexa(0x3f9bff, 0.42)
+                hexa(pal.accent_rgb, 0.48)
             } else {
-                hexa(0xffffff, 0.34)
+                hexa(light_ink_rgb, 0.34)
             },
-            hex(0xffffff),
             if pal.is_dark {
-                hexa(0x0b7cff, 0.24)
+                pal.accent_fg
+            } else {
+                pal.accent_ink
+            },
+            if pal.is_dark {
+                hexa(pal.accent_rgb, 0.24)
             } else {
                 pal.rail_active
             },
@@ -503,24 +509,24 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     } else {
         (
             if pal.is_dark {
-                hexa(0x0b7cff, 0.09)
+                hexa(pal.accent_rgb, 0.09)
             } else {
-                hexa(0xffffff, 0.14)
+                hexa(light_ink_rgb, 0.14)
             },
             if pal.is_dark {
-                hexa(0x0b7cff, 0.18)
+                hexa(pal.accent_rgb, 0.20)
             } else {
-                hexa(0xffffff, 0.24)
+                hexa(light_ink_rgb, 0.24)
             },
             if pal.is_dark {
                 pal.accent_fg
             } else {
-                hex(0xffffff)
+                pal.accent_ink
             },
             if pal.is_dark {
-                hexa(0x0b7cff, 0.22)
+                hexa(pal.accent_rgb, 0.22)
             } else {
-                hexa(0xffffff, 0.22)
+                hexa(light_ink_rgb, 0.22)
             },
         )
     };

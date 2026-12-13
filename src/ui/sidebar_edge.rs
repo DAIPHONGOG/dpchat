@@ -1,0 +1,839 @@
+//! Tay nắm giọt nước đàn hồi (Slime Droplet), dải cảm ứng mép trái,
+//! Quick Unread Peek và Stack Bubble tin nhắn mới cho chế độ thu gọn Sidebar desktop (#31).
+//!
+//! 100% Pure Rust + GPUI (`PathBuilder`, `canvas`, `linear_gradient`, `with_animation`):
+//! - Giọt nước đồng màu nền sidebar (`pal.bg2`), đường viền mờ dần về 0% ở điểm tiếp giáp tường
+//!   nên không bị lẹm hoặc kép nét với đường kẻ dọc sidebar.
+//! - Khi đang mở sidebar: chỉ mọc đàn hồi `<` lúc hover vào sidebar/giọt.
+//! - Khi đang thu gọn: ẩn cả Rail + Sidebar; giọt bám mép trái `x = 0`, đổi sang liquid gradient
+//!   (Đỏ nổi bật hoặc Theo màu Primary kèm chữ tương phản WCAG) khi có tin chưa đọc.
+//! - Hỗ trợ kéo dọc lên/xuống dạng slime (co giãn đuôi theo tốc độ kéo) và nhớ vị trí Y.
+
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt as _, AnyElement, App, BoxShadow, ElementId, Entity, FontWeight,
+    InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement, Path, PathBuilder,
+    Pixels, Point, SharedString, StatefulInteractiveElement as _, Styled, Window, canvas, div,
+    ease_out_quint, linear_color_stop, linear_gradient, point, px,
+};
+
+use crate::api;
+use crate::app::{AppStore, CollapsedPeekBubble, chat_actions};
+use crate::i18n::{Lang, t};
+use crate::ui::common::{count_badge, render_avatar};
+use crate::ui::icons::{IconKind, icon};
+use crate::ui::theme::{Palette, contrast_ink_for_rgb, hex, hexa, mix_rgb};
+
+/// Bề rộng cố định của cụm điều hướng desktop (`Rail 64px + Sidebar 320px`).
+pub const NAV_PANEL_WIDTH_PX: f32 = 384.0;
+/// Chiều cao khoảng đệm dọc trên/dưới dành cho đuôi slime khi kéo giãn.
+pub const DROPLET_PAD_Y: f32 = 32.0;
+/// Khoảng cách mỗi slot bubble nổi (60px thẻ + 8px khe hở).
+pub const PEEK_SLOT_H: f32 = 60.0;
+pub const PEEK_SLOT_PITCH: f32 = 68.0;
+/// Vùng an toàn theo chiều dọc giữa Chat Header (56px) và Composer (66px).
+const TOP_SAFE_PX: f32 = 66.0;
+const BOT_SAFE_MARGIN_PX: f32 = 76.0;
+
+/// Thông số hình học của giọt nước slime.
+#[derive(Clone, Copy, Debug)]
+pub struct DropletGeom {
+    pub width: f32,
+    pub height: f32,
+    pub fullness: f32, // 0.30..=0.92
+    pub skew: f32,     // -24.0..=24.0 (kéo xuống > 0, kéo lên < 0)
+}
+
+impl DropletGeom {
+    pub fn from_settings(w: u16, h: u16, fullness_pct: u8, skew: f32) -> Self {
+        Self {
+            width: (w as f32).clamp(16.0, 42.0),
+            height: (h as f32).clamp(64.0, 156.0),
+            fullness: (fullness_pct as f32 / 100.0).clamp(0.30, 0.92),
+            skew: skew.clamp(-24.0, 24.0),
+        }
+    }
+
+    #[inline]
+    pub fn canvas_width(&self) -> f32 {
+        (self.width + 6.0).ceil()
+    }
+
+    #[inline]
+    pub fn canvas_height(&self) -> f32 {
+        (self.height + DROPLET_PAD_Y * 2.0).ceil()
+    }
+
+    #[inline]
+    pub fn eff_width(&self) -> f32 {
+        let stretch_mag = (self.skew.abs() / 28.0).min(1.0);
+        self.width * (1.0 - 0.14 * stretch_mag)
+    }
+
+    #[inline]
+    pub fn glyph_center_x(&self) -> f32 {
+        self.eff_width() * 0.48
+    }
+
+    #[inline]
+    pub fn glyph_shift_y(&self) -> f32 {
+        self.skew * 0.28
+    }
+
+    /// Tính các toạ độ điểm neo và điểm điều khiển cho 4 đoạn cubic-bezier mượt C1.
+    fn control_points(&self) -> DropletControls {
+        let eff_w = self.eff_width();
+        let extra_top = self.skew.max(0.0) * 1.15;
+        let extra_bot = (-self.skew).max(0.0) * 1.15;
+
+        let top_y = DROPLET_PAD_Y - extra_top;
+        let bot_y = DROPLET_PAD_Y + self.height + extra_bot;
+        let mid_y = DROPLET_PAD_Y + self.height * 0.5 + self.skew * 0.28;
+
+        let half_top = (mid_y - top_y).max(8.0);
+        let half_bot = (bot_y - mid_y).max(8.0);
+        let f = self.fullness;
+
+        let belly_top = half_top * (0.26 + 0.34 * f);
+        let belly_bot = half_bot * (0.26 + 0.34 * f);
+        let neck_top = half_top * (0.30 + 0.14 * (1.0 - f)) + extra_top * 0.35;
+        let neck_bot = half_bot * (0.30 + 0.14 * (1.0 - f)) + extra_bot * 0.35;
+
+        let inf_x = eff_w * (0.44 + 0.14 * f);
+        let inf_top_y = top_y + half_top * (0.46 - 0.10 * f);
+        let inf_bot_y = bot_y - half_bot * (0.46 - 0.10 * f);
+
+        let edge_x = -0.5f32;
+        let taper = 12.0f32.min(half_top * 0.28).min(half_bot * 0.28);
+
+        DropletControls {
+            edge_x,
+            eff_w,
+            top_y,
+            mid_y,
+            bot_y,
+            belly_top,
+            belly_bot,
+            neck_top,
+            neck_bot,
+            inf_x,
+            inf_top_y,
+            inf_bot_y,
+            half_top,
+            half_bot,
+            taper,
+        }
+    }
+
+    fn build_fill_path(&self, origin: Point<Pixels>) -> Option<Path> {
+        let c = self.control_points();
+        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(pt(c.edge_x, c.top_y));
+        // 1. Cổ lõm trên -> điểm uốn trên
+        pb.cubic_bezier_to(
+            pt(c.inf_x, c.inf_top_y),
+            pt(c.edge_x, c.top_y + c.neck_top),
+            pt(c.inf_x * 0.32, c.inf_top_y - c.half_top * 0.12),
+        );
+        // 2. Điểm uốn trên -> bụng lồi giữa
+        pb.cubic_bezier_to(
+            pt(c.eff_w, c.mid_y),
+            pt(
+                c.inf_x + (c.eff_w - c.inf_x) * 0.65,
+                c.inf_top_y + (c.mid_y - c.inf_top_y) * 0.22,
+            ),
+            pt(c.eff_w, c.mid_y - c.belly_top),
+        );
+        // 3. Bụng lồi giữa -> điểm uốn dưới
+        pb.cubic_bezier_to(
+            pt(c.inf_x, c.inf_bot_y),
+            pt(c.eff_w, c.mid_y + c.belly_bot),
+            pt(
+                c.inf_x + (c.eff_w - c.inf_x) * 0.65,
+                c.inf_bot_y - (c.inf_bot_y - c.mid_y) * 0.22,
+            ),
+        );
+        // 4. Điểm uốn dưới -> cổ lõm dưới
+        pb.cubic_bezier_to(
+            pt(c.edge_x, c.bot_y),
+            pt(c.inf_x * 0.32, c.inf_bot_y + c.half_bot * 0.12),
+            pt(c.edge_x, c.bot_y - c.neck_bot),
+        );
+        // Cầu nối thuôn về -1.5 để xoá sạch vạch chia giữa sidebar và giọt mà không lẹm 2 đầu mút
+        pb.line_to(pt(-1.5, c.bot_y - c.taper));
+        pb.line_to(pt(-1.5, c.top_y + c.taper));
+        pb.close();
+        pb.build().ok()
+    }
+
+    fn build_rim_path(&self, origin: Point<Pixels>) -> Option<Path> {
+        let c = self.control_points();
+        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+        let mut pb = PathBuilder::stroke(px(1.0));
+        pb.move_to(pt(c.edge_x, c.top_y));
+        pb.cubic_bezier_to(
+            pt(c.inf_x, c.inf_top_y),
+            pt(c.edge_x, c.top_y + c.neck_top),
+            pt(c.inf_x * 0.32, c.inf_top_y - c.half_top * 0.12),
+        );
+        pb.cubic_bezier_to(
+            pt(c.eff_w, c.mid_y),
+            pt(
+                c.inf_x + (c.eff_w - c.inf_x) * 0.65,
+                c.inf_top_y + (c.mid_y - c.inf_top_y) * 0.22,
+            ),
+            pt(c.eff_w, c.mid_y - c.belly_top),
+        );
+        pb.cubic_bezier_to(
+            pt(c.inf_x, c.inf_bot_y),
+            pt(c.eff_w, c.mid_y + c.belly_bot),
+            pt(
+                c.inf_x + (c.eff_w - c.inf_x) * 0.65,
+                c.inf_bot_y - (c.inf_bot_y - c.mid_y) * 0.22,
+            ),
+        );
+        pb.cubic_bezier_to(
+            pt(c.edge_x, c.bot_y),
+            pt(c.inf_x * 0.32, c.inf_bot_y + c.half_bot * 0.12),
+            pt(c.edge_x, c.bot_y - c.neck_bot),
+        );
+        pb.build().ok()
+    }
+
+    fn build_specular_path(&self, origin: Point<Pixels>) -> Option<Path> {
+        let c = self.control_points();
+        if c.eff_w < 14.0 {
+            return None;
+        }
+        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+        let mut pb = PathBuilder::stroke(px(1.3));
+        pb.move_to(pt(c.eff_w * 0.60, c.mid_y - c.belly_top * 0.68));
+        pb.cubic_bezier_to(
+            pt(c.eff_w - 2.6, c.mid_y + c.belly_bot * 0.12),
+            pt(c.eff_w - 2.2, c.mid_y - c.belly_top * 0.38),
+            pt(c.eff_w - 2.4, c.mid_y - c.belly_top * 0.08),
+        );
+        pb.build().ok()
+    }
+}
+
+struct DropletControls {
+    edge_x: f32,
+    eff_w: f32,
+    top_y: f32,
+    mid_y: f32,
+    bot_y: f32,
+    belly_top: f32,
+    belly_bot: f32,
+    neck_top: f32,
+    neck_bot: f32,
+    inf_x: f32,
+    inf_top_y: f32,
+    inf_bot_y: f32,
+    half_top: f32,
+    half_bot: f32,
+    taper: f32,
+}
+
+/// Ràng buộc vị trí `top` của popup / stack bubble nằm gọn trong vùng an toàn giữa
+/// Chat Header (`66px`) và Composer (`stage_h - 76px`) để không bao giờ bị chèn hoặc cắt.
+pub fn clamp_safe_top(ideal_top: f32, box_h: f32, stage_h: f32) -> f32 {
+    let bot_safe = (stage_h - BOT_SAFE_MARGIN_PX).max(TOP_SAFE_PX + 80.0);
+    let max_top = (bot_safe - box_h).max(TOP_SAFE_PX);
+    ideal_top.clamp(TOP_SAFE_PX, max_top)
+}
+
+/// Tính toạ độ tâm Y (px) của giọt nước từ tỉ lệ `y_ratio` và chiều cao vùng làm việc.
+pub fn droplet_center_y(y_ratio: f32, drop_h: f32, stage_h: f32) -> f32 {
+    let min_y = (drop_h * 0.55 + 16.0).max(TOP_SAFE_PX);
+    let max_y = (stage_h - min_y).max(min_y + 10.0);
+    (stage_h * y_ratio.clamp(0.12, 0.88)).clamp(min_y, max_y)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_slime_droplet(
+    geom: DropletGeom,
+    left_px: f32,
+    center_y_px: f32,
+    nav_open: bool,
+    sprouted: bool,
+    unread: u32,
+    use_primary_dye: bool,
+    is_dragging: bool,
+    sprout_gen: u64,
+    absorb_gen: u64,
+    pal: Palette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let cw = geom.canvas_width();
+    let ch = geom.canvas_height();
+    let anchor_top = center_y_px - (DROPLET_PAD_Y + geom.height * 0.5);
+    let show_unread_dye = !nav_open && unread > 0;
+
+    let drop_base_rgb = if use_primary_dye {
+        pal.accent_rgb
+    } else {
+        0xe11d48
+    };
+    let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
+    let dye_left = if pal.is_dark {
+        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.36), 0.90)
+    } else {
+        hexa(mix_rgb(0xffffff, drop_base_rgb, 0.42), 0.92)
+    };
+    let dye_right = if pal.is_dark {
+        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.10))
+    } else {
+        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.14))
+    };
+    let rim_right = if show_unread_dye {
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.55), 0.72)
+    } else if pal.is_dark {
+        hexa(0xffffff, 0.125)
+    } else {
+        hexa(0x0f172a, 0.12)
+    };
+    let rim_left = if show_unread_dye {
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.45), 0.0)
+    } else if pal.is_dark {
+        hexa(0xffffff, 0.0)
+    } else {
+        hexa(0x0f172a, 0.0)
+    };
+
+    let fill_bg = pal.bg2;
+    let spec_col = hexa(0xffffff, 0.42);
+    let canvas_el = canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let origin = bounds.origin;
+            if let Some(fill_path) = geom.build_fill_path(origin) {
+                if show_unread_dye {
+                    window.paint_path(
+                        fill_path,
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(dye_left, 0.0),
+                            linear_color_stop(dye_right, 1.0),
+                        ),
+                    );
+                } else {
+                    window.paint_path(fill_path, fill_bg);
+                }
+            }
+            if show_unread_dye {
+                if let Some(spec_path) = geom.build_specular_path(origin) {
+                    window.paint_path(spec_path, spec_col);
+                }
+            }
+            if let Some(rim_path) = geom.build_rim_path(origin) {
+                window.paint_path(
+                    rim_path,
+                    linear_gradient(
+                        90.0,
+                        linear_color_stop(rim_left, 0.0),
+                        linear_color_stop(rim_right, 1.0),
+                    ),
+                );
+            }
+        },
+    )
+    .w(px(cw))
+    .h(px(ch));
+
+    let glyph_w = (geom.glyph_center_x() * 2.0).max(16.0);
+    let glyph_el: AnyElement = if show_unread_dye {
+        let count_txt = if unread > 99 {
+            "99+".to_string()
+        } else {
+            unread.to_string()
+        };
+        let fg = contrast_ink_for_rgb(drop_base_rgb);
+        div()
+            .text_size(px(if unread > 99 { 9.5 } else { 11.0 }))
+            .font_weight(FontWeight::BOLD)
+            .text_color(fg)
+            .child(count_txt)
+            .into_any_element()
+    } else {
+        icon(
+            if nav_open {
+                IconKind::ChevronLeft
+            } else {
+                IconKind::ChevronRight
+            },
+            13.0,
+            pal.text2,
+        )
+        .into_any_element()
+    };
+
+    let base_btn = div()
+        .id("sidebar-slime-droplet")
+        .relative()
+        .w(px(cw))
+        .h(px(ch))
+        .cursor(if is_dragging {
+            gpui::CursorStyle::ClosedHand
+        } else {
+            gpui::CursorStyle::PointingHand
+        })
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            cx.stop_propagation();
+            on_mouse_down(ev, window, cx);
+        })
+        .on_hover(move |hovered, window, cx| {
+            on_hover(hovered, window, cx);
+        })
+        .child(canvas_el)
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(geom.glyph_shift_y()))
+                .w(px(glyph_w))
+                .h(px(ch))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph_el),
+        );
+
+    let anim_btn: AnyElement = if !sprouted {
+        div()
+            .w(px(cw))
+            .h(px(ch))
+            .opacity(0.0)
+            .into_any_element()
+    } else if absorb_gen > 0 && show_unread_dye {
+        base_btn
+            .with_animation(
+                ("sidebar-droplet-absorb", absorb_gen),
+                Animation::new(Duration::from_millis(300)).with_easing(ease_out_quint()),
+                |el, delta| {
+                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.5;
+                    el.ml(px(bounce))
+                },
+            )
+            .into_any_element()
+    } else {
+        base_btn
+            .with_animation(
+                ("sidebar-droplet-sprout", sprout_gen),
+                Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(0.25 + 0.75 * delta).ml(px(-(1.0 - delta) * 6.0)),
+            )
+            .into_any_element()
+    };
+
+    div()
+        .absolute()
+        .left(px(left_px))
+        .top(px(anchor_top))
+        .w(px(cw))
+        .h(px(ch))
+        .child(anim_btn)
+        .into_any_element()
+}
+
+/// Popover xem nhanh các hội thoại đang có tin chưa đọc khi rê chuột vào giọt đỏ (Mode Click).
+#[allow(clippy::too_many_arguments)]
+pub fn render_unread_peek_popover(
+    store: &Entity<AppStore>,
+    drop_w: f32,
+    drop_y: f32,
+    stage_h: f32,
+    lang: Lang,
+    pal: Palette,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+    on_expand_full: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let unread_threads: Vec<api::Thread> = {
+        let s = store.read(cx);
+        let mut list: Vec<api::Thread> = s
+            .threads
+            .iter()
+            .filter(|t| !t.hidden && !t.muted && t.unread > 0)
+            .cloned()
+            .collect();
+        list.sort_by_key(|t| std::cmp::Reverse(t.last_ts));
+        list
+    };
+    if unread_threads.is_empty() {
+        return None;
+    }
+
+    let total_unread: u32 = unread_threads
+        .iter()
+        .map(|t| u32::try_from(t.unread.max(0)).unwrap_or(u32::MAX))
+        .fold(0u32, |a, b| a.saturating_add(b));
+    let avail_h = (stage_h - TOP_SAFE_PX - BOT_SAFE_MARGIN_PX).max(140.0);
+    let list_max_h = (avail_h - 46.0).clamp(88.0, 260.0);
+    let est_h = (44.0 + (unread_threads.len() as f32) * 54.0 + 12.0).min(44.0 + list_max_h);
+    let safe_top = clamp_safe_top(drop_y - est_h * 0.5, est_h, stage_h);
+
+    let mut rows = div()
+        .id("unread-peek-list")
+        .w_full()
+        .max_h(px(list_max_h))
+        .overflow_y_scroll()
+        .p(px(6.0))
+        .flex()
+        .flex_col()
+        .gap(px(3.0));
+
+    for th in unread_threads.into_iter().take(24) {
+        let st_sel = store.clone();
+        let tid = th.id.clone();
+        let av = render_avatar(store, &th.avatar, &th.name, 34.0, th.presence == "online", pal, cx);
+        let badge_txt = if th.unread > 99 {
+            "99+".to_string()
+        } else {
+            th.unread.to_string()
+        };
+        let prev_txt = if th.last.trim().is_empty() {
+            t(lang, "Tin nhắn mới", "New message").to_string()
+        } else {
+            th.last.clone()
+        };
+        rows = rows.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "upeek-row-{}",
+                    th.id
+                ))))
+                .w_full()
+                .px(px(8.0))
+                .py(px(6.5))
+                .rounded(px(9.0))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface2))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    chat_actions::select_thread(st_sel.clone(), tid.clone(), cx);
+                })
+                .child(av)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(th.name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .truncate()
+                                .child(prev_txt),
+                        ),
+                )
+                .child(count_badge(badge_txt, pal.badge, hex(0xffffff), true)),
+        );
+    }
+
+    let card = div()
+        .id("sidebar-unread-peek-popover")
+        .absolute()
+        .left(px(drop_w + 12.0))
+        .top(px(safe_top))
+        .w(px(300.0))
+        .rounded(px(14.0))
+        .bg(pal.glass)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow(vec![BoxShadow {
+            color: hexa(0x000000, if pal.is_dark { 0.48 } else { 0.16 }),
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(28.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .overflow_hidden()
+        .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_hover(move |hovered, window, cx| on_hover(hovered, window, cx))
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(div().size(px(7.5)).rounded_full().bg(pal.badge))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.text)
+                                .child(t(lang, "Hội thoại chưa đọc", "Unread chats")),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded_full()
+                                .bg(pal.accent_soft)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .child(total_unread.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("upeek-expand-sidebar")
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(7.0))
+                        .bg(pal.accent_soft)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_expand_full(window, cx);
+                        })
+                        .child(t(lang, "Mở sidebar", "Open sidebar")),
+                ),
+        )
+        .child(rows)
+        .with_animation(
+            "unread-peek-enter",
+            Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+            |el, delta| el.opacity(delta).ml(px(-(1.0 - delta) * 10.0)),
+        );
+
+    Some(card.into_any_element())
+}
+
+/// Stack tối đa 4 bubble tin nhắn mới nổi cạnh giọt nước (đẩy xuống dần hoặc bay lên đỉnh Slot 0).
+pub fn render_peek_bubble_stack(
+    store: &Entity<AppStore>,
+    bubbles: &[CollapsedPeekBubble],
+    drop_w: f32,
+    drop_y: f32,
+    stage_h: f32,
+    pal: Palette,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    if bubbles.is_empty() {
+        return None;
+    }
+
+    let stack_h = (bubbles.len() as f32) * PEEK_SLOT_PITCH - 8.0;
+    let safe_top = clamp_safe_top(drop_y - PEEK_SLOT_H * 0.5, stack_h, stage_h);
+
+    let mut host = div()
+        .absolute()
+        .left(px(drop_w + 12.0))
+        .top(px(safe_top))
+        .w(px(292.0))
+        .h(px(stack_h.max(PEEK_SLOT_H)));
+
+    for b in bubbles {
+        let from_y = (b.slot_from as f32) * PEEK_SLOT_PITCH;
+        let to_y = (b.slot_to as f32) * PEEK_SLOT_PITCH;
+        let entering = b.entering;
+        let promoted = b.promoted;
+        let tid_open = b.thread_id.clone();
+        let tid_close = b.thread_id.clone();
+        let st_open = store.clone();
+        let st_close = store.clone();
+        let st_hover = store.clone();
+        let av = render_avatar(store, &b.avatar, &b.name, 36.0, false, pal, cx);
+        let badge_txt = if b.unread_delta > 99 {
+            "99+".to_string()
+        } else {
+            format!("+{}", b.unread_delta)
+        };
+
+        let card = div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "peek-bbl-{}",
+                b.thread_id
+            ))))
+            .absolute()
+            .left(px(0.0))
+            .w(px(286.0))
+            .h(px(PEEK_SLOT_H))
+            .px(px(10.0))
+            .rounded(px(13.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(if promoted {
+                pal.accent
+            } else {
+                pal.border_strong
+            })
+            .shadow(vec![BoxShadow {
+                color: hexa(0x000000, if pal.is_dark { 0.46 } else { 0.14 }),
+                offset: point(px(0.0), px(8.0)),
+                blur_radius: px(22.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .cursor_pointer()
+            .hover(move |s| s.border_color(pal.accent))
+            .on_hover(move |hovered, _, cx| {
+                st_hover.update(cx, |s, _| {
+                    s.peek_hover_paused = *hovered;
+                });
+            })
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
+            })
+            .child(av)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(b.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.5))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.accent_ink)
+                                    .child(badge_txt),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(b.preview.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(SharedString::from(format!(
+                        "peek-bbl-x-{}",
+                        b.thread_id
+                    ))))
+                    .size(px(20.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_close.update(cx, |s, cx| {
+                            s.peek_hover_paused = false;
+                            s.dismiss_peek_bubble(&tid_close, true);
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Close, 11.0, pal.muted)),
+            )
+            .with_animation(
+                ElementId::Name(SharedString::from(format!(
+                    "peek-bbl-anim-{}-{}",
+                    b.thread_id, b.anim_gen
+                ))),
+                Animation::new(Duration::from_millis(if promoted { 280 } else { 230 }))
+                    .with_easing(ease_out_quint()),
+                move |el, delta| {
+                    let y = from_y + (to_y - from_y) * delta;
+                    if entering {
+                        el.top(px(y))
+                            .ml(px(-(1.0 - delta) * 20.0))
+                            .opacity(delta)
+                    } else {
+                        el.top(px(y))
+                    }
+                },
+            );
+
+        host = host.child(card);
+    }
+
+    Some(host.into_any_element())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn safe_top_clamps_strictly_between_header_and_composer() {
+        let stage_h = 640.0;
+        // Kéo giọt sát đỉnh -> không đè lên header (66px)
+        assert_eq!(clamp_safe_top(10.0, 220.0, stage_h), TOP_SAFE_PX);
+        // Kéo giọt sát đáy -> không đè lên composer (stage_h - 76px = 564px)
+        assert_eq!(clamp_safe_top(520.0, 220.0, stage_h), 564.0 - 220.0);
+        // Ở giữa -> giữ nguyên
+        assert_eq!(clamp_safe_top(200.0, 180.0, stage_h), 200.0);
+    }
+
+    #[test]
+    fn droplet_geom_preserves_volume_during_slime_drag() {
+        let idle = DropletGeom::from_settings(20, 84, 35, 0.0);
+        let dragged = DropletGeom::from_settings(20, 84, 35, 20.0);
+        assert!(dragged.eff_width() < idle.eff_width());
+        assert!(dragged.glyph_shift_y() > 0.0);
+        assert!(idle.build_fill_path(point(px(0.0), px(0.0))).is_some());
+        assert!(idle.build_rim_path(point(px(0.0), px(0.0))).is_some());
+    }
+}

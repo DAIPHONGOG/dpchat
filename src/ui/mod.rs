@@ -25,6 +25,7 @@ pub mod rows;
 pub mod send_card_modal;
 pub mod settings;
 pub mod sidebar;
+pub mod sidebar_edge;
 pub mod contact_manager;
 pub mod storage_modal;
 pub mod theme;
@@ -83,6 +84,20 @@ pub struct RootShell {
     prev_person_open: bool,
     prev_group_open: bool,
     last_theme: String,
+    last_primary: String,
+    nav_hovered: bool,
+    droplet_hovered: bool,
+    peek_popover_hovered: bool,
+    droplet_sprout_gen: u64,
+    was_droplet_sprouted: bool,
+    droplet_dragging: bool,
+    droplet_drag_start_y: f32,
+    droplet_drag_last_y: f32,
+    droplet_drag_start_ratio: f32,
+    droplet_drag_moved: bool,
+    droplet_y_ratio: f32,
+    droplet_slime_skew: f32,
+    hover_edge_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -218,7 +233,15 @@ impl RootShell {
             }
         }));
 
-        let initial_theme = store.read(cx).shell_settings.theme.clone();
+        let (initial_theme, initial_primary, initial_drop_y) = {
+            let s = store.read(cx);
+            (
+                s.shell_settings.theme.clone(),
+                s.shell_settings.primary_color.clone(),
+                s.shell_settings.sidebar_droplet_y_ratio.clamp(0.12, 0.88),
+            )
+        };
+        theme::set_primary_color(&initial_primary);
         theme::sync_window_appearance(window.appearance());
         theme::sync_gpui_component_theme(&initial_theme, Some(window), cx);
 
@@ -256,6 +279,20 @@ impl RootShell {
             prev_person_open: false,
             prev_group_open: false,
             last_theme: initial_theme,
+            last_primary: initial_primary,
+            nav_hovered: false,
+            droplet_hovered: false,
+            peek_popover_hovered: false,
+            droplet_sprout_gen: 0,
+            was_droplet_sprouted: false,
+            droplet_dragging: false,
+            droplet_drag_start_y: 0.0,
+            droplet_drag_last_y: 0.0,
+            droplet_drag_start_ratio: initial_drop_y,
+            droplet_drag_moved: false,
+            droplet_y_ratio: initial_drop_y,
+            droplet_slime_skew: 0.0,
+            hover_edge_seq: 0,
             _subs: subs,
         }
     }
@@ -354,6 +391,12 @@ impl RootShell {
                     cx.notify();
                     return true;
                 }
+                if s.collapsed_drawer_open || s.unread_peek_open {
+                    s.collapsed_drawer_open = false;
+                    s.unread_peek_open = false;
+                    cx.notify();
+                    return true;
+                }
                 false
             });
             if had_modal_or_popover {
@@ -367,6 +410,29 @@ impl RootShell {
                 cx.emit(AppEvent::QuitApp);
             });
             cx.stop_propagation();
+            return;
+        }
+
+        if ctrl_or_cmd && !shift && key.eq_ignore_ascii_case("b") {
+            let can_toggle = {
+                let s = self.store.read(cx);
+                s.logged_in && !s.compact_layout
+            };
+            if can_toggle {
+                let next_collapsed = self.store.update(cx, |s, cx| {
+                    let next = !s.desktop_sidebar_collapsed;
+                    s.set_desktop_sidebar_collapsed(next);
+                    cx.notify();
+                    next
+                });
+                let updated = system::SystemManager::update_shell_settings(
+                    serde_json::json!({ "sidebar_collapsed": next_collapsed }),
+                );
+                self.store.update(cx, |s, _| {
+                    s.shell_settings = updated;
+                });
+                cx.stop_propagation();
+            }
             return;
         }
 
@@ -699,23 +765,39 @@ impl Render for RootShell {
             });
         }
 
-        let (logged_in, me_name, theme_name, rail_tab, has_active, show_info, compact_sidebar_open,
-            sidebar_drawer_gen, info_drawer_gen, sticker_open, toast, toast_error,
+        let (logged_in, me_name, theme_name, primary_color, rail_tab, has_active, show_info,
+            compact_sidebar_open, desktop_sidebar_collapsed, collapsed_drawer_open,
+            unread_peek_open, sidebar_drawer_gen, info_drawer_gen, droplet_absorb_gen,
+            total_visible_unread, peek_bubbles, sidebar_reveal_mode, drop_w, drop_h, drop_full,
+            drop_color_mode, cfg_drop_y_ratio, sticker_open, toast, toast_error,
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
             settings_open, sync_open, storage_modal_open, contact_manager_open, lightbox_open,
-            send_card_open) = {
+            send_card_open, lang) = {
             let s = self.store.read(cx);
             (
                 s.logged_in,
                 s.me.name.trim().to_string(),
                 s.shell_settings.theme.clone(),
+                s.shell_settings.primary_color.clone(),
                 s.rail_tab,
                 s.active.is_some(),
                 s.show_info,
                 s.compact_sidebar_open,
+                s.desktop_sidebar_collapsed,
+                s.collapsed_drawer_open,
+                s.unread_peek_open,
                 s.sidebar_drawer_gen,
                 s.info_drawer_gen,
+                s.droplet_absorb_gen,
+                s.total_visible_unread(),
+                s.collapsed_peek_bubbles.clone(),
+                s.shell_settings.sidebar_reveal_mode.clone(),
+                s.shell_settings.sidebar_droplet_width,
+                s.shell_settings.sidebar_droplet_height,
+                s.shell_settings.sidebar_droplet_fullness,
+                s.shell_settings.sidebar_droplet_color.clone(),
+                s.shell_settings.sidebar_droplet_y_ratio,
                 s.sticker_open,
                 s.toast.clone(),
                 s.toast_error,
@@ -732,11 +814,18 @@ impl Render for RootShell {
                 s.contact_manager_open.is_some(),
                 s.lightbox.is_some(),
                 s.send_card_open,
+                s.lang(),
             )
         };
 
-        if theme_name != self.last_theme {
+        if !self.droplet_dragging && (self.droplet_y_ratio - cfg_drop_y_ratio).abs() > 0.001 {
+            self.droplet_y_ratio = cfg_drop_y_ratio.clamp(0.12, 0.88);
+        }
+
+        if theme_name != self.last_theme || primary_color != self.last_primary {
             self.last_theme = theme_name.clone();
+            self.last_primary = primary_color.clone();
+            theme::set_primary_color(&primary_color);
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }
 
@@ -818,10 +907,76 @@ impl Render for RootShell {
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
         let has_call_bar = call_bar.is_some();
+        let stage_h_f32 = (vh as f32 - if needs_csd { 34.0 } else { 0.0 } - if has_call_bar { 44.0 } else { 0.0 }).max(320.0);
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
+                if !this.droplet_dragging {
+                    return;
+                }
+                let y = f32::from(ev.position.y);
+                let dy = y - this.droplet_drag_start_y;
+                if dy.abs() >= 5.0 {
+                    this.droplet_drag_moved = true;
+                }
+                let step = y - this.droplet_drag_last_y;
+                this.droplet_drag_last_y = y;
+                this.droplet_y_ratio = (this.droplet_drag_start_ratio + dy / stage_h_f32).clamp(0.12, 0.88);
+                this.droplet_slime_skew = (this.droplet_slime_skew * 0.55 + step * 1.45).clamp(-22.0, 22.0);
+                cx.notify();
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if !this.droplet_dragging {
+                    return;
+                }
+                this.droplet_dragging = false;
+                this.droplet_slime_skew = 0.0;
+                if this.droplet_drag_moved {
+                    let ratio = this.droplet_y_ratio.clamp(0.12, 0.88);
+                    let updated = system::SystemManager::update_shell_settings(
+                        serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
+                    );
+                    this.store.update(cx, |s, _| {
+                        s.shell_settings = updated;
+                    });
+                } else {
+                    let (was_collapsed, was_drawer) = {
+                        let s = this.store.read(cx);
+                        (s.desktop_sidebar_collapsed, s.collapsed_drawer_open)
+                    };
+                    if !was_collapsed {
+                        this.nav_hovered = false;
+                        this.droplet_hovered = false;
+                        this.store.update(cx, |s, cx| {
+                            s.set_desktop_sidebar_collapsed(true);
+                            cx.notify();
+                        });
+                        let updated = system::SystemManager::update_shell_settings(
+                            serde_json::json!({ "sidebar_collapsed": true }),
+                        );
+                        this.store.update(cx, |s, _| s.shell_settings = updated);
+                    } else if was_drawer {
+                        this.nav_hovered = false;
+                        this.droplet_hovered = false;
+                        this.store.update(cx, |s, cx| {
+                            s.collapsed_drawer_open = false;
+                            cx.notify();
+                        });
+                    } else {
+                        this.store.update(cx, |s, cx| {
+                            s.set_desktop_sidebar_collapsed(false);
+                            cx.notify();
+                        });
+                        let updated = system::SystemManager::update_shell_settings(
+                            serde_json::json!({ "sidebar_collapsed": false }),
+                        );
+                        this.store.update(cx, |s, _| s.shell_settings = updated);
+                    }
+                }
+                cx.notify();
+            }))
             .relative()
             .flex()
             .flex_col()
@@ -840,22 +995,60 @@ impl Render for RootShell {
             root = root.child(bar);
         }
 
-        // Bố cục chính responsive:
-        // - Màn rộng (>= 900px): Rail | Sidebar | Contacts / Chat [+ Info inline khi >= 1160px]
-        // - Màn hẹp (< 900px): tự thu gọn Sidebar; bấm icon trái cùng sẽ trượt Sidebar overlay
-        //   ra từ DƯỚI thanh Rail bên trái (bị clip sạch ở rìa phải Rail); bấm Thông tin (i) sẽ
-        //   trượt bảng Info phủ mép phải khung chat.
+        // Bố cục chính responsive + thu gọn Sidebar desktop (#31):
+        // - Màn rộng (>= 900px) & không thu gọn: Rail | Sidebar | Contacts / Chat [+ Info] + giọt nước `<` khi hover sidebar
+        // - Màn rộng & đang thu gọn: ẩn cả Rail + Sidebar; giọt nước bám mép trái `x = 0` (kéo dọc slime, đổi màu khi có unread,
+        //   Quick Unread Peek + Stack Bubble tin mới + ngăn kéo nổi khi rê mép / mở)
+        // - Màn hẹp (< 900px): giữ nguyên bố cục responsive compact.
+        let desktop_collapsed = !is_compact && desktop_sidebar_collapsed;
+        let show_desktop_floating_nav = desktop_collapsed && collapsed_drawer_open;
+        let nav_visually_open = !desktop_collapsed || show_desktop_floating_nav;
+
         let mut body = div()
+            .relative()
             .flex()
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
             .min_w(px(0.0))
-            .overflow_hidden()
-            .child(rail::render_rail(&self.store, window, cx));
+            .overflow_hidden();
 
-        if !is_compact {
-            body = body.child(self.sidebar.clone());
+        if is_compact {
+            body = body.child(rail::render_rail(&self.store, window, cx));
+        } else if !desktop_collapsed {
+            let nav_docked = div()
+                .id("desktop-nav-docked")
+                .flex()
+                .flex_row()
+                .h_full()
+                .flex_shrink_0()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if *hovered {
+                        this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                        if !this.nav_hovered {
+                            this.nav_hovered = true;
+                            cx.notify();
+                        }
+                    } else {
+                        this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                        let seq = this.hover_edge_seq;
+                        cx.spawn(async move |weak, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(160))
+                                .await;
+                            let _ = weak.update(cx, |this, cx| {
+                                if this.hover_edge_seq == seq && !this.droplet_hovered && !this.droplet_dragging {
+                                    this.nav_hovered = false;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }))
+                .child(rail::render_rail(&self.store, window, cx))
+                .child(self.sidebar.clone());
+            body = body.child(nav_docked);
         }
 
         let mut main_stage = div()
@@ -1006,6 +1199,370 @@ impl Render for RootShell {
         }
 
         body = body.child(main_stage);
+
+        // --- Lớp nổi cho chế độ ẩn/mở Sidebar + Rail desktop (#31) ---
+        if !is_compact {
+            let geom = sidebar_edge::DropletGeom::from_settings(
+                drop_w,
+                drop_h,
+                drop_full,
+                self.droplet_slime_skew,
+            );
+            let drop_center_y =
+                sidebar_edge::droplet_center_y(self.droplet_y_ratio, geom.height, stage_h_f32);
+            let drop_left = if nav_visually_open {
+                sidebar_edge::NAV_PANEL_WIDTH_PX
+            } else {
+                0.0
+            };
+            let is_hover_mode = sidebar_reveal_mode == "hover";
+            let use_primary_dye = drop_color_mode == "primary";
+
+            // 1) Ngăn kéo Rail + Sidebar nổi khi đang thu gọn nhưng người dùng mở tạm (Hover mép / Peek)
+            if show_desktop_floating_nav {
+                let st_scrim = self.store.clone();
+                let scrim = div()
+                    .id("desktop-collapsed-scrim")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .bg(scrim_col)
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_scrim.update(cx, |s, cx| {
+                            s.collapsed_drawer_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .with_animation(
+                        ("desktop-collapsed-scrim-in", sidebar_anim_key),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(delta),
+                    );
+
+                let st_pin = self.store.clone();
+                let pin_btn = div()
+                    .id("desktop-floating-pin-btn")
+                    .absolute()
+                    .left(px(11.0))
+                    .bottom(px(58.0))
+                    .size(px(42.0))
+                    .rounded(px(11.0))
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
+                    .tooltip(move |window, cx| {
+                        gpui_component::tooltip::Tooltip::new(crate::i18n::t(
+                            lang,
+                            "Ghim cố định danh sách chat",
+                            "Pin sidebar open",
+                        ))
+                        .build(window, cx)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_pin.update(cx, |s, cx| {
+                            s.set_desktop_sidebar_collapsed(false);
+                            cx.notify();
+                        });
+                        let updated = system::SystemManager::update_shell_settings(
+                            serde_json::json!({ "sidebar_collapsed": false }),
+                        );
+                        st_pin.update(cx, |s, _| s.shell_settings = updated);
+                    })
+                    .child(icons::icon(icons::IconKind::Pin, 16.0, pal.accent_fg));
+
+                let drawer = div()
+                    .id("desktop-floating-nav-drawer")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .occlude()
+                    .on_scroll(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.nav_hovered = *hovered;
+                        if *hovered {
+                            this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                        } else if is_hover_mode {
+                            this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                            let seq = this.hover_edge_seq;
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(260))
+                                    .await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.hover_edge_seq == seq
+                                        && !this.nav_hovered
+                                        && !this.droplet_hovered
+                                        && !this.droplet_dragging
+                                    {
+                                        this.store.update(cx, |s, cx| {
+                                            if s.collapsed_drawer_open {
+                                                s.collapsed_drawer_open = false;
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        cx.notify();
+                    }))
+                    .shadow(vec![BoxShadow {
+                        color: theme::hexa(0x000000, if pal.is_dark { 0.54 } else { 0.18 }),
+                        offset: point(px(10.0), px(0.0)),
+                        blur_radius: px(28.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .child(rail::render_rail(&self.store, window, cx))
+                    .child(self.sidebar.clone())
+                    .child(pin_btn)
+                    .with_animation(
+                        ("desktop-floating-nav-in", sidebar_anim_key),
+                        Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
+                        |el, delta| {
+                            el.opacity(0.32 + 0.68 * delta)
+                                .ml(px(-(1.0 - delta) * 36.0))
+                        },
+                    );
+
+                body = body.child(scrim).child(drawer);
+            }
+
+            // 2) Khi đang thu gọn hoàn toàn: dải cảm ứng mép trái (Mode Hover), Quick Unread Peek & Stack Bubble tin mới
+            if desktop_collapsed && !show_desktop_floating_nav {
+                if is_hover_mode {
+                    let strip = div()
+                        .id("desktop-left-hover-strip")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(14.0))
+                        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                            this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                            let seq = this.hover_edge_seq;
+                            if *hovered && !this.droplet_dragging {
+                                cx.spawn(async move |weak, cx| {
+                                    cx.background_executor()
+                                        .timer(Duration::from_millis(90))
+                                        .await;
+                                    let _ = weak.update(cx, |this, cx| {
+                                        if this.hover_edge_seq == seq && !this.droplet_dragging {
+                                            this.store.update(cx, |s, cx| {
+                                                if s.desktop_sidebar_collapsed
+                                                    && !s.collapsed_drawer_open
+                                                {
+                                                    s.collapsed_drawer_open = true;
+                                                    s.unread_peek_open = false;
+                                                    s.sidebar_drawer_gen =
+                                                        s.sidebar_drawer_gen.wrapping_add(1);
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    });
+                                })
+                                .detach();
+                            }
+                        }));
+                    body = body.child(strip);
+                }
+
+                let show_unread_peek =
+                    unread_peek_open && total_visible_unread > 0 && !self.droplet_dragging;
+                if show_unread_peek {
+                    let view_peek_h = cx.entity().clone();
+                    let st_expand = self.store.clone();
+                    if let Some(peek_el) = sidebar_edge::render_unread_peek_popover(
+                        &self.store,
+                        geom.width,
+                        drop_center_y,
+                        stage_h_f32,
+                        lang,
+                        pal,
+                        move |hovered, _, cx| {
+                            view_peek_h.update(cx, |this, cx| {
+                                this.peek_popover_hovered = *hovered;
+                                this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                                let seq = this.hover_edge_seq;
+                                if !*hovered {
+                                    cx.spawn(async move |weak, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(220))
+                                            .await;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if this.hover_edge_seq == seq
+                                                && !this.peek_popover_hovered
+                                                && !this.droplet_hovered
+                                            {
+                                                this.store.update(cx, |s, cx| {
+                                                    if s.unread_peek_open {
+                                                        s.unread_peek_open = false;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            st_expand.update(cx, |s, cx| {
+                                s.set_desktop_sidebar_collapsed(false);
+                                cx.notify();
+                            });
+                            let updated = system::SystemManager::update_shell_settings(
+                                serde_json::json!({ "sidebar_collapsed": false }),
+                            );
+                            st_expand.update(cx, |s, _| s.shell_settings = updated);
+                        },
+                        cx,
+                    ) {
+                        body = body.child(peek_el);
+                    }
+                } else if !peek_bubbles.is_empty() {
+                    if let Some(stack_el) = sidebar_edge::render_peek_bubble_stack(
+                        &self.store,
+                        &peek_bubbles,
+                        geom.width,
+                        drop_center_y,
+                        stage_h_f32,
+                        pal,
+                        cx,
+                    ) {
+                        body = body.child(stack_el);
+                    }
+                }
+            }
+
+            // 3) Tay nắm giọt nước đàn hồi (luôn hiện khi thu gọn; khi mở chỉ mọc `<` lúc hover sidebar/giọt)
+            let sprouted =
+                !nav_visually_open || self.nav_hovered || self.droplet_hovered || self.droplet_dragging;
+            if sprouted && !self.was_droplet_sprouted {
+                self.droplet_sprout_gen = self.droplet_sprout_gen.wrapping_add(1);
+            }
+            self.was_droplet_sprouted = sprouted;
+
+            let view_down = cx.entity().clone();
+            let view_hover = cx.entity().clone();
+            let droplet_el = sidebar_edge::render_slime_droplet(
+                geom,
+                drop_left,
+                drop_center_y,
+                nav_visually_open,
+                sprouted,
+                total_visible_unread,
+                use_primary_dye,
+                self.droplet_dragging,
+                self.droplet_sprout_gen,
+                droplet_absorb_gen,
+                pal,
+                move |ev, _, cx| {
+                    let y = f32::from(ev.position.y);
+                    view_down.update(cx, |this, cx| {
+                        this.droplet_dragging = true;
+                        this.droplet_drag_start_y = y;
+                        this.droplet_drag_last_y = y;
+                        this.droplet_drag_start_ratio = this.droplet_y_ratio;
+                        this.droplet_drag_moved = false;
+                        this.droplet_slime_skew = 0.0;
+                        this.store.update(cx, |s, _| {
+                            s.unread_peek_open = false;
+                        });
+                        cx.notify();
+                    });
+                },
+                move |hovered, _, cx| {
+                    view_hover.update(cx, |this, cx| {
+                        this.droplet_hovered = *hovered;
+                        this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                        let seq = this.hover_edge_seq;
+                        if *hovered {
+                            if desktop_collapsed && !show_desktop_floating_nav && !this.droplet_dragging {
+                                if is_hover_mode {
+                                    cx.spawn(async move |weak, cx| {
+                                        cx.background_executor()
+                                            .timer(Duration::from_millis(85))
+                                            .await;
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if this.hover_edge_seq == seq && this.droplet_hovered {
+                                                this.store.update(cx, |s, cx| {
+                                                    if s.desktop_sidebar_collapsed
+                                                        && !s.collapsed_drawer_open
+                                                    {
+                                                        s.collapsed_drawer_open = true;
+                                                        s.unread_peek_open = false;
+                                                        s.sidebar_drawer_gen =
+                                                            s.sidebar_drawer_gen.wrapping_add(1);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    })
+                                    .detach();
+                                } else if total_visible_unread > 0 {
+                                    this.store.update(cx, |s, cx| {
+                                        if !s.unread_peek_open {
+                                            s.unread_peek_open = true;
+                                            cx.notify();
+                                        }
+                                    });
+                                }
+                            }
+                        } else {
+                            cx.spawn(async move |weak, cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(200))
+                                    .await;
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.hover_edge_seq == seq
+                                        && !this.droplet_hovered
+                                        && !this.droplet_dragging
+                                    {
+                                        if !this.nav_hovered && nav_visually_open {
+                                            cx.notify();
+                                        }
+                                        if !this.peek_popover_hovered {
+                                            this.store.update(cx, |s, cx| {
+                                                if s.unread_peek_open {
+                                                    s.unread_peek_open = false;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
+                        cx.notify();
+                    });
+                },
+            );
+            body = body.child(droplet_el);
+        }
+
         root = root.child(body);
 
         // --- Tab nổi cuộc gọi đang diễn ra neo mép phải khung chat (hover bung chi tiết, kéo lên/xuống) ---
@@ -1014,7 +1571,7 @@ impl Render for RootShell {
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,
         // nằm DƯỚI mọi Context Menu và Modal toàn cục để không bao giờ đè lên Modal/Menu khác) ---
         {
-            let sidebar_visible = !is_compact || show_sidebar_overlay;
+            let sidebar_visible = (!is_compact && nav_visually_open) || show_sidebar_overlay;
             let live_vw = f64::from(window.viewport_size().width);
             let eff_vw = if live_vw > 100.0 { live_vw } else { self.last_viewport.0 };
             let sb_w = sidebar::compute_sidebar_width(is_compact, eff_vw);

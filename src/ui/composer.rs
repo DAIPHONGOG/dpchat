@@ -1564,7 +1564,7 @@ impl ComposerView {
                     })
                     .border_1()
                     .border_color(if is_sel {
-                        hexa(0x3f9bff, 0.35)
+                        hexa(pal.accent_rgb, 0.35)
                     } else {
                         gpui::transparent_black()
                     })
@@ -1638,7 +1638,7 @@ impl ComposerView {
                 })
                 .border_1()
                 .border_color(if is_sel {
-                    hexa(0x3f9bff, 0.35)
+                    hexa(pal.accent_rgb, 0.35)
                 } else {
                     gpui::transparent_black()
                 })
@@ -2408,7 +2408,7 @@ impl ComposerView {
                         gpui::transparent_black()
                     })
                     .when(picker_open, |el| {
-                        el.border_1().border_color(hexa(0x0b7cff, 0.28))
+                        el.border_1().border_color(pal.accent_border)
                     })
                     .flex()
                     .items_center()
@@ -2495,7 +2495,7 @@ impl ComposerView {
                         gpui::transparent_black()
                     })
                     .when(fmt_open, |el| {
-                        el.border_1().border_color(hexa(0x0b7cff, 0.28))
+                        el.border_1().border_color(pal.accent_border)
                     })
                     .text_color(if fmt_open { pal.accent_fg } else { pal.muted })
                     .text_size(px(12.5))
@@ -2780,7 +2780,7 @@ impl Render for ComposerView {
             .shadow(if is_focused {
                 vec![
                     BoxShadow {
-                        color: hexa(0x0b7cff, if pal.is_dark { 0.30 } else { 0.18 }),
+                        color: hexa(pal.accent_rgb, if pal.is_dark { 0.30 } else { 0.18 }),
                         offset: point(px(0.0), px(0.0)),
                         blur_radius: px(14.0),
                         spread_radius: px(1.0),
@@ -2931,21 +2931,30 @@ impl Render for ComposerView {
 
         let textarea_wrap = div().flex_1().min_w_0().px(px(2.0)).py(px(1.0)).child(ta);
 
-        // Nút Gửi độc quyền Concept C ("Soft Squircle Gem"): khối squircle xanh dương gradient + mũi tên trắng sắc nét
+        // Nút Gửi ("Soft Squircle Gem"): gradient 135° đồng bộ theo màu Primary + mũi tên đối lập màu (`pal.accent_ink`)
         let right_btn: AnyElement = if can_send {
+            let g0 = pal.accent_grad_start;
+            let g1 = pal.accent_grad_end;
+            let gh0 = pal.accent_grad_hover_start;
+            let gh1 = pal.accent_grad_hover_end;
+            let border_tint = if crate::ui::theme::contrast_ink_rgb(pal.accent_rgb) == 0xffffff {
+                hexa(0xffffff, 0.24)
+            } else {
+                hexa(0x0b1220, 0.16)
+            };
             div()
                 .id("composer-send-btn")
                 .size(px(34.0))
                 .rounded(px(10.0))
                 .bg(linear_gradient(
                     135.0,
-                    linear_color_stop(hex(0x1fa2ff), 0.0),
-                    linear_color_stop(hex(0x1d4ed8), 1.0),
+                    linear_color_stop(g0, 0.0),
+                    linear_color_stop(g1, 1.0),
                 ))
                 .border_1()
-                .border_color(hexa(0xffffff, 0.24))
+                .border_color(border_tint)
                 .shadow(vec![BoxShadow {
-                    color: hexa(0x1479ff, if pal.is_dark { 0.42 } else { 0.28 }),
+                    color: hexa(pal.accent_rgb, if pal.is_dark { 0.42 } else { 0.28 }),
                     offset: point(px(0.0), px(3.0)),
                     blur_radius: px(10.0),
                     spread_radius: px(0.0),
@@ -2956,11 +2965,11 @@ impl Render for ComposerView {
                 .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
-                .hover(|s| {
+                .hover(move |s| {
                     s.bg(linear_gradient(
                         135.0,
-                        linear_color_stop(hex(0x38b6ff), 0.0),
-                        linear_color_stop(hex(0x2563eb), 1.0),
+                        linear_color_stop(gh0, 0.0),
+                        linear_color_stop(gh1, 1.0),
                     ))
                 })
                 .active(|s| s.opacity(0.88))
@@ -2971,7 +2980,7 @@ impl Render for ComposerView {
                     cx.stop_propagation();
                     chat_actions::send_text_now(store_send.clone(), cx);
                 })
-                .child(icon(IconKind::Send, 17.0, hex(0xffffff)))
+                .child(icon(IconKind::Send, 17.0, pal.accent_ink))
                 .into_any_element()
         } else {
             div()
@@ -2980,13 +2989,13 @@ impl Render for ComposerView {
                 .rounded_full()
                 .bg(pal.accent_soft)
                 .border_1()
-                .border_color(hexa(0x0b7cff, 0.28))
+                .border_color(pal.accent_border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
                 .cursor_pointer()
-                .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.26)))
                 .tooltip(move |window, cx| {
                     Tooltip::new(t(lang, "Gửi nhanh lượt thích", "Send quick like"))
                         .build(window, cx)

@@ -1794,14 +1794,14 @@ impl ChatPaneView {
             let st_n = self.store.clone();
             let is_exp = self.pinned_expanded;
             let pill_bg = if is_exp {
-                hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.18 })
+                hexa(pal.accent_rgb, if pal.is_dark { 0.26 } else { 0.18 })
             } else {
                 pal.accent_soft
             };
             let pill_border = if is_exp {
-                hexa(0x3f9bff, 0.45)
+                hexa(pal.accent_rgb, 0.45)
             } else {
-                hexa(0x0b7cff, 0.25)
+                hexa(pal.accent_rgb, 0.25)
             };
             right = right
                 .child(icon_btn(
@@ -1832,7 +1832,7 @@ impl ChatPaneView {
                         .text_color(pal.accent_fg)
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.26)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.pinned_expanded = !this.pinned_expanded;
@@ -2645,7 +2645,7 @@ pub(crate) fn render_group_greeting_card(
             .rounded_full()
             .bg(pal.accent_soft)
             .border_1()
-            .border_color(hexa(0x0b7cff, 0.28))
+            .border_color(pal.accent_border)
             .flex()
             .items_center()
             .justify_center()

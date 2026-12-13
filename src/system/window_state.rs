@@ -145,6 +145,24 @@ pub struct ShellSettings {
     pub account_display_seen: bool,
     /// Ghi nhớ trạng thái thanh định dạng `Aa` và kiểu chữ mặc định khi khởi động lại app.
     pub composer_fmt: ComposerFmtPrefs,
+    /// Màu chủ đạo toàn ứng dụng (`"#0b7cff"` mặc định; chuỗi hex `#rrggbb`).
+    pub primary_color: String,
+    /// Chế độ mở lại thanh danh sách khi đang thu gọn: `"click"` | `"hover"`.
+    pub sidebar_reveal_mode: String,
+    /// Chiều rộng giọt nước thu gọn sidebar (px, mặc định 20).
+    pub sidebar_droplet_width: u16,
+    /// Chiều cao giọt nước thu gọn sidebar (px, mặc định 84).
+    pub sidebar_droplet_height: u16,
+    /// Độ bầu tròn của giọt nước (%, 30..=92, mặc định 35).
+    pub sidebar_droplet_fullness: u8,
+    /// Màu giọt nước khi có tin chưa đọc: `"red"` (Đỏ nổi bật) | `"primary"` (Theo Primary).
+    pub sidebar_droplet_color: String,
+    /// Thời gian tự thu gọn bubble tin nhắn mới (ms, mặc định 3000).
+    pub sidebar_bubble_ttl_ms: u32,
+    /// Tỉ lệ vị trí dọc của giọt nước khi người dùng kéo lên/xuống (`0.12..=0.88`, mặc định 0.46).
+    pub sidebar_droplet_y_ratio: f32,
+    /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
+    pub sidebar_collapsed: bool,
 }
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
@@ -200,6 +218,15 @@ impl Default for ShellSettings {
             allow_unencrypted_storage: false,
             account_display_seen: true,
             composer_fmt: ComposerFmtPrefs::default(),
+            primary_color: "#0b7cff".into(),
+            sidebar_reveal_mode: "click".into(),
+            sidebar_droplet_width: 20,
+            sidebar_droplet_height: 84,
+            sidebar_droplet_fullness: 35,
+            sidebar_droplet_color: "red".into(),
+            sidebar_bubble_ttl_ms: 3000,
+            sidebar_droplet_y_ratio: 0.46,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -236,7 +263,8 @@ impl ShellSettings {
                 | "hide_seen"
                 | "quick_reply_enabled"
                 | "allow_unencrypted_storage"
-                | "account_display_seen" => {
+                | "account_display_seen"
+                | "sidebar_collapsed" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -253,6 +281,7 @@ impl ShellSettings {
                         "hide_seen" => out.hide_seen = b,
                         "allow_unencrypted_storage" => out.allow_unencrypted_storage = b,
                         "account_display_seen" => out.account_display_seen = b,
+                        "sidebar_collapsed" => out.sidebar_collapsed = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -281,6 +310,54 @@ impl ShellSettings {
                     if let Some(s) = v.as_str() {
                         if matches!(s, "system" | "inter" | "be_vietnam_pro") {
                             out.font_family = s.to_string();
+                        }
+                    }
+                }
+                "primary_color" => {
+                    if let Some(s) = v.as_str() {
+                        if let Some(rgb) = crate::ui::theme::parse_hex_rgb(s) {
+                            out.primary_color = format!("#{rgb:06x}");
+                        }
+                    }
+                }
+                "sidebar_reveal_mode" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "click" | "hover") {
+                            out.sidebar_reveal_mode = s.to_string();
+                        }
+                    }
+                }
+                "sidebar_droplet_width" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_width = (n as u16).clamp(16, 42);
+                    }
+                }
+                "sidebar_droplet_height" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_height = (n as u16).clamp(64, 156);
+                    }
+                }
+                "sidebar_droplet_fullness" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_fullness = (n as u8).clamp(30, 92);
+                    }
+                }
+                "sidebar_droplet_color" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "red" | "primary") {
+                            out.sidebar_droplet_color = s.to_string();
+                        }
+                    }
+                }
+                "sidebar_bubble_ttl_ms" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_bubble_ttl_ms = (n as u32).clamp(1500, 15000);
+                    }
+                }
+                "sidebar_droplet_y_ratio" => {
+                    if let Some(f) = v.as_f64() {
+                        if f.is_finite() {
+                            out.sidebar_droplet_y_ratio = (f as f32).clamp(0.12, 0.88);
                         }
                     }
                 }
@@ -925,11 +1002,28 @@ mod tests {
                 font_size: Some(18),
                 color: Some("db342e".into()),
             },
+            primary_color: "#eab308".into(),
+            sidebar_reveal_mode: "hover".into(),
+            sidebar_droplet_width: 20,
+            sidebar_droplet_height: 84,
+            sidebar_droplet_fullness: 35,
+            sidebar_droplet_color: "primary".into(),
+            sidebar_bubble_ttl_ms: 3000,
+            sidebar_droplet_y_ratio: 0.46,
+            sidebar_collapsed: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 26);
+        assert_eq!(obj.len(), 35);
+        assert_eq!(v["primary_color"], "#eab308");
+        assert_eq!(v["sidebar_reveal_mode"], "hover");
+        assert_eq!(v["sidebar_droplet_width"], 20);
+        assert_eq!(v["sidebar_droplet_height"], 84);
+        assert_eq!(v["sidebar_droplet_fullness"], 35);
+        assert_eq!(v["sidebar_droplet_color"], "primary");
+        assert_eq!(v["sidebar_bubble_ttl_ms"], 3000);
+        assert_eq!(v["sidebar_collapsed"], true);
         assert_eq!(v["composer_fmt"]["open"], true);
         assert_eq!(v["composer_fmt"]["bold"], true);
         assert_eq!(v["composer_fmt"]["color"], "db342e");

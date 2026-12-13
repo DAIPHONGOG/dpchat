@@ -1096,8 +1096,20 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
     }
     if store.read(cx).active.as_deref() == Some(tid.as_str()) {
         store.update(cx, |s, cx| {
+            let mut dirty = false;
             if s.compact_sidebar_open {
                 s.compact_sidebar_open = false;
+                dirty = true;
+            }
+            if s.collapsed_drawer_open || s.unread_peek_open {
+                s.collapsed_drawer_open = false;
+                s.unread_peek_open = false;
+                dirty = true;
+            }
+            if s.dismiss_peek_bubble(&tid, false) {
+                dirty = true;
+            }
+            if dirty {
                 cx.notify();
             }
             cx.emit(AppEvent::FocusComposer);
@@ -1139,6 +1151,9 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
 
         s.sticker_open = false;
         s.compact_sidebar_open = false;
+        s.collapsed_drawer_open = false;
+        s.unread_peek_open = false;
+        s.dismiss_peek_bubble(&tid, false);
         if scroll_bottom {
             s.reveal_hidden_msgs = false;
         }
