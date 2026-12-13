@@ -37,6 +37,8 @@ Tải trực tiếp tại trang [**GitHub Releases**](https://github.com/todo-la
 | **macOS** (Apple Silicon & Intel) | Metal GPUI | `Zalux-macos-arm64.dmg` · `Zalux-macos-x64.dmg` · `.app.tar.gz` | Hỗ trợ trực tiếp |
 | **Linux** (x86_64 · Wayland & X11) | Vulkan GPUI | `Zalux-*-x86_64.AppImage` · `.deb` (Ubuntu/Debian) · `.rpm` (Fedora) | Hỗ trợ trực tiếp trên `.AppImage` |
 
+> **Linux gặp màn hình đen?** Thoát hẳn Zalux từ khay hệ thống rồi thử `zalux-r --lavapipe` (với AppImage, thêm `--lavapipe` sau tên tệp). Chế độ này cần Mesa Lavapipe và có thể dùng nhiều CPU hơn. Mở lại như bình thường để dùng GPU. Nếu đã đặt `VK_DRIVER_FILES` hoặc `VK_ICD_FILENAMES`, Zalux giữ cấu hình đó.
+
 > **Lưu ý Windows:** Zalux yêu cầu tối thiểu **Windows 10 phiên bản 1903 (build 18362)** trở lên (hoặc Windows 11 x64) do GPUI sử dụng API DPI `GetSystemMetricsForDpi` (từ Windows 10 1607) và thư viện ICU tích hợp sẵn của hệ điều hành (từ 1903). Các bản đời cũ hơn như Windows 10 LTSC 2015 (1507) hiện chưa được hỗ trợ.
 
 ---
