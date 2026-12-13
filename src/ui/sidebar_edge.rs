@@ -318,32 +318,15 @@ pub fn droplet_center_y(y_ratio: f32, drop_h: f32, stage_h: f32) -> f32 {
     (stage_h * y_ratio.clamp(0.12, 0.88)).clamp(min_y, max_y)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_slime_droplet(
+/// Dựng canvas vẽ giọt nước slime dùng chung 1:1 giữa Shell thật và khung Preview trong Cài đặt.
+fn build_droplet_canvas(
     geom: DropletGeom,
-    left_px: f32,
-    center_y_px: f32,
-    nav_open: bool,
-    sprouted: bool,
-    unread: u32,
-    use_primary_dye: bool,
-    is_dragging: bool,
-    sprout_gen: u64,
-    absorb_gen: u64,
+    show_unread_dye: bool,
+    drop_base_rgb: u32,
     pal: Palette,
-    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let cw = geom.canvas_width();
     let ch = geom.canvas_height();
-    let anchor_top = center_y_px - (DROPLET_PAD_Y + geom.height * 0.5);
-    let show_unread_dye = !nav_open && unread > 0;
-
-    let drop_base_rgb = if use_primary_dye {
-        pal.accent_rgb
-    } else {
-        0xe11d48
-    };
     let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
     let dye_left = if pal.is_dark {
         hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.28), 0.78)
@@ -374,7 +357,7 @@ pub fn render_slime_droplet(
 
     let fill_bg = pal.bg2;
     let spec_col = hexa(0xffffff, 0.46);
-    let canvas_el = canvas(
+    canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _, window, _cx| {
             let origin = bounds.origin;
@@ -422,7 +405,321 @@ pub fn render_slime_droplet(
         },
     )
     .w(px(cw))
-    .h(px(ch));
+    .h(px(ch))
+    .into_any_element()
+}
+
+/// Khung xem trước trực tiếp tỷ lệ 1:1 (pixel thật) trong popup Chi tiết ẩn danh sách chat:
+/// vẽ chính `DropletGeom` bám trên mép sidebar thật + thẻ bubble mẫu phản ánh ngay vạch đếm ngược.
+#[allow(clippy::too_many_arguments)]
+pub fn render_droplet_preview_stage(
+    width: u16,
+    height: u16,
+    fullness_pct: u8,
+    use_primary_dye: bool,
+    preview_unread: bool,
+    show_timer_bar: bool,
+    lang: Lang,
+    pal: Palette,
+    on_toggle_state: impl Fn(bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let geom = DropletGeom::from_settings(width, height, fullness_pct, 0.0);
+    let stage_h = 160.0f32;
+    let sidebar_w = 56.0f32;
+    let cw = geom.canvas_width();
+    let ch = geom.canvas_height();
+    let drop_top = (stage_h * 0.5) - (DROPLET_PAD_Y + geom.height * 0.5);
+    let drop_base_rgb = if use_primary_dye {
+        pal.accent_rgb
+    } else {
+        0xe11d48
+    };
+    let canvas_el = build_droplet_canvas(geom, preview_unread, drop_base_rgb, pal);
+    let glyph_w = (geom.glyph_center_x() * 2.0).max(16.0);
+    let glyph_el: AnyElement = if preview_unread {
+        div()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(contrast_ink_for_rgb(drop_base_rgb))
+            .child("7")
+            .into_any_element()
+    } else {
+        icon(IconKind::ChevronRight, 13.0, pal.text2).into_any_element()
+    };
+
+    let cb = std::rc::Rc::new(on_toggle_state);
+    let cb_u = cb.clone();
+    let cb_i = cb;
+
+    let toggle_bar = div()
+        .absolute()
+        .top(px(7.0))
+        .right(px(8.0))
+        .p(px(2.0))
+        .rounded(px(8.0))
+        .bg(if pal.is_dark {
+            hexa(0x0b0f17, 0.84)
+        } else {
+            hexa(0xffffff, 0.90)
+        })
+        .border_1()
+        .border_color(pal.border)
+        .flex()
+        .items_center()
+        .gap(px(2.0))
+        .child(
+            div()
+                .id("scfg-prev-unread")
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded(px(6.0))
+                .bg(if preview_unread {
+                    pal.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(px(10.5))
+                .font_weight(if preview_unread {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if preview_unread {
+                    pal.accent_fg
+                } else {
+                    pal.muted
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb_u(true, window, cx);
+                })
+                .child(t(lang, "Có tin mới", "Unread")),
+        )
+        .child(
+            div()
+                .id("scfg-prev-idle")
+                .px(px(7.0))
+                .py(px(2.5))
+                .rounded(px(6.0))
+                .bg(if !preview_unread {
+                    pal.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(px(10.5))
+                .font_weight(if !preview_unread {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(if !preview_unread {
+                    pal.accent_fg
+                } else {
+                    pal.muted
+                })
+                .cursor_pointer()
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    cb_i(false, window, cx);
+                })
+                .child(t(lang, "Bình thường", "Idle")),
+        );
+
+    let mut chat_side = div()
+        .relative()
+        .flex_1()
+        .h_full()
+        .bg(pal.chat_bg)
+        .overflow_hidden()
+        .child(toggle_bar)
+        .child(
+            div()
+                .absolute()
+                .bottom(px(6.0))
+                .right(px(9.0))
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.faint)
+                .child(format!("1:1 · {width}×{height}px · {fullness_pct}%")),
+        );
+
+    if preview_unread {
+        let mut bbl = div()
+            .absolute()
+            .left(px(geom.width + 14.0))
+            .top(px((stage_h - 54.0) * 0.5 + 4.0))
+            .w(px(222.0))
+            .h(px(54.0))
+            .px(px(9.0))
+            .rounded(px(12.0))
+            .overflow_hidden()
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow(vec![BoxShadow {
+                color: hexa(0x000000, if pal.is_dark { 0.36 } else { 0.12 }),
+                offset: point(px(0.0), px(6.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .size(px(30.0))
+                    .rounded_full()
+                    .bg(pal.accent)
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.accent_ink)
+                    .child("Z"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.5))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(t(lang, "Nhóm dự án", "Project Team")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(pal.accent)
+                                    .text_size(px(9.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.accent_ink)
+                                    .child("+2"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(t(
+                                lang,
+                                "Tin nhắn mới nổi cạnh giọt…",
+                                "Floating message preview…",
+                            )),
+                    ),
+            );
+        if show_timer_bar {
+            bbl = bbl.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .h(px(2.0))
+                    .w(px(146.0))
+                    .bg(pal.accent),
+            );
+        }
+        chat_side = chat_side.child(bbl);
+    }
+
+    let sidebar_stub = div()
+        .w(px(sidebar_w))
+        .h_full()
+        .flex_shrink_0()
+        .bg(pal.bg2)
+        .border_r_1()
+        .border_color(pal.border)
+        .p(px(9.0))
+        .flex()
+        .flex_col()
+        .justify_center()
+        .gap(px(9.0))
+        .child(div().w_full().h(px(18.0)).rounded(px(6.0)).bg(pal.surface2))
+        .child(div().w_full().h(px(26.0)).rounded(px(8.0)).bg(pal.accent_soft))
+        .child(div().w_full().h(px(18.0)).rounded(px(6.0)).bg(pal.surface2));
+
+    let droplet_overlay = div()
+        .absolute()
+        .left(px(sidebar_w))
+        .top(px(drop_top))
+        .w(px(cw))
+        .h(px(ch))
+        .child(canvas_el)
+        .child(
+            div()
+                .absolute()
+                .left(px(0.0))
+                .top(px(0.0))
+                .w(px(glyph_w))
+                .h(px(ch))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(glyph_el),
+        );
+
+    div()
+        .id("scfg-droplet-preview-stage")
+        .relative()
+        .w_full()
+        .h(px(stage_h))
+        .rounded(px(11.0))
+        .border_1()
+        .border_color(pal.border)
+        .overflow_hidden()
+        .flex()
+        .flex_row()
+        .child(sidebar_stub)
+        .child(chat_side)
+        .child(droplet_overlay)
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_slime_droplet(
+    geom: DropletGeom,
+    left_px: f32,
+    center_y_px: f32,
+    nav_open: bool,
+    sprouted: bool,
+    unread: u32,
+    use_primary_dye: bool,
+    is_dragging: bool,
+    sprout_gen: u64,
+    absorb_gen: u64,
+    pal: Palette,
+    on_mouse_down: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let cw = geom.canvas_width();
+    let ch = geom.canvas_height();
+    let anchor_top = center_y_px - (DROPLET_PAD_Y + geom.height * 0.5);
+    let show_unread_dye = !nav_open && unread > 0;
+
+    let drop_base_rgb = if use_primary_dye {
+        pal.accent_rgb
+    } else {
+        0xe11d48
+    };
+    let canvas_el = build_droplet_canvas(geom, show_unread_dye, drop_base_rgb, pal);
 
     let glyph_w = (geom.glyph_center_x() * 2.0).max(16.0);
     let glyph_el: AnyElement = if show_unread_dye {

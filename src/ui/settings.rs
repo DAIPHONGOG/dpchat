@@ -676,6 +676,7 @@ pub struct SettingsModalView {
     selected_release_tag: Option<String>,
     font_dropdown_open: bool,
     sidebar_config_open: bool,
+    sidebar_preview_unread: bool,
     primary_hex_open: bool,
     primary_hex_input: Entity<InputState>,
     account_display_seen: Option<bool>,
@@ -773,6 +774,7 @@ impl SettingsModalView {
             selected_release_tag: None,
             font_dropdown_open: false,
             sidebar_config_open: false,
+            sidebar_preview_unread: true,
             primary_hex_open: false,
             primary_hex_input,
             account_display_seen: None,
@@ -1241,8 +1243,9 @@ impl SettingsModalView {
 
         let card = div()
             .id("sidebar-config-popup-card")
-            .w(px(444.0))
-            .max_w(px(460.0))
+            .w(px(456.0))
+            .max_w(px(480.0))
+            .max_h(px(660.0))
             .rounded(px(15.0))
             .bg(pal.glass)
             .border_1()
@@ -1315,11 +1318,35 @@ impl SettingsModalView {
             )
             .child(
                 div()
+                    .id("scfg-body-scroll")
                     .w_full()
-                    .p(px(14.0))
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(13.0))
                     .flex()
                     .flex_col()
-                    .gap(px(11.0))
+                    .gap(px(9.5))
+                    // 0. Xem trước 1:1 trực tiếp giọt nước & thẻ bubble mẫu
+                    .child({
+                        let view_prev = cx.entity().clone();
+                        crate::ui::sidebar_edge::render_droplet_preview_stage(
+                            cur_w,
+                            cur_h,
+                            cur_full,
+                            cur_drop_col == "primary",
+                            self.sidebar_preview_unread,
+                            cfg.sidebar_bubble_timer_bar,
+                            lang,
+                            pal,
+                            move |next_unread, _, cx| {
+                                view_prev.update(cx, |this, cx| {
+                                    this.sidebar_preview_unread = next_unread;
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })
                     // 1. Chế độ mở lại sidebar
                     .child(
                         div()
