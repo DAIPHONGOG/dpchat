@@ -58,7 +58,12 @@ fn filter_friends(
     label_uids: Option<&[String]>,
 ) -> Vec<FriendItem> {
     let q = fold_vi_search(query.trim());
-    let q_digits: String = query.chars().filter(|c| c.is_ascii_digit()).collect();
+    let has_letters = query.chars().any(|c| c.is_alphabetic());
+    let q_digits: String = if has_letters {
+        String::new()
+    } else {
+        query.chars().filter(|c| c.is_ascii_digit()).collect()
+    };
     let mut out: Vec<FriendItem> = friends
         .iter()
         .filter(|f| !f.uid.trim().is_empty())
@@ -173,18 +178,23 @@ impl SendCardModalView {
                 let s = store.read(cx);
                 (s.send_card_open, s.session_gen)
             };
-            if cur_gen != this.last_session_gen {
+            let sess_changed = cur_gen != this.last_session_gen;
+            if sess_changed {
                 this.last_session_gen = cur_gen;
                 this.phone_overrides.clear();
                 this.probing_uid = None;
             }
             if !open {
+                let was_open = this.was_open;
                 this.was_open = false;
                 this.selected = None;
                 this.label = None;
                 this.include_phone = false;
                 this.phone_toggled_by_user = false;
                 this.probing_uid = None;
+                if !was_open && !sess_changed {
+                    return;
+                }
             }
             cx.notify();
         }));
@@ -232,15 +242,13 @@ impl SendCardModalView {
         cx.spawn(async move |this, cx| {
             let uid_bg = uid.clone();
             let fetched = spawn_bg(async move {
-                api::user_profile(&uid_bg)
-                    .await
-                    .ok()
-                    .map(|p| p.phone.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                api::user_profile(&uid_bg).await.map(|p| {
+                    let s = p.phone.trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                })
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 if this.store.read(cx).session_gen != sess_gen {
                     return;
@@ -248,10 +256,15 @@ impl SendCardModalView {
                 if this.probing_uid.as_deref() == Some(uid.as_str()) {
                     this.probing_uid = None;
                 }
-                let has_phone = fetched.is_some();
-                this.phone_overrides.insert(uid.clone(), fetched);
-                if this.selected.as_deref() == Some(uid.as_str()) && !this.phone_toggled_by_user {
-                    this.include_phone = has_phone;
+                // Chỉ cache khi tra cứu thành công (`Ok`); lỗi mạng tạm thời sẽ cho phép thử lại ở lần chọn sau.
+                if let Ok(phone_opt) = fetched {
+                    let has_phone = phone_opt.is_some();
+                    this.phone_overrides.insert(uid.clone(), phone_opt);
+                    if this.selected.as_deref() == Some(uid.as_str())
+                        && !this.phone_toggled_by_user
+                    {
+                        this.include_phone = has_phone;
+                    }
                 }
                 cx.notify();
             });
@@ -378,13 +391,47 @@ impl Render for SendCardModalView {
             } else {
                 t(lang, "Không tìm thấy người phù hợp.", "No matching contacts.")
             };
+            let show_retry = friends.is_empty() && !friends_loading && query.trim().is_empty();
+            let st_retry = self.store.clone();
             list = list.child(
                 div()
                     .py(px(28.0))
-                    .text_center()
-                    .text_size(px(12.5))
-                    .text_color(pal.muted)
-                    .child(empty_msg),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(px(12.5))
+                            .text_color(pal.muted)
+                            .child(empty_msg),
+                    )
+                    .when(show_retry, |el| {
+                        el.child(
+                            div()
+                                .id("sc-retry-friends")
+                                .px(px(12.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::app::social_actions::load_contacts_now(
+                                        st_retry.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(t(lang, "Tải lại danh bạ", "Reload contacts")),
+                        )
+                    }),
             );
         } else {
             let mut last_letter: Option<char> = None;
@@ -405,7 +452,14 @@ impl Render for SendCardModalView {
                 }
                 let is_on = self.selected.as_deref() == Some(f.uid.as_str());
                 let uid_click = f.uid.clone();
-                let row_phone = resolve_contact_phone(&f.uid, &friends, &self.phone_overrides);
+                let row_phone = {
+                    let p = f.phone.trim();
+                    if !p.is_empty() {
+                        Some(p.to_string())
+                    } else {
+                        self.phone_overrides.get(&f.uid).and_then(|o| o.clone())
+                    }
+                };
                 let sub = if let Some(ph) = row_phone {
                     Some(ph)
                 } else if !f.zalo_name.trim().is_empty() && f.zalo_name.trim() != f.name.trim() {
@@ -472,12 +526,12 @@ impl Render for SendCardModalView {
             }
         }
 
-        let can_send = self.selected.is_some();
         let selected_phone = self
             .selected
             .as_deref()
             .and_then(|uid| resolve_contact_phone(uid, &friends, &self.phone_overrides));
         let is_probing = self.selected.is_some() && self.probing_uid == self.selected;
+        let can_send = self.selected.is_some() && !is_probing;
         let phone_enabled = selected_phone.is_some();
         let phone_checked = phone_enabled && self.include_phone;
         let phone_hint = if let Some(ref ph) = selected_phone {
@@ -663,6 +717,8 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert_eq!(filter_friends(&friends, "anh", None).len(), 1);
         assert_eq!(filter_friends(&friends, "368983", None)[0].uid, "2");
+        // Truy vấn trộn chữ + số ("An 1") không được khớp nhầm SĐT chỉ vì chứa chữ số '1'.
+        assert!(filter_friends(&friends, "An 1", None).is_empty());
         // Lọc theo nhãn: hỗ trợ uid trần và tiền tố `u`.
         let uids = vec!["u1".to_string(), "3".to_string()];
         let l = filter_friends(&friends, "", Some(&uids));

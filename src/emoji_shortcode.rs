@@ -176,7 +176,7 @@ pub fn to_zalo_wire_emoticons(text: &str) -> String {
         ("😆", ":>"),
         ("😉", ";-)"),
         ("😎", "B-)"),
-        ("😭", ":-(( "),
+        ("😭", ":-(("),
         ("😢", ":')"),
         ("🙁", ":("),
         ("😮", ":o"),
@@ -220,14 +220,19 @@ pub fn to_zalo_wire_emoticons(text: &str) -> String {
             }
         }
         if let Some((len, code)) = matched {
-            // Đảm bảo ranh giới gọn nếu trước đó là ký tự ASCII chữ/số.
+            // Đảm bảo ranh giới gọn nếu trước/sau là chữ cái hoặc số (kể cả tiếng Việt có dấu).
             if let Some(prev) = out.chars().next_back() {
-                if prev.is_ascii_alphanumeric() {
+                if prev.is_alphanumeric() {
                     out.push(' ');
                 }
             }
             out.push_str(code);
             i += len;
+            if let Some(next) = text[i..].chars().next() {
+                if next.is_alphanumeric() {
+                    out.push(' ');
+                }
+            }
         } else {
             let ch = rest.chars().next().unwrap_or(' ');
             out.push(ch);

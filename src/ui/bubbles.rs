@@ -3922,7 +3922,7 @@ fn render_file_bubble(
             .get(&url)
             .or_else(|| s.saved_files.get(&att.title))
             .cloned()
-            .filter(|p| !p.is_empty() && crate::app::is_openable_local(p))
+            .filter(|p| !p.trim().is_empty())
             .unwrap_or_default();
         let dl = !url.is_empty() && s.downloading_files.contains(&url);
         (lp, dl)

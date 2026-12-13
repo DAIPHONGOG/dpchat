@@ -186,7 +186,7 @@ fn sticker_keyword_for_ascii_emoticon(token: &str) -> Option<String> {
     if token.is_empty() || token.len() > 12 || !token.is_ascii() {
         return None;
     }
-    match token {
+    match token.to_ascii_lowercase().as_str() {
         // Mã bản địa Zalo không có emoji Unicode tương đương.
         ":v" => return Some("cười".to_string()),
         ":3" => return Some("yêu".to_string()),
@@ -687,6 +687,21 @@ fn sync_editor_decorations(
     sync_composer_emoji_tokens(input, cx);
 }
 
+/// Lọc bỏ các span bị biên vùng chọn/con trỏ cắt ngang để tránh `InlineTokenError::SplitsSelection`.
+fn filter_spans_splitting_selection(
+    spans: Vec<(std::ops::Range<usize>, String)>,
+    sel: std::ops::Range<usize>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    spans
+        .into_iter()
+        .filter(|(r, _)| {
+            let splits_start = r.start < sel.start && sel.start < r.end;
+            let splits_end = r.start < sel.end && sel.end < r.end;
+            !splits_start && !splits_end
+        })
+        .collect()
+}
+
 /// Đồng bộ các mã biểu cảm Zalo (`:v`, `:3`, `:D`, `:))`, `/-heart`… sau dấu cách, và emoji Unicode)
 /// thành `InlineToken` để `Textarea` vẽ trực tiếp ảnh sprite Zalo ngay trong ô nhập liệu mà vẫn giữ
 /// nguyên chuỗi văn bản gốc, con trỏ, Backspace, Undo/Redo và bộ gõ tiếng Việt IME.
@@ -696,15 +711,17 @@ fn sync_composer_emoji_tokens(input: &Entity<TextareaState>, cx: &mut App) {
             return;
         }
         let text = ed.value().to_string();
-        let spans = api::find_composer_emoji_spans(&text);
+        let sel = ed.selected_range();
+        let spans = filter_spans_splitting_selection(api::find_composer_emoji_spans(&text), sel);
         let mut content = InputContent::new(text.clone());
         for (range, pos) in spans {
             if let Some(tok_text) = text.get(range.clone()) {
-                if let Ok(next) = content
-                    .clone()
-                    .with_token(range, InlineToken::new(pos, tok_text.to_string()))
-                {
-                    content = next;
+                match content.with_token(range, InlineToken::new(pos, tok_text.to_string())) {
+                    Ok(next) => content = next,
+                    Err(_) => {
+                        content = InputContent::new(text.clone());
+                        break;
+                    }
                 }
             }
         }
@@ -2558,10 +2575,16 @@ impl ComposerView {
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_textarea_settings(window, cx);
-        // Bộ sprite Zalo nạp trễ hơn nháp khôi phục: dựng lại token emoji đúng một lần khi sprite sẵn sàng.
-        if !self.emoji_tokens_synced && api::emoji_pos(":D").is_some() {
+        // Bộ sprite Zalo nạp trễ hơn nháp khôi phục: dựng lại token emoji đúng một lần sau render khi không bật IME.
+        if !self.emoji_tokens_synced
+            && api::emoji_pos(":D").is_some()
+            && !self.draft_input.read(cx).is_composing()
+        {
             self.emoji_tokens_synced = true;
-            sync_composer_emoji_tokens(&self.draft_input, cx);
+            let draft_in = self.draft_input.clone();
+            cx.defer(move |cx| {
+                sync_composer_emoji_tokens(&draft_in, cx);
+            });
         }
 
         let (
@@ -3090,10 +3113,34 @@ mod tests {
         assert_eq!(sticker_suggest_keyword("yêu <3").as_deref(), Some("yêu"));
         assert_eq!(sticker_suggest_keyword("/-heart").as_deref(), Some("yêu"));
         assert_eq!(sticker_suggest_keyword("ok :v").as_deref(), Some("cười"));
+        assert_eq!(sticker_suggest_keyword("ok :V").as_deref(), Some("cười"));
         assert_eq!(sticker_suggest_keyword(":3").as_deref(), Some("yêu"));
         // Không nhận nhầm giờ giấc / URL thành emoticon.
         assert_eq!(sticker_keyword_for_ascii_emoticon("12:30"), None);
         assert_eq!(sticker_suggest_keyword("https://zalo.me:3"), None);
+    }
+
+    #[test]
+    fn filter_spans_splitting_selection_drops_intersecting_spans_only() {
+        let spans = vec![
+            (0usize..2usize, "0% 0%".to_string()),
+            (5usize..8usize, "10% 0%".to_string()),
+            (10usize..12usize, "20% 0%".to_string()),
+        ];
+        // Con trỏ nằm ngay giữa span [5..8] (selection 6..6) -> loại span 5..8, giữ nguyên 2 span còn lại.
+        let kept = filter_spans_splitting_selection(spans.clone(), 6..6);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].0, 0..2);
+        assert_eq!(kept[1].0, 10..12);
+
+        // Vùng chọn bao trọn 5..8 (4..9) -> không cắt ngang span nào, giữ cả 3.
+        let kept_full = filter_spans_splitting_selection(spans.clone(), 4..9);
+        assert_eq!(kept_full.len(), 3);
+
+        // Vùng chọn bắt đầu giữa span 0..2 (1..6) -> cắt cả span 0..2 lẫn 5..8.
+        let kept_partial = filter_spans_splitting_selection(spans, 1..6);
+        assert_eq!(kept_partial.len(), 1);
+        assert_eq!(kept_partial[0].0, 10..12);
     }
 
 }
