@@ -3255,8 +3255,9 @@ impl SidebarView {
                     cx.stop_propagation();
                     st.update(cx, |s, cx| {
                         s.contacts_tab = idx;
-                        if s.compact_layout {
+                        if s.compact_layout || s.collapsed_drawer_open {
                             s.compact_sidebar_open = false;
+                            s.collapsed_drawer_open = false;
                         }
                         cx.notify();
                     });
@@ -4505,6 +4506,7 @@ impl SidebarView {
                                     st_open.update(cx, |s, cx| {
                                         s.rail_tab = 0;
                                         s.compact_sidebar_open = false;
+                                        s.collapsed_drawer_open = false;
                                         cx.notify();
                                     });
                                     chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
@@ -4695,6 +4697,7 @@ impl SidebarView {
                             st_main.update(cx, |s, cx| {
                                 s.rail_tab = 0;
                                 s.compact_sidebar_open = false;
+                                s.collapsed_drawer_open = false;
                                 if item_jump.hidden {
                                     s.reveal_hidden_msgs = true;
                                 }

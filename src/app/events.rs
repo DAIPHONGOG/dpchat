@@ -1900,12 +1900,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
                 });
-                // Khi Sidebar desktop đang thu gọn: búng bubble tin mới cạnh giọt nước (không đẩy hội thoại ẩn/tắt tiếng).
+                // Khi Sidebar đang thu gọn (cả desktop thu gọn lẫn màn hẹp): búng bubble tin mới cạnh giọt nước.
                 let peek_ttl_ms = store.update(cx, |s, cx| {
-                    if !s.desktop_sidebar_collapsed
-                        || s.collapsed_drawer_open
-                        || s.compact_layout
-                    {
+                    let effective_collapsed = s.compact_layout || s.desktop_sidebar_collapsed;
+                    if !effective_collapsed || s.collapsed_drawer_open {
                         return None;
                     }
                     let th = s.threads.iter().find(|t| t.id == tid);
