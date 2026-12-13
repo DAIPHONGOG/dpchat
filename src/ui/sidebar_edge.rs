@@ -57,7 +57,7 @@ impl DropletGeom {
 
     #[inline]
     pub fn canvas_width(&self) -> f32 {
-        (self.width + 6.0).ceil()
+        (self.width + 14.0).ceil()
     }
 
     #[inline]
@@ -217,6 +217,72 @@ impl DropletGeom {
         );
         pb.build().ok()
     }
+
+    /// Tạo bản mở rộng nhẹ về phía bụng phải để vẽ hào quang lỏng (liquid glow) khi có tin chưa đọc.
+    fn expanded(&self, pad_w: f32, pad_h: f32) -> Self {
+        Self {
+            width: self.width + pad_w,
+            height: self.height + pad_h * 2.0,
+            fullness: self.fullness,
+            skew: self.skew,
+        }
+    }
+}
+
+/// Đường cong trượt mượt chuẩn drawer (`ease-out-quart`, phản hồi tức thì và êm khi dừng).
+#[inline]
+pub fn ease_drawer(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(4)
+}
+
+/// Một bước mô phỏng lò xo slime 120Hz (bám vị trí Y + độ giãn đuôi rung thạch khi thả tay).
+/// Trả về `true` khi đã dừng hoàn toàn để vòng lặp tự ngủ (`0% CPU`).
+#[allow(clippy::too_many_arguments)]
+pub fn step_slime_spring(
+    dt: f32,
+    is_dragging: bool,
+    stage_h: f32,
+    target_ratio: f32,
+    y_ratio: &mut f32,
+    vel_y_px: &mut f32,
+    skew: &mut f32,
+    skew_vel: &mut f32,
+) -> bool {
+    let dt = dt.clamp(0.004, 0.032);
+    let h = stage_h.max(200.0);
+    let target_y = target_ratio.clamp(0.12, 0.88) * h;
+    let mut cur_y = y_ratio.clamp(0.12, 0.88) * h;
+
+    // 1) Lò xo bám vị trí dọc Y
+    let (k_pos, d_pos) = if is_dragging {
+        (380.0f32, 26.0f32)
+    } else {
+        (260.0f32, 22.0f32)
+    };
+    let force_y = (target_y - cur_y) * k_pos - *vel_y_px * d_pos;
+    *vel_y_px += force_y * dt;
+    cur_y += *vel_y_px * dt;
+    *y_ratio = (cur_y / h).clamp(0.12, 0.88);
+
+    // 2) Lò xo giãn đuôi slime theo vận tốc dọc (hơi underdamped -> rung thạch mềm khi dừng!)
+    let target_skew = (*vel_y_px * 0.038).clamp(-24.0, 24.0);
+    let force_skew = (target_skew - *skew) * 240.0 - *skew_vel * 12.5;
+    *skew_vel += force_skew * dt;
+    *skew = (*skew + *skew_vel * dt).clamp(-24.0, 24.0);
+
+    let settled = !is_dragging
+        && (target_y - cur_y).abs() < 0.15
+        && vel_y_px.abs() < 0.3
+        && skew.abs() < 0.1
+        && skew_vel.abs() < 0.3;
+    if settled {
+        *y_ratio = target_ratio.clamp(0.12, 0.88);
+        *vel_y_px = 0.0;
+        *skew = 0.0;
+        *skew_vel = 0.0;
+    }
+    settled
 }
 
 struct DropletControls {
@@ -280,17 +346,19 @@ pub fn render_slime_droplet(
     };
     let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
     let dye_left = if pal.is_dark {
-        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.36), 0.90)
+        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.28), 0.78)
     } else {
-        hexa(mix_rgb(0xffffff, drop_base_rgb, 0.42), 0.92)
+        hexa(mix_rgb(0xffffff, drop_base_rgb, 0.28), 0.82)
     };
     let dye_right = if pal.is_dark {
-        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.10))
+        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.16))
     } else {
-        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.14))
+        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.18))
     };
+    let glow_outer = hexa(drop_base_rgb, if pal.is_dark { 0.12 } else { 0.08 });
+    let glow_inner = hexa(drop_base_rgb, if pal.is_dark { 0.22 } else { 0.14 });
     let rim_right = if show_unread_dye {
-        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.55), 0.72)
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.58), 0.76)
     } else if pal.is_dark {
         hexa(0xffffff, 0.125)
     } else {
@@ -305,19 +373,31 @@ pub fn render_slime_droplet(
     };
 
     let fill_bg = pal.bg2;
-    let spec_col = hexa(0xffffff, 0.42);
+    let spec_col = hexa(0xffffff, 0.46);
     let canvas_el = canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _, window, _cx| {
             let origin = bounds.origin;
+            // Lớp hào quang lỏng mềm phía sau giọt chưa đọc (tương đương drop-shadow liquid demo)
+            if show_unread_dye {
+                let g_out = geom.expanded(5.5, 4.0);
+                if let Some(p_out) = g_out.build_fill_path(point(origin.x, origin.y - px(4.0))) {
+                    window.paint_path(p_out, glow_outer);
+                }
+                let g_in = geom.expanded(2.5, 2.0);
+                if let Some(p_in) = g_in.build_fill_path(point(origin.x, origin.y - px(2.0))) {
+                    window.paint_path(p_in, glow_inner);
+                }
+            }
             if let Some(fill_path) = geom.build_fill_path(origin) {
                 if show_unread_dye {
+                    // Nền gốc khớp tường trái rồi phủ liquid dye dồn đậm về phía bụng phải (stop 0.46)
                     window.paint_path(
                         fill_path,
                         linear_gradient(
                             90.0,
                             linear_color_stop(dye_left, 0.0),
-                            linear_color_stop(dye_right, 1.0),
+                            linear_color_stop(dye_right, 0.46),
                         ),
                     );
                 } else {
@@ -335,7 +415,7 @@ pub fn render_slime_droplet(
                     linear_gradient(
                         90.0,
                         linear_color_stop(rim_left, 0.0),
-                        linear_color_stop(rim_right, 1.0),
+                        linear_color_stop(rim_right, 0.52),
                     ),
                 );
             }
@@ -860,5 +940,33 @@ mod tests {
         assert!(dragged.glyph_shift_y() > 0.0);
         assert!(idle.build_fill_path(point(px(0.0), px(0.0))).is_some());
         assert!(idle.build_rim_path(point(px(0.0), px(0.0))).is_some());
+    }
+
+    #[test]
+    fn slime_spring_wobbles_then_settles_cleanly() {
+        let mut y_ratio = 0.30f32;
+        let mut vel_y = 0.0f32;
+        let mut skew = 0.0f32;
+        let mut skew_vel = 0.0f32;
+        let mut max_skew = 0.0f32;
+        // Kéo nhanh xuống 0.65 trong vài frame
+        for _ in 0..12 {
+            step_slime_spring(0.008, true, 600.0, 0.65, &mut y_ratio, &mut vel_y, &mut skew, &mut skew_vel);
+            max_skew = max_skew.max(skew.abs());
+        }
+        assert!(max_skew > 2.0, "slime tail should stretch during drag");
+        // Thả chuột -> lò xo tự dao động êm và dừng hẳn trong < 1.5s
+        let mut settled = false;
+        for _ in 0..200 {
+            if step_slime_spring(0.008, false, 600.0, 0.65, &mut y_ratio, &mut vel_y, &mut skew, &mut skew_vel) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "spring must settle cleanly to 0 idle CPU");
+        assert!((y_ratio - 0.65).abs() < 1e-4);
+        assert_eq!(skew, 0.0);
+        assert_eq!(ease_drawer(0.0), 0.0);
+        assert_eq!(ease_drawer(1.0), 1.0);
     }
 }
