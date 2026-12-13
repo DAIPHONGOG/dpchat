@@ -90,8 +90,9 @@ pub struct RootShell {
     was_droplet_sprouted: bool,
     unread_peek_closing: bool,
     unread_peek_anim_gen: u64,
-    floating_drawer_closing: bool,
-    floating_drawer_anim_gen: u64,
+    floating_slide_progress: f32,
+    floating_slide_target: f32,
+    floating_slide_seq: u64,
     droplet_dragging: bool,
     droplet_drag_start_y: f32,
     droplet_drag_start_ratio: f32,
@@ -295,8 +296,9 @@ impl RootShell {
             was_droplet_sprouted: false,
             unread_peek_closing: false,
             unread_peek_anim_gen: 0,
-            floating_drawer_closing: false,
-            floating_drawer_anim_gen: 0,
+            floating_slide_progress: 0.0,
+            floating_slide_target: 0.0,
+            floating_slide_seq: 0,
             droplet_dragging: false,
             droplet_drag_start_y: 0.0,
             droplet_drag_start_ratio: initial_drop_y,
@@ -443,7 +445,47 @@ impl RootShell {
         .detach();
     }
 
-    /// Mở (hoặc hủy đang đóng) ngăn kéo Rail + Sidebar nổi khi đang thu gọn (màn hẹp hoặc desktop đã thu gọn).
+    /// Trượt mượt ngăn kéo Rail + Sidebar nổi (`0.0 <-> 1.0`, 240ms 120Hz `ease_drawer`)
+    /// giúp cả mở và đóng (màn hẹp lẫn Hover mép) đều trượt liền mạch và giọt nước bám khít theo mép.
+    fn start_floating_slide(&mut self, open: bool, cx: &mut Context<Self>) {
+        let target = if open { 1.0f32 } else { 0.0f32 };
+        self.floating_slide_target = target;
+        let from = self.floating_slide_progress;
+        if (from - target).abs() < 0.002 {
+            self.floating_slide_progress = target;
+            return;
+        }
+        self.floating_slide_seq = self.floating_slide_seq.wrapping_add(1);
+        let seq = self.floating_slide_seq;
+        let total_secs = (if open { 0.24f32 } else { 0.21f32 }) * (from - target).abs().clamp(0.35, 1.0);
+        cx.spawn(async move |weak, cx| {
+            let start = std::time::Instant::now();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let t = (start.elapsed().as_secs_f32() / total_secs).clamp(0.0, 1.0);
+                let eased = sidebar_edge::ease_drawer(t);
+                let val = from + (target - from) * eased;
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.floating_slide_seq != seq {
+                            return false;
+                        }
+                        this.floating_slide_progress = if t >= 1.0 { target } else { val };
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Mở ngăn kéo Rail + Sidebar nổi khi đang thu gọn (màn hẹp hoặc desktop đã thu gọn).
     fn open_floating_drawer(&mut self, cx: &mut Context<Self>) {
         let (effective_collapsed, already_open) = {
             let s = self.store.read(cx);
@@ -455,48 +497,93 @@ impl RootShell {
         if !effective_collapsed {
             return;
         }
-        if !already_open || self.floating_drawer_closing {
-            self.floating_drawer_closing = false;
-            self.floating_drawer_anim_gen = self.floating_drawer_anim_gen.wrapping_add(1);
+        if !already_open {
             self.unread_peek_closing = false;
             self.store.update(cx, |s, cx| {
                 s.collapsed_drawer_open = true;
                 s.unread_peek_open = false;
-                s.show_info = if s.compact_layout { false } else { s.show_info };
+                if s.compact_layout {
+                    s.show_info = false;
+                }
                 s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
                 cx.notify();
             });
+            self.start_floating_slide(true, cx);
             cx.notify();
         }
     }
 
-    /// Đóng mượt ngăn kéo Rail + Sidebar nổi (trượt ngược 180ms rồi mới unmount).
+    /// Đóng mượt ngăn kéo Rail + Sidebar nổi (trượt ngược 120Hz về mép trái `x = 0`).
     fn begin_close_floating_drawer(&mut self, cx: &mut Context<Self>) {
-        if !self.store.read(cx).collapsed_drawer_open || self.floating_drawer_closing {
+        let was_open = self.store.read(cx).collapsed_drawer_open;
+        if !was_open {
             return;
         }
-        self.floating_drawer_closing = true;
-        self.floating_drawer_anim_gen = self.floating_drawer_anim_gen.wrapping_add(1);
-        let gen = self.floating_drawer_anim_gen;
+        self.nav_hovered = false;
+        self.droplet_hovered = false;
+        self.store.update(cx, |s, cx| {
+            s.collapsed_drawer_open = false;
+            cx.notify();
+        });
+        self.start_floating_slide(false, cx);
         cx.notify();
-        cx.spawn(async move |weak, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(185))
-                .await;
-            let _ = weak.update(cx, |this, cx| {
-                if this.floating_drawer_closing && this.floating_drawer_anim_gen == gen {
-                    this.floating_drawer_closing = false;
-                    this.store.update(cx, |s, cx| {
-                        if s.collapsed_drawer_open {
-                            s.collapsed_drawer_open = false;
-                            cx.notify();
-                        }
-                    });
-                    cx.notify();
-                }
+    }
+
+    /// Xử lý hoàn tất kéo giọt nước lên/xuống hoặc bấm đóng/mở (idempotent, chạy từ cả `droplet` lẫn lớp capture toàn cửa sổ).
+    fn finish_droplet_drag_or_click(&mut self, cx: &mut Context<Self>) {
+        if !self.droplet_dragging {
+            return;
+        }
+        self.droplet_dragging = false;
+        if self.droplet_drag_moved {
+            let ratio = self.droplet_target_y_ratio.clamp(0.12, 0.88);
+            let updated = system::SystemManager::update_shell_settings(
+                serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
+            );
+            self.store.update(cx, |s, _| {
+                s.shell_settings = updated;
             });
-        })
-        .detach();
+            // Giữ lò xo chạy tiếp ~300ms để tạo độ rung thạch (jelly wobble) mềm rồi tự ngủ
+            self.start_slime_spring(cx);
+        } else {
+            self.droplet_slime_skew = 0.0;
+            self.droplet_slime_skew_vel = 0.0;
+            let (is_narrow, was_collapsed, was_drawer) = {
+                let s = self.store.read(cx);
+                (
+                    s.compact_layout,
+                    s.desktop_sidebar_collapsed,
+                    s.collapsed_drawer_open,
+                )
+            };
+            if !is_narrow && !was_collapsed {
+                self.nav_hovered = false;
+                self.droplet_hovered = false;
+                self.store.update(cx, |s, cx| {
+                    s.set_desktop_sidebar_collapsed(true);
+                    cx.notify();
+                });
+                let updated = system::SystemManager::update_shell_settings(
+                    serde_json::json!({ "sidebar_collapsed": true }),
+                );
+                self.store.update(cx, |s, _| s.shell_settings = updated);
+            } else if was_drawer {
+                self.begin_close_floating_drawer(cx);
+            } else if is_narrow {
+                // Màn hẹp (< 900px): bấm giọt mở ngăn kéo nổi (Rail + Sidebar) đồng nhất với desktop thu gọn
+                self.open_floating_drawer(cx);
+            } else {
+                self.store.update(cx, |s, cx| {
+                    s.set_desktop_sidebar_collapsed(false);
+                    cx.notify();
+                });
+                let updated = system::SystemManager::update_shell_settings(
+                    serde_json::json!({ "sidebar_collapsed": false }),
+                );
+                self.store.update(cx, |s, _| s.shell_settings = updated);
+            }
+        }
+        cx.notify();
     }
 
     fn on_key_down(
@@ -631,7 +718,7 @@ impl RootShell {
             };
             if logged_in {
                 if compact {
-                    if drawer_open && !self.floating_drawer_closing {
+                    if drawer_open {
                         self.begin_close_floating_drawer(cx);
                     } else {
                         self.open_floating_drawer(cx);
@@ -1006,7 +1093,7 @@ impl Render for RootShell {
 
         let (logged_in, me_name, theme_name, primary_color, rail_tab, has_active, show_info,
             compact_sidebar_open, desktop_sidebar_collapsed, collapsed_drawer_open,
-            unread_peek_open, sidebar_drawer_gen, info_drawer_gen, droplet_absorb_gen,
+            unread_peek_open, info_drawer_gen, droplet_absorb_gen,
             total_visible_unread, peek_bubbles, sidebar_reveal_mode, drop_w, drop_h, drop_full,
             drop_color_mode, cfg_drop_y_ratio, bubble_ttl_ms, bubble_timer_bar, sticker_open, toast, toast_error,
             person_card, group_popup_open, create_group_open, invite_group_open,
@@ -1026,7 +1113,6 @@ impl Render for RootShell {
                 s.desktop_sidebar_collapsed,
                 s.collapsed_drawer_open,
                 s.unread_peek_open,
-                s.sidebar_drawer_gen,
                 s.info_drawer_gen,
                 s.droplet_absorb_gen,
                 s.total_visible_unread(),
@@ -1132,7 +1218,6 @@ impl Render for RootShell {
         }
         self.last_show_info = show_info_overlay;
 
-        let sidebar_anim_key = sidebar_drawer_gen;
         let info_anim_key = info_drawer_gen.wrapping_add(self.local_info_anim_gen);
         let composer_el = self.composer.clone().into_any_element();
         let picker_el = if sticker_open {
@@ -1153,6 +1238,10 @@ impl Render for RootShell {
         if effective_collapsed != (self.dock_slide_target < 0.5) {
             self.start_dock_slide(effective_collapsed, cx);
         }
+        let want_floating = effective_collapsed && collapsed_drawer_open;
+        if want_floating != (self.floating_slide_target > 0.5) {
+            self.start_floating_slide(want_floating, cx);
+        }
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
@@ -1171,61 +1260,7 @@ impl Render for RootShell {
                 this.start_slime_spring(cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                if !this.droplet_dragging {
-                    return;
-                }
-                this.droplet_dragging = false;
-                if this.droplet_drag_moved {
-                    let ratio = this.droplet_target_y_ratio.clamp(0.12, 0.88);
-                    let updated = system::SystemManager::update_shell_settings(
-                        serde_json::json!({ "sidebar_droplet_y_ratio": ratio }),
-                    );
-                    this.store.update(cx, |s, _| {
-                        s.shell_settings = updated;
-                    });
-                    // Giữ lò xo chạy tiếp ~300ms để tạo độ rung thạch (jelly wobble) mềm rồi tự ngủ
-                    this.start_slime_spring(cx);
-                } else {
-                    this.droplet_slime_skew = 0.0;
-                    this.droplet_slime_skew_vel = 0.0;
-                    let (is_narrow, was_collapsed, was_drawer) = {
-                        let s = this.store.read(cx);
-                        (
-                            s.compact_layout,
-                            s.desktop_sidebar_collapsed,
-                            s.collapsed_drawer_open,
-                        )
-                    };
-                    if !is_narrow && !was_collapsed {
-                        this.nav_hovered = false;
-                        this.droplet_hovered = false;
-                        this.store.update(cx, |s, cx| {
-                            s.set_desktop_sidebar_collapsed(true);
-                            cx.notify();
-                        });
-                        let updated = system::SystemManager::update_shell_settings(
-                            serde_json::json!({ "sidebar_collapsed": true }),
-                        );
-                        this.store.update(cx, |s, _| s.shell_settings = updated);
-                    } else if was_drawer {
-                        this.nav_hovered = false;
-                        this.droplet_hovered = false;
-                        this.begin_close_floating_drawer(cx);
-                    } else if is_narrow {
-                        // Màn hẹp (< 900px): bấm giọt mở ngăn kéo nổi (Rail + Sidebar) đồng nhất với desktop thu gọn
-                        this.open_floating_drawer(cx);
-                    } else {
-                        this.store.update(cx, |s, cx| {
-                            s.set_desktop_sidebar_collapsed(false);
-                            cx.notify();
-                        });
-                        let updated = system::SystemManager::update_shell_settings(
-                            serde_json::json!({ "sidebar_collapsed": false }),
-                        );
-                        this.store.update(cx, |s, _| s.shell_settings = updated);
-                    }
-                }
-                cx.notify();
+                this.finish_droplet_drag_or_click(cx);
             }))
             .relative()
             .flex()
@@ -1252,8 +1287,12 @@ impl Render for RootShell {
         let eff_vw = if vw > 100.0 { vw } else { self.last_viewport.0 };
         let sb_w = sidebar::compute_sidebar_width(is_compact, eff_vw);
         let nav_panel_w = 64.0 + sb_w;
-        let show_floating_nav = effective_collapsed && collapsed_drawer_open;
-        let nav_visually_open = !effective_collapsed || show_floating_nav;
+        let dock_p = self.dock_slide_progress.clamp(0.0, 1.0);
+        let float_p = self.floating_slide_progress.clamp(0.0, 1.0);
+        let show_floating_nav = float_p > 0.002;
+        let nav_open_p = dock_p.max(float_p);
+        let nav_sliding = (dock_p > 0.002 && dock_p < 0.998) || (float_p > 0.002 && float_p < 0.998);
+        let nav_visually_open = (!effective_collapsed && dock_p > 0.5) || (effective_collapsed && float_p > 0.5);
 
         let mut body = div()
             .relative()
@@ -1264,8 +1303,6 @@ impl Render for RootShell {
             .min_w(px(0.0))
             .overflow_hidden();
 
-        let dock_p = self.dock_slide_progress.clamp(0.0, 1.0);
-        let dock_sliding = dock_p > 0.002 && dock_p < 0.998;
         if dock_p > 0.002 {
             let nav_w = nav_panel_w * dock_p;
             let shift_x = -nav_panel_w * (1.0 - dock_p);
@@ -1414,25 +1451,17 @@ impl Render for RootShell {
             );
             let drop_center_y =
                 sidebar_edge::droplet_center_y(self.droplet_y_ratio, geom.height, stage_h_f32);
-            let drop_left = if show_floating_nav {
-                nav_panel_w
-            } else {
-                nav_panel_w * dock_p
-            };
+            let drop_left = nav_panel_w * nav_open_p;
             let is_hover_mode = sidebar_reveal_mode == "hover";
             let use_primary_dye = drop_color_mode == "primary";
 
-            // 1) Ngăn kéo Rail + Sidebar nổi khi đang thu gọn (Hover mép hoặc Click ở màn hẹp)
-            if !collapsed_drawer_open && self.floating_drawer_closing {
-                self.floating_drawer_closing = false;
-            }
+            // 1) Ngăn kéo Rail + Sidebar nổi trượt 120Hz liên tục (cả mở lẫn đóng ở màn hẹp & Hover mép)
             if !unread_peek_open && self.unread_peek_closing {
                 self.unread_peek_closing = false;
             }
             if show_floating_nav {
-                let drawer_closing = self.floating_drawer_closing;
-                let drawer_anim_key = sidebar_anim_key.wrapping_add(self.floating_drawer_anim_gen);
-                let scrim = div()
+                let float_shift_x = -nav_panel_w * (1.0 - float_p);
+                let mut scrim = div()
                     .id("desktop-collapsed-scrim")
                     .absolute()
                     .top_0()
@@ -1440,42 +1469,27 @@ impl Render for RootShell {
                     .left_0()
                     .right_0()
                     .bg(scrim_col)
-                    .occlude()
-                    .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.begin_close_floating_drawer(cx);
-                        }),
-                    )
-                    .with_animation(
-                        (
-                            if drawer_closing {
-                                "desktop-collapsed-scrim-out"
-                            } else {
-                                "desktop-collapsed-scrim-in"
-                            },
-                            drawer_anim_key,
-                        ),
-                        Animation::new(Duration::from_millis(if drawer_closing {
-                            175
-                        } else {
-                            185
-                        }))
-                        .with_easing(ease_out_quint()),
-                        move |el, delta| {
-                            let p = if drawer_closing { 1.0 - delta } else { delta };
-                            el.opacity(p)
-                        },
-                    );
+                    .opacity(float_p);
+                if want_floating {
+                    scrim = scrim
+                        .occlude()
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.begin_close_floating_drawer(cx);
+                            }),
+                        );
+                }
 
                 let drawer = div()
                     .id("desktop-floating-nav-drawer")
                     .absolute()
                     .top_0()
                     .bottom_0()
-                    .left_0()
+                    .left(px(float_shift_x))
+                    .w(px(nav_panel_w))
                     .h_full()
                     .flex()
                     .flex_row()
@@ -1486,10 +1500,7 @@ impl Render for RootShell {
                         this.nav_hovered = *hovered;
                         if *hovered {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
-                            if this.floating_drawer_closing {
-                                this.open_floating_drawer(cx);
-                            }
-                        } else if is_hover_mode {
+                        } else if is_hover_mode && this.store.read(cx).collapsed_drawer_open {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                             let seq = this.hover_edge_seq;
                             cx.spawn(async move |weak, cx| {
@@ -1511,35 +1522,14 @@ impl Render for RootShell {
                         cx.notify();
                     }))
                     .shadow(vec![BoxShadow {
-                        color: theme::hexa(0x000000, if pal.is_dark { 0.54 } else { 0.18 }),
+                        color: theme::hexa(0x000000, if pal.is_dark { 0.54 * float_p } else { 0.18 * float_p }),
                         offset: point(px(10.0), px(0.0)),
                         blur_radius: px(28.0),
                         spread_radius: px(0.0),
                         inset: false,
                     }])
                     .child(rail::render_rail(&self.store, window, cx))
-                    .child(self.sidebar.clone())
-                    .with_animation(
-                        (
-                            if drawer_closing {
-                                "desktop-floating-nav-out"
-                            } else {
-                                "desktop-floating-nav-in"
-                            },
-                            drawer_anim_key,
-                        ),
-                        Animation::new(Duration::from_millis(if drawer_closing {
-                            180
-                        } else {
-                            210
-                        }))
-                        .with_easing(ease_out_quint()),
-                        move |el, delta| {
-                            let p = if drawer_closing { 1.0 - delta } else { delta };
-                            el.opacity(if drawer_closing { p } else { 0.32 + 0.68 * p })
-                                .ml(px(-(1.0 - p) * 36.0))
-                        },
-                    );
+                    .child(self.sidebar.clone());
 
                 body = body.child(scrim).child(drawer);
             }
@@ -1653,13 +1643,13 @@ impl Render for RootShell {
                 }
             }
 
-            // 3) Tay nắm giọt nước đàn hồi (luôn hiện khi thu gọn hoặc đang trượt; khi mở chỉ mọc `<` lúc hover sidebar/giọt)
-            let sprouted = (!nav_visually_open
-                || dock_sliding
+            // 3) Tay nắm giọt nước đàn hồi (bám liền mép phải sidebar khi mở/trượt, cho phép giữ kéo lên xuống ở mọi trạng thái)
+            let sprouted = !nav_visually_open
+                || nav_sliding
+                || want_floating
                 || self.nav_hovered
                 || self.droplet_hovered
-                || self.droplet_dragging)
-                && !(show_floating_nav && self.floating_drawer_closing);
+                || self.droplet_dragging;
             if sprouted && !self.was_droplet_sprouted {
                 self.droplet_anim_mode = 0;
                 self.droplet_anim_gen = self.droplet_anim_gen.wrapping_add(1);
@@ -1677,6 +1667,7 @@ impl Render for RootShell {
             self.was_droplet_sprouted = sprouted;
 
             let view_down = cx.entity().clone();
+            let view_up = cx.entity().clone();
             let view_hover = cx.entity().clone();
             let droplet_el = sidebar_edge::render_slime_droplet(
                 geom,
@@ -1706,6 +1697,11 @@ impl Render for RootShell {
                         cx.notify();
                     });
                 },
+                move |_, _, cx| {
+                    view_up.update(cx, |this, cx| {
+                        this.finish_droplet_drag_or_click(cx);
+                    });
+                },
                 move |hovered, _, cx| {
                     view_hover.update(cx, |this, cx| {
                         let entering_hover = *hovered && !this.droplet_hovered;
@@ -1733,8 +1729,6 @@ impl Render for RootShell {
                                 } else if total_visible_unread > 0 {
                                     this.open_unread_peek(cx);
                                 }
-                            } else if show_floating_nav && this.floating_drawer_closing {
-                                this.open_floating_drawer(cx);
                             }
                         } else {
                             cx.spawn(async move |weak, cx| {
@@ -1766,6 +1760,38 @@ impl Render for RootShell {
                 },
             );
             body = body.child(droplet_el);
+
+            // 4) Lớp bắt chuột toàn khung `body` trong lúc đang giữ/kéo giọt nước
+            //    để không bị `.occlude()` của scrim / drawer / sidebar / chat chặn `mouse_move` hay `mouse_up`.
+            if self.droplet_dragging {
+                let drag_capture = div()
+                    .id("droplet-drag-capture")
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(gpui::CursorStyle::ClosedHand)
+                    .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, _, cx| {
+                        if !this.droplet_dragging {
+                            return;
+                        }
+                        let y = f32::from(ev.position.y);
+                        let dy = y - this.droplet_drag_start_y;
+                        if dy.abs() >= 5.0 {
+                            this.droplet_drag_moved = true;
+                        }
+                        this.droplet_target_y_ratio = (this.droplet_drag_start_ratio
+                            + dy / this.last_stage_h)
+                            .clamp(0.12, 0.88);
+                        this.start_slime_spring(cx);
+                    }))
+                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.finish_droplet_drag_or_click(cx);
+                    }))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                        this.finish_droplet_drag_or_click(cx);
+                    }));
+                body = body.child(drag_capture);
+            }
         }
 
         root = root.child(body);
