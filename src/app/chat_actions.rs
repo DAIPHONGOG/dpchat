@@ -1187,6 +1187,7 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.poll_modal_open = false;
         s.reminder_modal_open = false;
         s.todo_modal_open = false;
+        s.send_card_open = false;
         s.select_mode = false;
         s.selected_msgs.clear();
         s.forward_batch = None;
@@ -2432,6 +2433,8 @@ pub fn send_pending_with_caption(
 
     let sess_gen = store.read(cx).session_gen;
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<(Result<(), String>, bool)>();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel_flag.clone();
     let tid_bg = tid.clone();
     let caption_bg = caption.clone();
     let _worker = spawn_bg(async move {
@@ -2464,6 +2467,9 @@ pub fn send_pending_with_caption(
         // Album ảnh phải gửi tuần tự để giữ đúng thứ tự `idInGroup`; tệp thường gửi song song tối đa 3 luồng.
         if groupable_total > 1 || jobs.len() <= 1 {
             for (path, cap, pg, cap_attached) in jobs {
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let res = api::send_file_with_options(&tid_bg, &path, &cap, pg.as_ref()).await;
                 let _ = done_tx.send((res, cap_attached));
             }
@@ -2474,14 +2480,20 @@ pub fn send_pending_with_caption(
                 let sem = sem.clone();
                 let tid_i = tid_bg.clone();
                 let tx_i = done_tx.clone();
+                let cancel_i = cancel_bg.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await;
+                    if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     let res = api::send_file_with_options(&tid_i, &path, &cap, pg.as_ref()).await;
                     let _ = tx_i.send((res, cap_attached));
                 }));
             }
             for h in handles {
-                let _ = h.await;
+                if let Err(e) = h.await {
+                    let _ = done_tx.send((Err(format!("lỗi tác vụ gửi tệp: {e}")), false));
+                }
             }
         }
     });
@@ -2489,30 +2501,63 @@ pub fn send_pending_with_caption(
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut sent = 0usize;
         let mut caption_attached = false;
-        while let Some((res, cap_attached)) = done_rx.recv().await {
-            if cap_attached {
-                caption_attached = true;
+        while let Some(first) = done_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = done_rx.try_recv() {
+                batch.push(more);
             }
             let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
             if !still_valid {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            match res {
-                Ok(()) => {
-                    sent += 1;
-                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+            let mut batch_ok = false;
+            for (res, cap_attached) in batch {
+                match res {
+                    Ok(()) => {
+                        if cap_attached {
+                            caption_attached = true;
+                        }
+                        sent += 1;
+                        batch_ok = true;
+                    }
+                    Err(err) => {
+                        store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                    }
                 }
-                Err(err) => {
-                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
-                }
+            }
+            if batch_ok {
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
             }
         }
         let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
         if !still_valid {
+            cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         if !caption.is_empty() && !caption_attached {
-            cx.update(|cx| send_text_payload(store.clone(), caption, None, cx));
+            // Gửi caption vào đúng `tid` ban đầu, tuyệt đối không đọc `s.active` nếu người dùng đã chuyển hội thoại.
+            let text = emoji_shortcode::to_zalo_wire_emoticons(
+                &emoji_shortcode::convert_all_shortcodes(caption.trim()),
+            );
+            if !text.is_empty() {
+                let tid_cap = tid.clone();
+                let res = spawn_bg(async move {
+                    api::send_text(&tid_cap, &text).await
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+                if let Err(err) = res {
+                    store.update(cx, |s, cx| {
+                        if s.logged_in && s.session_gen == sess_gen {
+                            s.show_toast(err, true, cx);
+                        }
+                    });
+                } else {
+                    sent += 1;
+                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                }
+            }
         }
         if sent > 0 {
             load_threads_async(store, cx).await;
@@ -2792,17 +2837,29 @@ pub fn send_text_payload(
 }
 
 pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
-    if store.read(cx).is_active_group_send_locked() {
+    let (sess_gen, tid_opt, lang) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return;
+        }
+        (s.session_gen, s.active.clone(), s.lang())
+    };
+    let Some(tid) = tid_opt else {
         return;
-    }
-    let lang = store.read(cx).lang();
+    };
     let title = i18n::t(lang, "Chọn tệp để gửi", "Choose files to send").to_string();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut paths = spawn_bg(async move { pick_files_native(&title, false, true).await })
             .await
             .unwrap_or_default();
         paths.truncate(50);
-        if !paths.is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        let still_valid = store.read_with(cx, |s, _| {
+            s.logged_in && s.session_gen == sess_gen && s.active.as_deref() == Some(tid.as_str())
+        });
+        if still_valid {
             cx.update(|cx| send_files_now(store, paths, cx));
         }
     })
@@ -2812,6 +2869,7 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
 /// Chọn một thư mục, nén ở nền rồi gửi đúng chuẩn tin nhắn thư mục Zalo PC (`fType = 2`, `fdata`),
 /// đồng thời nhớ đường dẫn thư mục gốc trên máy để bấm mở trực tiếp không cần giải nén lại.
 pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
+    static FOLDER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let (sess_gen, tid_opt) = {
         let s = store.read(cx);
         if !s.logged_in || s.is_active_group_send_locked() {
@@ -2832,12 +2890,19 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         let Some(dir) = picked else {
             return;
         };
+        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            return;
+        }
         let folder_label = Path::new(&dir)
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         cx.update(|cx| {
             store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
                 let msg = if s.lang().is_en() {
                     format!("Preparing folder {folder_label}…")
                 } else {
@@ -2848,10 +2913,11 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         });
         let out_root = api::paste_dir();
         let dir_for_zip = dir.clone();
+        let seq = FOLDER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let zipped = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
                 crate::app::folder_zip::cleanup_stale(&out_root, Duration::from_secs(24 * 3600));
-                let out_dir = out_root.join(format!("folder-{}", now_ms()));
+                let out_dir = out_root.join(format!("folder-{}-{seq}", now_ms()));
                 crate::app::folder_zip::zip_folder(Path::new(&dir_for_zip), &out_dir)
             })
             .await
@@ -2864,14 +2930,29 @@ pub fn pick_folder_and_send(store: Entity<AppStore>, cx: &mut App) {
         let zipped = match zipped {
             Ok(z) => z,
             Err(e) => {
-                store.update(cx, |s, cx| s.show_toast(e, true, cx));
+                store.update(cx, |s, cx| {
+                    if s.logged_in && s.session_gen == sess_gen {
+                        s.show_toast(e, true, cx);
+                    }
+                });
                 return;
             }
         };
 
+        let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
+        // Bắt buộc kiểm tra lại phiên đăng nhập TRƯỚC KHI gửi mạng để không bao giờ gửi nhầm tài khoản.
+        let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
+        if !still_valid {
+            if let Some(parent) = zip_parent {
+                drop(spawn_bg(async move {
+                    let _ = tokio::fs::remove_dir_all(parent).await;
+                }));
+            }
+            return;
+        }
+
         let tid_bg = tid.clone();
         let zip_path_str = zipped.zip_path.to_string_lossy().into_owned();
-        let zip_parent = zipped.zip_path.parent().map(Path::to_path_buf);
         let meta = api::FolderSendMeta {
             total_files: zipped.total_files,
             image_count: zipped.image_count,
@@ -2965,7 +3046,8 @@ pub fn send_contact_card_now(
             true
         });
         if valid && sent {
-            reload_chat_async(store, tid, cx).await;
+            reload_chat_async(store.clone(), tid, cx).await;
+            load_threads_async(store, cx).await;
         }
     })
     .detach();
@@ -3083,6 +3165,8 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
     };
 
     let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Result<(), String>>();
+    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel_bg = cancel_flag.clone();
     let tid_bg = tid.clone();
     let _worker = spawn_bg(async move {
         let mut jobs: Vec<(String, Option<api::PhotoGroupMeta>)> = Vec::with_capacity(paths.len());
@@ -3104,6 +3188,9 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
         // Tệp thường không thuộc album ảnh chạy song song tối đa 3 luồng để gửi nhiều tệp nhẹ gần như tức thì.
         if groupable_total > 1 || jobs.len() <= 1 {
             for (path, pg) in jobs {
+                if cancel_bg.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let res = api::send_file_with_options(&tid_bg, &path, "", pg.as_ref()).await;
                 let _ = done_tx.send(res);
             }
@@ -3114,43 +3201,66 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
                 let sem = sem.clone();
                 let tid_i = tid_bg.clone();
                 let tx_i = done_tx.clone();
+                let cancel_i = cancel_bg.clone();
                 handles.push(tokio::spawn(async move {
                     let _permit = sem.acquire_owned().await;
+                    if cancel_i.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
                     let res = api::send_file_with_options(&tid_i, &path, "", pg.as_ref()).await;
                     let _ = tx_i.send(res);
                 }));
             }
             for h in handles {
-                let _ = h.await;
+                if let Err(e) = h.await {
+                    let _ = done_tx.send(Err(format!("lỗi tác vụ gửi tệp: {e}")));
+                }
             }
         }
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut sent = 0usize;
-        while let Some(res) = done_rx.recv().await {
+        let mut failed = 0usize;
+        let mut last_err = String::new();
+        while let Some(first) = done_rx.recv().await {
+            let mut batch = vec![first];
+            while let Ok(more) = done_rx.try_recv() {
+                batch.push(more);
+            }
             let still_valid = store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen);
             if !still_valid {
+                cancel_flag.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
-            match res {
-                Ok(()) => {
-                    sent += 1;
-                    reload_chat_async(store.clone(), tid.clone(), cx).await;
-                    if total > 1 && sent < total {
-                        store.update(cx, |s, cx| {
-                            let msg = if s.lang().is_en() {
-                                format!("Sending files ({sent}/{total})…")
-                            } else {
-                                format!("Đang gửi tệp ({sent}/{total})…")
-                            };
-                            s.show_toast(msg, false, cx);
-                        });
+            let mut batch_ok = false;
+            for res in batch {
+                match res {
+                    Ok(()) => {
+                        sent += 1;
+                        batch_ok = true;
+                    }
+                    Err(err) => {
+                        failed += 1;
+                        last_err = err;
                     }
                 }
-                Err(err) => {
-                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+            }
+            if batch_ok {
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
+                if total > 1 && sent + failed < total {
+                    store.update(cx, |s, cx| {
+                        let msg = if s.lang().is_en() {
+                            format!("Sending files ({sent}/{total})…")
+                        } else {
+                            format!("Đang gửi tệp ({sent}/{total})…")
+                        };
+                        s.show_toast(msg, false, cx);
+                    });
                 }
+            } else if !last_err.is_empty() {
+                let err_msg = last_err.clone();
+                store.update(cx, |s, cx| s.show_toast(err_msg, true, cx));
             }
         }
 
@@ -3158,8 +3268,17 @@ pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App)
             if !s.logged_in || s.session_gen != sess_gen {
                 return false;
             }
-            if sent > 0 {
-                let lang = s.lang();
+            let lang = s.lang();
+            if failed > 0 {
+                let msg = if sent == 0 {
+                    last_err
+                } else if lang.is_en() {
+                    format!("Sent {sent}/{total} files ({failed} failed): {last_err}")
+                } else {
+                    format!("Đã gửi {sent}/{total} tệp ({failed} lỗi): {last_err}")
+                };
+                s.show_toast(msg, true, cx);
+            } else if sent > 0 {
                 let msg = if sent == 1 && total == 1 {
                     i18n::t(lang, "Đã gửi tệp", "File sent").to_string()
                 } else if lang.is_en() {
@@ -6658,20 +6777,16 @@ pub fn open_or_download_folder(
     known_local: String,
     cx: &mut App,
 ) {
+    static DL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let known = known_local.trim().to_string();
-    if !known.is_empty() && Path::new(&known).is_dir() {
-        if !url.trim().is_empty() {
-            store.update(cx, |s, cx| {
-                s.saved_files.insert(url.trim().to_string(), known.clone());
-                cx.notify();
-            });
-        }
-        open_local(&known);
-        return;
-    }
-
     let url = url.trim().to_string();
-    if url.is_empty() {
+    let existing_cached = if !url.is_empty() {
+        store.read(cx).saved_files.get(&url).cloned().unwrap_or_default()
+    } else {
+        String::new()
+    };
+
+    if url.is_empty() && known.is_empty() {
         store.update(cx, |s, cx| {
             let msg = i18n::t(
                 s.lang(),
@@ -6683,18 +6798,13 @@ pub fn open_or_download_folder(
         return;
     }
 
-    if let Some(existing) = store.read(cx).saved_files.get(&url).cloned() {
-        if !existing.is_empty() && Path::new(&existing).is_dir() {
-            open_local(&existing);
-            return;
-        }
-    }
-
     let (started, sess_gen, active_tid) = store.update(cx, |s, cx| {
-        if !s.logged_in || s.downloading_files.contains(&url) {
+        if !s.logged_in || (!url.is_empty() && s.downloading_files.contains(&url)) {
             return (false, 0, String::new());
         }
-        s.downloading_files.insert(url.clone());
+        if !url.is_empty() {
+            s.downloading_files.insert(url.clone());
+        }
         let tid = s.active.clone().unwrap_or_default();
         cx.notify();
         (true, s.session_gen, tid)
@@ -6709,22 +6819,48 @@ pub fn open_or_download_folder(
         name.trim().to_string()
     };
     let folder_display = crate::app::folder_zip::safe_folder_display_name(&name_clean);
-    let download_root = crate::system::window_state::effective_download_dir();
+    let seq = DL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let url_bg = url.clone();
         let name_bg = name_clean.clone();
         let folder_bg = folder_display.clone();
         let tid_bg = active_tid.clone();
+        let known_bg = known.clone();
+        let existing_bg = existing_cached.clone();
         let res = spawn_bg(async move {
-            // 1) Kiểm tra thư mục gốc / thư mục đã giải nén lưu trong `local_files`.
+            // 1) Kiểm tra đường dẫn sẵn có trên máy ở luồng blocking (tuyệt đối không chặn UI).
+            let local_hit = tokio::task::spawn_blocking(move || {
+                if !known_bg.is_empty() && Path::new(&known_bg).is_dir() {
+                    return Some(known_bg);
+                }
+                if !existing_bg.is_empty() && Path::new(&existing_bg).is_dir() {
+                    return Some(existing_bg);
+                }
+                None
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(local) = local_hit {
+                return Ok((local, true));
+            }
+            if url_bg.is_empty() {
+                return Err("Thư mục cục bộ không còn tồn tại".to_string());
+            }
             if let Some(local) = api::lookup_saved_file(&name_bg, &url_bg).await {
-                if !local.is_empty() && Path::new(&local).is_dir() {
+                let local_chk = local.clone();
+                let is_dir = tokio::task::spawn_blocking(move || {
+                    !local_chk.is_empty() && Path::new(&local_chk).is_dir()
+                })
+                .await
+                .unwrap_or(false);
+                if is_dir {
                     return Ok((local, true));
                 }
             }
             // 2) Tải file `.zip` tạm về `paste/folder-dl-*`, giải nén vào thư mục tải xuống, rồi xoá zip tạm.
-            let tmp_dir = api::paste_dir().join(format!("folder-dl-{}", now_ms()));
+            let tmp_dir = api::paste_dir().join(format!("folder-dl-{}-{seq}", now_ms()));
             let _ = tokio::fs::create_dir_all(&tmp_dir).await;
             let zip_tmp = tmp_dir.join(format!("{folder_bg}.zip"));
             let dl_res = api::export_media_to_path(&tid_bg, &url_bg, &zip_tmp).await;
@@ -6737,12 +6873,12 @@ pub fn open_or_download_folder(
                 .map(|m| m.len())
                 .unwrap_or(0);
             let zip_for_extract = zip_tmp.clone();
-            let root_for_extract = download_root.clone();
             let folder_for_extract = folder_bg.clone();
             let extracted = tokio::task::spawn_blocking(move || {
+                let download_root = crate::system::window_state::effective_download_dir();
                 crate::app::folder_zip::extract_folder_zip(
                     &zip_for_extract,
-                    &root_for_extract,
+                    &download_root,
                     &folder_for_extract,
                 )
             })
@@ -6752,20 +6888,28 @@ pub fn open_or_download_folder(
             let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
             let dir_path = extracted?;
-            api::register_local_folder(&tid_bg, &url_bg, &folder_bg, &dir_path, zip_size);
+            let dir_for_reg = dir_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                api::register_local_folder(&tid_bg, &url_bg, &folder_bg, &dir_for_reg, zip_size);
+            })
+            .await;
             Ok::<_, String>((dir_path.to_string_lossy().into_owned(), false))
         })
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
 
         store.update(cx, |s, cx| {
-            s.downloading_files.remove(&url);
+            if !url.is_empty() {
+                s.downloading_files.remove(&url);
+            }
             if !s.logged_in || s.session_gen != sess_gen {
                 return;
             }
             match res {
                 Ok((dir_path, from_cache)) => {
-                    s.saved_files.insert(url, dir_path.clone());
+                    if !url.is_empty() {
+                        s.saved_files.insert(url, dir_path.clone());
+                    }
                     open_local(&dir_path);
                     if !from_cache {
                         let prefix = i18n::t(s.lang(), "Đã giải nén thư mục", "Extracted folder");

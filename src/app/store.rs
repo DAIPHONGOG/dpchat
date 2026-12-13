@@ -212,6 +212,8 @@ pub struct AppStore {
     pub unread_peek_open: bool,
     pub collapsed_peek_bubbles: Vec<CollapsedPeekBubble>,
     pub peek_hover_paused: bool,
+    pub peek_hovered_tid: Option<String>,
+    pub peek_timer_running: bool,
     pub peek_bubble_seq: u64,
     pub droplet_absorb_gen: u64,
 
@@ -461,6 +463,8 @@ impl AppStore {
             unread_peek_open: false,
             collapsed_peek_bubbles: Vec::new(),
             peek_hover_paused: false,
+            peek_hovered_tid: None,
+            peek_timer_running: false,
             peek_bubble_seq: 0,
             droplet_absorb_gen: 0,
             contacts_tab: 0,
@@ -516,6 +520,7 @@ impl AppStore {
         if !collapsed {
             self.collapsed_peek_bubbles.clear();
             self.peek_hover_paused = false;
+            self.peek_hovered_tid = None;
         }
         self.sidebar_drawer_gen = self.sidebar_drawer_gen.wrapping_add(1);
     }
@@ -542,6 +547,7 @@ impl AppStore {
             .position(|b| b.thread_id == thread_id)
         {
             let mut item = self.collapsed_peek_bubbles.remove(pos);
+            let was_exiting = item.exiting;
             item.name = name;
             if !avatar.is_empty() {
                 item.avatar = avatar;
@@ -551,7 +557,8 @@ impl AppStore {
             item.slot_from = pos;
             item.slot_to = 0;
             item.anim_gen = gen;
-            item.entering = false;
+            item.timer_gen = gen;
+            item.entering = was_exiting && pos == 0;
             item.promoted = pos > 0;
             item.exiting = false;
             item.expires_at = expires_at;
@@ -588,6 +595,7 @@ impl AppStore {
                     slot_from: 0,
                     slot_to: 0,
                     anim_gen: gen,
+                    timer_gen: gen,
                     entering: true,
                     promoted: false,
                     exiting: false,
@@ -595,11 +603,34 @@ impl AppStore {
                 },
             );
             if self.collapsed_peek_bubbles.len() > MAX_PEEK_BUBBLES {
+                let evicted: Vec<String> = self.collapsed_peek_bubbles[MAX_PEEK_BUBBLES..]
+                    .iter()
+                    .map(|b| b.thread_id.clone())
+                    .collect();
                 self.collapsed_peek_bubbles.truncate(MAX_PEEK_BUBBLES);
+                if self
+                    .peek_hovered_tid
+                    .as_deref()
+                    .is_some_and(|h| evicted.iter().any(|e| e == h))
+                {
+                    self.peek_hovered_tid = None;
+                    self.peek_hover_paused = false;
+                }
                 self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
             }
         }
         gen
+    }
+
+    /// Cập nhật trạng thái chuột đang rê lên bubble nào (tự giải phóng nếu bubble đó bị gỡ).
+    pub fn set_peek_bubble_hover(&mut self, thread_id: &str, hovered: bool) {
+        if hovered {
+            self.peek_hovered_tid = Some(thread_id.to_string());
+            self.peek_hover_paused = true;
+        } else if self.peek_hovered_tid.as_deref() == Some(thread_id) {
+            self.peek_hovered_tid = None;
+            self.peek_hover_paused = false;
+        }
     }
 
     /// Gỡ một bubble khỏi stack (khi người dùng mở hội thoại hoặc hết giờ thu về giọt nước).
@@ -612,6 +643,12 @@ impl AppStore {
             return false;
         };
         self.collapsed_peek_bubbles.remove(pos);
+        if self.peek_hovered_tid.as_deref() == Some(thread_id)
+            || self.collapsed_peek_bubbles.is_empty()
+        {
+            self.peek_hovered_tid = None;
+            self.peek_hover_paused = false;
+        }
         self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
         let gen = self.peek_bubble_seq;
         for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
@@ -628,26 +665,50 @@ impl AppStore {
         true
     }
 
-    /// Đánh dấu một bubble đang chạy hiệu ứng trượt thu gọn về giọt nước (trước khi gỡ hẳn).
-    pub fn mark_peek_bubble_exiting(&mut self, thread_id: &str) -> bool {
+    /// Gỡ bubble chỉ khi vẫn đang `exiting` đúng thế hệ `expected_gen` (chống timer cũ xoá nhầm bubble vừa nhận tin mới).
+    pub fn dismiss_exiting_peek_bubble(
+        &mut self,
+        thread_id: &str,
+        expected_gen: u64,
+        absorbed: bool,
+    ) -> bool {
+        let still_matches = self.collapsed_peek_bubbles.iter().any(|b| {
+            b.thread_id == thread_id && b.exiting && b.anim_gen == expected_gen
+        });
+        if !still_matches {
+            return false;
+        }
+        self.dismiss_peek_bubble(thread_id, absorbed)
+    }
+
+    /// Đánh dấu một bubble đang chạy hiệu ứng trượt thu gọn về giọt nước (trả về `Some(anim_gen)` để khớp khi gỡ).
+    pub fn mark_peek_bubble_exiting(&mut self, thread_id: &str) -> Option<u64> {
         if let Some(b) = self
             .collapsed_peek_bubbles
             .iter_mut()
             .find(|b| b.thread_id == thread_id && !b.exiting)
         {
             self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+            let gen = self.peek_bubble_seq;
             b.exiting = true;
             b.entering = false;
             b.promoted = false;
             b.slot_from = b.slot_to;
-            b.anim_gen = self.peek_bubble_seq;
-            return true;
+            b.anim_gen = gen;
+            if self.peek_hovered_tid.as_deref() == Some(thread_id) {
+                self.peek_hovered_tid = None;
+                self.peek_hover_paused = false;
+            }
+            return Some(gen);
         }
-        false
+        None
     }
 
-    /// Đánh dấu mọi bubble đã hết hạn chuyển sang trạng thái trượt thu gọn (trả về danh sách `tid` vừa đánh dấu).
-    pub fn mark_due_peek_bubbles_exiting(&mut self, now: std::time::Instant) -> Vec<String> {
+    /// Đánh dấu mọi bubble đã hết hạn chuyển sang trạng thái trượt thu gọn (trả về `(tid, anim_gen)`).
+    pub fn mark_due_peek_bubbles_exiting(
+        &mut self,
+        now: std::time::Instant,
+    ) -> Vec<(String, u64)> {
         if self.peek_hover_paused || self.collapsed_peek_bubbles.is_empty() {
             return Vec::new();
         }
@@ -659,8 +720,8 @@ impl AppStore {
             .collect();
         let mut marked = Vec::new();
         for tid in due {
-            if self.mark_peek_bubble_exiting(&tid) {
-                marked.push(tid);
+            if let Some(gen) = self.mark_peek_bubble_exiting(&tid) {
+                marked.push((tid, gen));
             }
         }
         marked
@@ -868,6 +929,12 @@ impl AppStore {
         self.thread_mute_sub = false;
         self.side_ctx = None;
         self.side_filter_open = false;
+        self.collapsed_drawer_open = false;
+        self.unread_peek_open = false;
+        self.collapsed_peek_bubbles.clear();
+        self.peek_hover_paused = false;
+        self.peek_hovered_tid = None;
+        self.peek_timer_running = false;
         self.at_bottom = true;
         self.unread_below = 0;
         self.uploads.clear();
@@ -1243,6 +1310,7 @@ impl AppStore {
 
     pub fn close_overlay_modals(&mut self) {
         self.close_popovers();
+        self.unread_peek_open = false;
         self.sticker_open = false;
         self.lightbox = None;
         self.forward_for = None;
@@ -1581,5 +1649,78 @@ mod draft_tests {
         });
         s.set_group_info(gi);
         assert!(!s.is_active_group_send_locked());
+    }
+
+    #[test]
+    fn peek_bubble_lifecycle_handles_promote_revive_hover_and_gen_guard() {
+        let mut s = AppStore::new();
+        s.desktop_sidebar_collapsed = true;
+        s.shell_settings.sidebar_bubble_ttl_ms = 3000;
+
+        // Đẩy 4 hội thoại khác nhau -> giữ đúng 4 bubble theo thứ tự mới nhất trước.
+        for i in 1..=4 {
+            assert!(
+                s.push_or_promote_peek_bubble(
+                    format!("t{i}"),
+                    format!("User {i}"),
+                    String::new(),
+                    format!("msg {i}"),
+                    1,
+                ) > 0
+            );
+        }
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+        assert_eq!(s.collapsed_peek_bubbles[0].thread_id, "t4");
+
+        // Đánh dấu t4 đang exiting -> trả về anim_gen mới; tin mới tới phải hồi sinh với entering=true.
+        let gen_before = s.collapsed_peek_bubbles[0].anim_gen;
+        let exiting_gen = s.mark_peek_bubble_exiting("t4").expect("mark exiting");
+        assert!(exiting_gen > gen_before);
+        assert!(s.collapsed_peek_bubbles[0].exiting);
+
+        let revived_gen = s.push_or_promote_peek_bubble(
+            "t4".into(),
+            "User 4".into(),
+            String::new(),
+            "revived".into(),
+            2,
+        );
+        assert!(revived_gen > exiting_gen);
+        assert!(!s.collapsed_peek_bubbles[0].exiting);
+        assert!(s.collapsed_peek_bubbles[0].entering);
+        assert_eq!(s.collapsed_peek_bubbles[0].anim_gen, revived_gen);
+
+        // Dismiss với generation cũ (từ timer cũ) phải bị từ chối.
+        assert!(!s.dismiss_exiting_peek_bubble("t4", exiting_gen, true));
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+
+        // Hover bubble cuối (t1) và đẩy t5 -> t1 bị đẩy khỏi stack phải tự giải phóng peek_hover_paused (không kẹt timer).
+        s.set_peek_bubble_hover("t1", true);
+        assert!(s.peek_hover_paused);
+        let _ = s.push_or_promote_peek_bubble(
+            "t5".into(),
+            "User 5".into(),
+            String::new(),
+            "msg 5".into(),
+            1,
+        );
+        assert_eq!(s.collapsed_peek_bubbles.len(), 4);
+        assert!(!s.collapsed_peek_bubbles.iter().any(|b| b.thread_id == "t1"));
+        assert!(s.peek_hovered_tid.is_none());
+        assert!(!s.peek_hover_paused);
+        assert_eq!(s.droplet_absorb_gen, 1);
+
+        // Dismiss đúng generation khi đang exiting -> gỡ thành công và tăng droplet_absorb_gen.
+        let t5_exit_gen = s.mark_peek_bubble_exiting("t5").expect("mark t5 exiting");
+        assert!(s.dismiss_exiting_peek_bubble("t5", t5_exit_gen, true));
+        assert_eq!(s.collapsed_peek_bubbles.len(), 3);
+        assert_eq!(s.droplet_absorb_gen, 2);
+
+        // reset_account_session_state phải xoá sạch trạng thái peek.
+        s.reset_account_session_state();
+        assert!(s.collapsed_peek_bubbles.is_empty());
+        assert!(s.peek_hovered_tid.is_none());
+        assert!(!s.peek_timer_running);
+        assert!(!s.unread_peek_open);
     }
 }

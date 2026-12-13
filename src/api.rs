@@ -3447,10 +3447,14 @@ pub async fn send_contact_card(
     contact_uid: &str,
     phone: Option<&str>,
 ) -> Result<(), String> {
-    core()
+    let res = core()
         .send_contact_card(thread_id, contact_uid, phone)
         .await
-        .map(|_| ())
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(thread_id);
+    }
+    res
 }
 
 pub async fn forward_many(
@@ -4113,12 +4117,19 @@ pub fn permanently_delete_trashed_message(
     cli_id: &str,
     ts: i64,
 ) -> Result<usize, String> {
-    invalidate_thread_msg_cache(tid);
-    core().permanently_delete_trashed_message(tid, msg_id, cli_id, ts)
+    let res = core().permanently_delete_trashed_message(tid, msg_id, cli_id, ts);
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
 }
 
 pub fn clear_all_trashed_messages() -> Result<usize, String> {
-    core().clear_all_trashed_messages()
+    let res = core().clear_all_trashed_messages();
+    if res.is_ok() {
+        invalidate_all_msg_caches();
+    }
+    res
 }
 
 pub use zalo_app::db::ThreadInteractionStat;
@@ -7538,18 +7549,23 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
 ///
 /// Chi phí `O(n)` cho văn bản thường: chỉ thử khớp tại vị trí có ký tự đầu trùng với ký tự đầu của
 /// một mã trong bảng (chữ cái tiếng Việt có dấu không bao giờ rơi vào nhánh tra cứu nặng).
-pub fn find_composer_emoji_spans_with_map(
+fn build_emoji_starters(map: &HashMap<String, String>) -> std::collections::HashSet<char> {
+    let mut starters: std::collections::HashSet<char> = map
+        .keys()
+        .filter_map(|k| k.trim().chars().next())
+        .collect();
+    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
+    starters
+}
+
+fn find_composer_emoji_spans_inner(
     text: &str,
     map: &HashMap<String, String>,
+    starters: &std::collections::HashSet<char>,
 ) -> Vec<(std::ops::Range<usize>, String)> {
     if text.is_empty() || map.is_empty() {
         return Vec::new();
     }
-    let mut starters: std::collections::HashSet<char> = map
-        .keys()
-        .filter_map(|k| k.trim_start().chars().next())
-        .collect();
-    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
     let mut out = Vec::new();
     let mut i = 0usize;
     let mut prev_was_emoji = false;
@@ -7566,7 +7582,7 @@ pub fn find_composer_emoji_spans_with_map(
             continue;
         }
         let mut hit: Option<(usize, String)> = None;
-        let max_len = 24.min(text.len() - i);
+        let max_len = 36.min(text.len() - i);
         for len in (1..=max_len).rev() {
             let end_idx = i + len;
             if !text.is_char_boundary(end_idx) {
@@ -7593,7 +7609,10 @@ pub fn find_composer_emoji_spans_with_map(
                     // Cuối nội dung: đổi ngay nếu không còn mã dài hơn bắt đầu bằng `slice`.
                     None => !map
                         .keys()
-                        .any(|k| k.trim_end().len() > slice.len() && k.starts_with(slice)),
+                        .any(|k| {
+                            let kt = k.trim();
+                            kt.len() > slice.len() && kt.starts_with(slice)
+                        }),
                 };
                 if !right_ok {
                     continue;
@@ -7623,8 +7642,20 @@ pub fn find_composer_emoji_spans_with_map(
     out
 }
 
+pub fn find_composer_emoji_spans_with_map(
+    text: &str,
+    map: &HashMap<String, String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let starters = build_emoji_starters(map);
+    find_composer_emoji_spans_inner(text, map, &starters)
+}
+
 /// Tìm danh sách `(byte_range, sprite_pos)` cho ô soạn tin dựa trên bộ sprite Zalo đã nạp.
 pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    static EMOJI_STARTERS: OnceLock<std::collections::HashSet<char>> = OnceLock::new();
     if EMOJI_PACK
         .get()
         .map(|p| p.sprite.is_empty())
@@ -7635,7 +7666,8 @@ pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, Str
     let Some(map) = EMOJI_MAP.get() else {
         return Vec::new();
     };
-    find_composer_emoji_spans_with_map(text, map)
+    let starters = EMOJI_STARTERS.get_or_init(|| build_emoji_starters(map));
+    find_composer_emoji_spans_inner(text, map, starters)
 }
 
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {

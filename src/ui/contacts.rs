@@ -2379,10 +2379,15 @@ impl CreateGroupModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).create_group_open {
+            let open = store.read(cx).create_group_open;
+            if !open {
+                let was_open = this.was_open;
                 this.was_open = false;
                 this.selected.clear();
                 this.last_search_fold.clear();
+                if !was_open {
+                    return;
+                }
             }
             cx.notify();
         }));
@@ -2393,10 +2398,13 @@ impl CreateGroupModalView {
                 cx.notify();
             }),
         );
-        // Chỉ re-render khi chuỗi đã bỏ dấu thực sự đổi (tránh giật/ngắt IME preedit tiếng Việt
-        // trong lúc đang gõ dấu trên Wayland/IBus/Fcitx5).
+        // Chỉ re-render khi chuỗi đã bỏ dấu đổi và không đang gõ dấu IME preedit tiếng Việt.
         subs.push(cx.observe(&search_input, |this, inp, cx| {
-            let fold = crate::ui::sidebar::fold_vi_search(inp.read(cx).value().trim());
+            let st = inp.read(cx);
+            if st.is_composing() {
+                return;
+            }
+            let fold = crate::ui::sidebar::fold_vi_search(st.value().trim());
             if fold != this.last_search_fold {
                 this.last_search_fold = fold;
                 cx.notify();
@@ -2449,7 +2457,10 @@ impl Render for CreateGroupModalView {
                 search_in.update(cx, |st, cx| st.focus(window, cx));
             });
             if friends.is_empty() && !friends_loading {
-                social_actions::load_contacts_now(self.store.clone(), cx);
+                let st_load = self.store.clone();
+                cx.defer(move |cx| {
+                    social_actions::load_contacts_now(st_load, cx);
+                });
             }
         }
 
@@ -2479,12 +2490,13 @@ impl Render for CreateGroupModalView {
             });
         }
 
-        // Bổ sung các liên hệ cá nhân từ hội thoại gần đây nếu danh bạ chưa có/đang nạp, giúp gõ tìm luôn khớp.
+        // Bổ sung các liên hệ cá nhân (không ẩn bằng PIN) từ hội thoại gần đây nếu danh bạ chưa có/đang nạp.
         let mut seen_uids: HashSet<String> = friends.iter().map(|f| f.uid.clone()).collect();
         for th in threads {
             if !th.group
                 && !th.oa
                 && !th.cloud
+                && !th.hidden
                 && !th.id.trim().is_empty()
                 && seen_uids.insert(th.id.clone())
             {
@@ -2511,7 +2523,12 @@ impl Render for CreateGroupModalView {
             self.search_input.read(cx).value().trim().to_string()
         };
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
-        let q_digits: String = q_raw.chars().filter(|c| c.is_ascii_digit()).collect();
+        let has_letters = q_raw.chars().any(|c| c.is_alphabetic());
+        let q_digits: String = if has_letters {
+            String::new()
+        } else {
+            q_raw.chars().filter(|c| c.is_ascii_digit()).collect()
+        };
         let mut rows: Vec<api::FriendItem> = friends
             .into_iter()
             .filter(|f| {
@@ -2524,8 +2541,12 @@ impl Render for CreateGroupModalView {
                 {
                     return true;
                 }
-                if !q_digits.is_empty() && f.uid.contains(&q_digits) {
-                    return true;
+                if !q_digits.is_empty() && !f.phone.trim().is_empty() {
+                    let p_digits: String =
+                        f.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if p_digits.contains(&q_digits) {
+                        return true;
+                    }
                 }
                 false
             })
@@ -2963,10 +2984,15 @@ impl InviteMembersModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).invite_group_open {
+            let open = store.read(cx).invite_group_open;
+            if !open {
+                let was_open = this.was_open;
                 this.was_open = false;
                 this.selected.clear();
                 this.last_search_fold.clear();
+                if !was_open {
+                    return;
+                }
             }
             cx.notify();
         }));
@@ -2978,7 +3004,11 @@ impl InviteMembersModalView {
             }),
         );
         subs.push(cx.observe(&search_input, |this, inp, cx| {
-            let fold = crate::ui::sidebar::fold_vi_search(inp.read(cx).value().trim());
+            let st = inp.read(cx);
+            if st.is_composing() {
+                return;
+            }
+            let fold = crate::ui::sidebar::fold_vi_search(st.value().trim());
             if fold != this.last_search_fold {
                 this.last_search_fold = fold;
                 cx.notify();
@@ -3032,7 +3062,10 @@ impl Render for InviteMembersModalView {
                 search_in.update(cx, |st, cx| st.focus(window, cx));
             });
             if friends.is_empty() && !friends_loading {
-                social_actions::load_contacts_now(self.store.clone(), cx);
+                let st_load = self.store.clone();
+                cx.defer(move |cx| {
+                    social_actions::load_contacts_now(st_load, cx);
+                });
             }
         }
 
@@ -3052,6 +3085,7 @@ impl Render for InviteMembersModalView {
             if !th.group
                 && !th.oa
                 && !th.cloud
+                && !th.hidden
                 && !th.id.trim().is_empty()
                 && seen_uids.insert(th.id.clone())
             {
@@ -3078,14 +3112,33 @@ impl Render for InviteMembersModalView {
             self.search_input.read(cx).value().trim().to_string()
         };
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
+        let has_letters = q_raw.chars().any(|c| c.is_alphabetic());
+        let q_digits: String = if has_letters {
+            String::new()
+        } else {
+            q_raw.chars().filter(|c| c.is_ascii_digit()).collect()
+        };
         let mut rows: Vec<api::FriendItem> = friends
             .into_iter()
             .filter(|f| !existing.contains(&f.uid))
             .filter(|f| {
-                q_fold.is_empty()
-                    || crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
+                if q_fold.is_empty() {
+                    return true;
+                }
+                if crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
                     || (!f.zalo_name.is_empty()
                         && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&q_fold))
+                {
+                    return true;
+                }
+                if !q_digits.is_empty() && !f.phone.trim().is_empty() {
+                    let p_digits: String =
+                        f.phone.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if p_digits.contains(&q_digits) {
+                        return true;
+                    }
+                }
+                false
             })
             .collect();
         rows.sort_by_key(|f| crate::ui::sidebar::fold_vi_search(&f.name));
@@ -3130,6 +3183,7 @@ impl Render for InviteMembersModalView {
                 .flex()
                 .flex_col()
                 .gap(px(4.0));
+            let overflow = rows.len() > MAX_PICKER_ROWS;
             for f in rows.into_iter().take(MAX_PICKER_ROWS) {
                 let is_on = self.selected.contains(&f.uid);
                 let uid_toggle = f.uid.clone();
@@ -3192,6 +3246,20 @@ impl Render for InviteMembersModalView {
                                     )
                                 }),
                         ),
+                );
+            }
+            if overflow {
+                scroll_col = scroll_col.child(
+                    div()
+                        .py(px(8.0))
+                        .text_center()
+                        .text_size(px(11.0))
+                        .text_color(pal.faint)
+                        .child(t(
+                            lang,
+                            "Còn nhiều liên hệ khác, hãy gõ tên để thu hẹp.",
+                            "More contacts match, type a name to narrow down.",
+                        )),
                 );
             }
             scroll_col.into_any_element()

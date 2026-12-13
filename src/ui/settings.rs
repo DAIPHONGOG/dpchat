@@ -678,9 +678,11 @@ pub struct SettingsModalView {
     release_diff_only: bool,
     selected_release_tag: Option<String>,
     font_dropdown_open: bool,
+    font_closed_at: Option<std::time::Instant>,
     sidebar_config_open: bool,
     sidebar_preview_unread: bool,
     primary_hex_open: bool,
+    hex_closed_at: Option<std::time::Instant>,
     primary_hex_input: Entity<InputState>,
     picker_h: f32,
     picker_s: f32,
@@ -725,9 +727,28 @@ impl SettingsModalView {
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).settings_open && this.playing_file.is_some() {
-                sound::stop_preview();
-                this.playing_file = None;
+            if !store.read(cx).settings_open {
+                if this.playing_file.is_some() {
+                    sound::stop_preview();
+                    this.playing_file = None;
+                }
+                let was_drag = this.picker_drag_sv || this.picker_drag_hue;
+                this.picker_drag_sv = false;
+                this.picker_drag_hue = false;
+                if was_drag {
+                    let rgb = crate::ui::theme::hsv_to_rgb(
+                        this.picker_h,
+                        this.picker_s,
+                        this.picker_v,
+                    );
+                    let norm = format!("#{rgb:06x}");
+                    apply_shell_patch(&store, json!({ "primary_color": norm }), None, cx);
+                }
+                this.editing_qr_idx = None;
+                this.release_preview_open = false;
+                this.font_dropdown_open = false;
+                this.sidebar_config_open = false;
+                this.primary_hex_open = false;
             }
             cx.notify();
         }));
@@ -783,9 +804,11 @@ impl SettingsModalView {
             release_diff_only: true,
             selected_release_tag: None,
             font_dropdown_open: false,
+            font_closed_at: None,
             sidebar_config_open: false,
             sidebar_preview_unread: true,
             primary_hex_open: false,
+            hex_closed_at: None,
             primary_hex_input,
             picker_h: 212.0,
             picker_s: 0.96,
@@ -924,6 +947,39 @@ impl SettingsModalView {
         .detach();
     }
 
+    /// Đóng lớp popup con trên cùng khi nhấn `Escape`; trả về `true` nếu đã tiêu thụ phím.
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.primary_hex_open {
+            let was_drag = self.picker_drag_sv || self.picker_drag_hue;
+            self.picker_drag_sv = false;
+            self.picker_drag_hue = false;
+            self.primary_hex_open = false;
+            if was_drag {
+                let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                let norm = format!("#{rgb:06x}");
+                apply_shell_patch(&self.store, json!({ "primary_color": norm }), None, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        if self.font_dropdown_open {
+            self.font_dropdown_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.sidebar_config_open {
+            self.sidebar_config_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.release_preview_open {
+            self.release_preview_open = false;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         sound::stop_preview();
         self.playing_file = None;
@@ -932,8 +988,14 @@ impl SettingsModalView {
         self.font_dropdown_open = false;
         self.sidebar_config_open = false;
         self.primary_hex_open = false;
+        let was_drag = self.picker_drag_sv || self.picker_drag_hue;
         self.picker_drag_sv = false;
         self.picker_drag_hue = false;
+        if was_drag {
+            let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+            let norm = format!("#{rgb:06x}");
+            apply_shell_patch(&self.store, json!({ "primary_color": norm }), None, cx);
+        }
         self.store.update(cx, |s, cx| {
             s.settings_open = false;
             s.settings_target_tab = None;
@@ -1175,6 +1237,7 @@ impl SettingsModalView {
         &self,
         lang: Lang,
         cfg: &window_state::ShellSettings,
+        modal_h: f32,
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1330,7 +1393,7 @@ impl SettingsModalView {
             .id("sidebar-config-popup-card")
             .w(px(456.0))
             .max_w(px(480.0))
-            .max_h(px(660.0))
+            .max_h(px((modal_h - 24.0).clamp(320.0, 660.0)))
             .rounded(px(15.0))
             .bg(pal.glass)
             .border_1()
@@ -1952,11 +2015,21 @@ impl SettingsModalView {
                         div()
                             .text_size(px(11.0))
                             .text_color(pal.muted)
-                            .child(t(
-                                lang,
-                                "Mẹo: Dùng Ctrl+B để ẩn/mở nhanh; giữ kéo giọt nước lên xuống dọc viền trái để đổi vị trí.",
-                                "Tip: Press Ctrl+B to toggle; drag the droplet vertically along the left edge to reposition.",
-                            )),
+                            .child({
+                                #[cfg(target_os = "macos")]
+                                let shortcut = "Cmd+B";
+                                #[cfg(not(target_os = "macos"))]
+                                let shortcut = "Ctrl+B";
+                                if lang.is_en() {
+                                    format!(
+                                        "Tip: Press {shortcut} to toggle; drag the droplet vertically along the left edge to reposition."
+                                    )
+                                } else {
+                                    format!(
+                                        "Mẹo: Dùng {shortcut} để ẩn/mở nhanh; giữ kéo giọt nước lên xuống dọc viền trái để đổi vị trí."
+                                    )
+                                }
+                            }),
                     ),
             )
             .child(
@@ -2249,6 +2322,13 @@ impl SettingsModalView {
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 view_toggle.update(cx, |this, cx| {
+                                    let just_closed = this
+                                        .font_closed_at
+                                        .is_some_and(|t0| t0.elapsed() < Duration::from_millis(180));
+                                    this.font_closed_at = None;
+                                    if just_closed && !this.font_dropdown_open {
+                                        return;
+                                    }
                                     this.font_dropdown_open = !this.font_dropdown_open;
                                     cx.notify();
                                 });
@@ -2299,6 +2379,7 @@ impl SettingsModalView {
                             view_out.update(cx, |this, cx| {
                                 if this.font_dropdown_open {
                                     this.font_dropdown_open = false;
+                                    this.font_closed_at = Some(std::time::Instant::now());
                                     cx.notify();
                                 }
                             });
@@ -2531,6 +2612,13 @@ impl SettingsModalView {
                             cx.stop_propagation();
                             let h_str = cur_hex_init.clone();
                             view_hex_btn.update(cx, |this, cx| {
+                                let just_closed = this
+                                    .hex_closed_at
+                                    .is_some_and(|t0| t0.elapsed() < Duration::from_millis(180));
+                                this.hex_closed_at = None;
+                                if just_closed && !this.primary_hex_open {
+                                    return;
+                                }
                                 this.primary_hex_open = !this.primary_hex_open;
                                 this.picker_drag_sv = false;
                                 this.picker_drag_hue = false;
@@ -2762,6 +2850,7 @@ impl SettingsModalView {
                                         this.apply_picker_hsv_live(true, window, cx);
                                     }
                                     this.primary_hex_open = false;
+                                    this.hex_closed_at = Some(std::time::Instant::now());
                                     cx.notify();
                                 }
                             });
@@ -5657,17 +5746,76 @@ impl Render for SettingsModalView {
                     .child(body),
             )
             .when(self.sidebar_config_open, |el| {
-                el.child(self.render_sidebar_config_popup(lang, &cfg, pal, cx))
+                el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))
             });
 
-        modal_backdrop(
+        let backdrop = modal_backdrop(
             "settings-modal-backdrop",
             pal,
             move |_, cx| {
                 view_close.update(cx, |this, cx| this.close(cx));
             },
             card,
-        )
+        );
+
+        if self.primary_hex_open && (self.picker_drag_sv || self.picker_drag_hue) {
+            let view_dm = cx.entity().clone();
+            let view_du = cx.entity().clone();
+            let view_do = cx.entity().clone();
+            let capture = div()
+                .id("set-pri-drag-capture")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor(gpui::CursorStyle::Crosshair)
+                .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    let left_down = ev.pressed_button == Some(MouseButton::Left);
+                    view_dm.update(cx, |this, cx| {
+                        if !left_down {
+                            if this.picker_drag_sv || this.picker_drag_hue {
+                                this.picker_drag_sv = false;
+                                this.picker_drag_hue = false;
+                                this.apply_picker_hsv_live(true, window, cx);
+                            }
+                            return;
+                        }
+                        if this.picker_drag_sv {
+                            this.update_sv_from_pos(pos, false, window, cx);
+                        } else if this.picker_drag_hue {
+                            this.update_hue_from_pos(pos, false, window, cx);
+                        }
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    view_du.update(cx, |this, cx| {
+                        if this.picker_drag_sv || this.picker_drag_hue {
+                            this.picker_drag_sv = false;
+                            this.picker_drag_hue = false;
+                            this.apply_picker_hsv_live(true, window, cx);
+                        }
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                    view_do.update(cx, |this, cx| {
+                        if this.picker_drag_sv || this.picker_drag_hue {
+                            this.picker_drag_sv = false;
+                            this.picker_drag_hue = false;
+                            this.apply_picker_hsv_live(true, window, cx);
+                        }
+                    });
+                });
+            div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(gpui::deferred(capture).with_priority(80))
+                .into_any_element()
+        } else {
+            backdrop
+        }
     }
 }
 

@@ -243,6 +243,7 @@ impl AppCore {
     /// ngược lại lưu tạm vào `upload_early_done` (TTL 120s) để tệp nhẹ không bị race rồi treo 30s.
     pub(crate) fn resolve_upload_file_done(&self, file_id: &str, url: String) {
         const EARLY_TTL: std::time::Duration = std::time::Duration::from_secs(120);
+        const MAX_EARLY_ENTRIES: usize = 256;
         if file_id.is_empty() || url.is_empty() {
             return;
         }
@@ -254,6 +255,15 @@ impl AppCore {
             if let Ok(mut early) = Self::lock(&self.upload_early_done) {
                 let now = std::time::Instant::now();
                 early.retain(|_, (_, at)| now.saturating_duration_since(*at) < EARLY_TTL);
+                if early.len() >= MAX_EARLY_ENTRIES && !early.contains_key(file_id) {
+                    if let Some(oldest_k) = early
+                        .iter()
+                        .min_by_key(|(_, (_, at))| *at)
+                        .map(|(k, _)| k.clone())
+                    {
+                        early.remove(&oldest_k);
+                    }
+                }
                 early.insert(file_id.to_string(), (url, now));
             }
         }

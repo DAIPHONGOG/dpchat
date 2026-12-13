@@ -563,6 +563,7 @@ pub struct SidebarView {
     clear_trash_confirm: bool,
     clear_trash_gen: u64,
     clear_trash_closed_at: Option<Instant>,
+    pending_perm_del_key: Option<String>,
     recalled_filter_kind: usize,
     notif_filter: usize,
     search_seq: u64,
@@ -650,6 +651,7 @@ impl SidebarView {
             clear_trash_confirm: false,
             clear_trash_gen: 0,
             clear_trash_closed_at: None,
+            pending_perm_del_key: None,
             recalled_filter_kind: 0,
             notif_filter: 0,
             search_seq: 0,
@@ -3911,7 +3913,7 @@ impl SidebarView {
             .border_1()
             .border_color(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x3b9eff, 0.40)
+                    pal.accent_border
                 } else {
                     hexa(pal.accent_rgb, 0.28)
                 }
@@ -4809,7 +4811,7 @@ impl SidebarView {
                     })
                     .unwrap_or_else(|| item.thread_id.clone());
                 let snippet: String = if !item.file_title.is_empty() {
-                    format!("[Tệp] {}", item.file_title)
+                    format!("{} {}", t(lang, "[Tệp]", "[File]"), item.file_title)
                 } else if !item.text.trim().is_empty() {
                     item.text.chars().take(110).collect()
                 } else if !item.media_url.is_empty() {
@@ -5192,7 +5194,15 @@ impl SidebarView {
                         .child(t(lang, "Khôi phục", "Restore"));
                     btn_col = btn_col.child(restore_btn);
                     if item.trashed {
-                        let perm_btn = div()
+                        let del_key = format!(
+                            "{}:{}:{}:{}",
+                            item.thread_id, item.msg_id, item.cli_id, item.ts
+                        );
+                        let is_armed = self.pending_perm_del_key.as_deref() == Some(del_key.as_str());
+                        let del_key_click = del_key.clone();
+                        let view_del = cx.entity().clone();
+                        let view_del_out = cx.entity().clone();
+                        let mut perm_btn = div()
                             .id(ElementId::Name(SharedString::from(format!(
                                 "trash-perm-del-{cur_sub}-{idx}-{}",
                                 item.ts
@@ -5200,26 +5210,83 @@ impl SidebarView {
                             .px(px(8.0))
                             .py(px(4.0))
                             .rounded(px(7.0))
-                            .bg(hexa(0xf05d67, 0.12))
+                            .bg(if is_armed {
+                                pal.danger
+                            } else {
+                                hexa(0xf05d67, 0.12)
+                            })
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .flex_shrink_0()
                             .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(pal.danger)
+                            .font_weight(if is_armed {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_armed { hex(0xffffff) } else { pal.danger })
                             .cursor_pointer()
-                            .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                            .hover(move |s| {
+                                if is_armed {
+                                    s.bg(hexa(0xf05d67, 0.90))
+                                } else {
+                                    s.bg(hexa(0xf05d67, 0.22))
+                                }
+                            })
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
+                                let locked = {
+                                    let s = st_perm_del.read(cx);
+                                    s.threads.iter().any(|th| {
+                                        th.id == item_perm_del.thread_id
+                                            && th.hidden
+                                            && !s.unlocked_hidden.contains(&th.id)
+                                    })
+                                };
+                                if locked {
+                                    return;
+                                }
+                                if !is_armed {
+                                    view_del.update(cx, |this, cx| {
+                                        this.pending_perm_del_key = Some(del_key_click.clone());
+                                        cx.notify();
+                                    });
+                                    return;
+                                }
+                                view_del.update(cx, |this, cx| {
+                                    this.pending_perm_del_key = None;
+                                    cx.notify();
+                                });
                                 chat_actions::permanently_delete_trashed_msg_now(
                                     st_perm_del.clone(),
                                     item_perm_del.clone(),
                                     cx,
                                 );
                             })
-                            .child(icon(IconKind::Trash, 11.5, pal.danger))
-                            .child(t(lang, "Xoá hẳn", "Delete"));
+                            .child(icon(
+                                IconKind::Trash,
+                                11.5,
+                                if is_armed { hex(0xffffff) } else { pal.danger },
+                            ))
+                            .child(if is_armed {
+                                t(lang, "Xác nhận?", "Confirm?")
+                            } else {
+                                t(lang, "Xoá hẳn", "Delete")
+                            });
+                        if is_armed {
+                            let expected_key = del_key;
+                            perm_btn = perm_btn.on_mouse_down_out(move |_, _, cx| {
+                                view_del_out.update(cx, |this, cx| {
+                                    if this.pending_perm_del_key.as_deref()
+                                        == Some(expected_key.as_str())
+                                    {
+                                        this.pending_perm_del_key = None;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
                         btn_col = btn_col.child(perm_btn);
                     }
                     card = card.child(btn_col);
@@ -5280,6 +5347,26 @@ impl SidebarView {
             .child(list)
             .into_any_element()
     }
+
+    /// Trả về `true` nếu sidebar đang mở popover cục bộ (xác nhận dọn thùng rác / xoá hẳn).
+    pub fn has_open_popover(&self) -> bool {
+        self.clear_trash_confirm || self.pending_perm_del_key.is_some()
+    }
+
+    /// Đóng popover xác nhận cục bộ trong sidebar khi nhấn `Escape`.
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.clear_trash_confirm {
+            self.clear_trash_confirm = false;
+            cx.notify();
+            return true;
+        }
+        if self.pending_perm_del_key.is_some() {
+            self.pending_perm_del_key = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
 }
 
 impl Render for SidebarView {
@@ -5297,6 +5384,11 @@ impl Render for SidebarView {
                 s.compact_layout,
             )
         };
+
+        if rail_tab != 4 {
+            self.clear_trash_confirm = false;
+            self.pending_perm_del_key = None;
+        }
 
         if store_search_open && !self.last_search_open {
             let fh = self.search_input.focus_handle(cx);

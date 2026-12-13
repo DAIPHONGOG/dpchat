@@ -532,70 +532,86 @@ pub fn open_local(path: &str) {
 }
 
 /// Mở thư mục chứa tệp trên trình quản lý tệp hệ thống (ưu tiên highlight đúng tệp qua DBus FileManager1 trên Linux).
+#[cfg(target_os = "linux")]
+fn percent_encode_file_uri(abs: &Path) -> String {
+    let mut out = String::from("file://");
+    for &b in abs.as_os_str().as_encoded_bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub fn reveal_in_folder(path: &str) {
-    let p = path.trim();
+    let p = path.trim().to_string();
     if p.is_empty() {
         return;
     }
-    let pb = Path::new(p);
-    #[cfg(target_os = "linux")]
-    {
-        if pb.exists() {
-            let abs = std::fs::canonicalize(pb).unwrap_or_else(|_| pb.to_path_buf());
-            let uri = format!("file://{}", abs.to_string_lossy());
-            let dbus_ok = std::process::Command::new("dbus-send")
-                .args([
-                    "--session",
-                    "--dest=org.freedesktop.FileManager1",
-                    "--type=method_call",
-                    "/org/freedesktop/FileManager1",
-                    "org.freedesktop.FileManager1.ShowItems",
-                    &format!("array:string:{uri}"),
-                    "string:",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .is_ok();
-            if dbus_ok {
-                return;
-            }
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if pb.is_file() {
-            use std::os::windows::process::CommandExt as _;
-            let mut cmd = std::process::Command::new("explorer");
-            cmd.creation_flags(0x0800_0000)
-                .arg("/select,")
-                .arg(pb);
-            if cmd.spawn().is_ok() {
-                return;
-            }
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        if pb.is_file()
-            && std::process::Command::new("open")
-                .arg("-R")
-                .arg(pb)
-                .spawn()
-                .is_ok()
+    // Chạy nền qua `spawn_blocking` để không bao giờ chặn luồng UI chính (ổ mạng/FUSE/dbus-send).
+    drop(tokio_rt().spawn_blocking(move || {
+        let pb = Path::new(&p);
+        #[cfg(target_os = "linux")]
         {
-            return;
+            if pb.exists() {
+                let abs = std::fs::canonicalize(pb).unwrap_or_else(|_| pb.to_path_buf());
+                let uri = percent_encode_file_uri(&abs);
+                let dbus_ok = std::process::Command::new("dbus-send")
+                    .args([
+                        "--session",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        &format!("array:string:{uri}"),
+                        "string:",
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok();
+                if dbus_ok {
+                    return;
+                }
+            }
         }
-    }
-    let target = if pb.is_dir() {
-        pb.to_path_buf()
-    } else {
-        pb.parent()
-            .filter(|d| !d.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| pb.to_path_buf())
-    };
-    let _ = open::that_detached(target);
+        #[cfg(target_os = "windows")]
+        {
+            if pb.is_file() {
+                use std::os::windows::process::CommandExt as _;
+                let mut cmd = std::process::Command::new("explorer");
+                cmd.creation_flags(0x0800_0000).arg("/select,").arg(pb);
+                if cmd.spawn().is_ok() {
+                    return;
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if pb.is_file()
+                && std::process::Command::new("open")
+                    .arg("-R")
+                    .arg(pb)
+                    .spawn()
+                    .is_ok()
+            {
+                return;
+            }
+        }
+        let target = if pb.is_dir() {
+            pb.to_path_buf()
+        } else {
+            pb.parent()
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| pb.to_path_buf())
+        };
+        let _ = open::that_detached(target);
+    }));
 }
 
 pub fn is_openable_local(path: &str) -> bool {

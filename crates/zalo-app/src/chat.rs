@@ -8200,12 +8200,30 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
     found.unwrap_or_else(|| media_label(msg_type).to_string())
 }
 
+/// Chuẩn hoá số điện thoại đính kèm danh thiếp (tối đa 32 ký tự, chỉ cho phép số và ký tự định dạng SĐT).
+fn sanitize_contact_card_phone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || !(c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+    }) {
+        return None;
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Dựng chuỗi JSON `msgInfo` gửi danh thiếp (`msgType = 6`), tuỳ chọn đính kèm `phone`.
 fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> String {
     let mut obj = serde_json::Map::new();
     obj.insert("contactUid".into(), json!(contact_uid));
     obj.insert("qrCodeUrl".into(), json!(qr_url));
-    if let Some(p) = phone.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = phone.and_then(sanitize_contact_card_phone) {
         obj.insert("phone".into(), json!(p));
     }
     Value::Object(obj).to_string()
@@ -8322,10 +8340,14 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
                 "fileName": title,
                 "extension": if pstr("fileExt").is_empty() { ext } else { pstr("fileExt") },
                 "checksum": pstr("checksum"),
-                "size": pnum("fileSize").max(pnum("size")),
+                "size": pnum("fileSize").max(pnum("size")).max(pnum("totalSize")),
                 "fType": f_type,
             });
-            let fdata = pstr("fdata");
+            let fdata = match params.get("fdata").or_else(|| message.get("fdata")) {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(v @ Value::Object(_)) => v.to_string(),
+                _ => String::new(),
+            };
             if !fdata.is_empty() {
                 info["fdata"] = json!(fdata);
             }
@@ -12931,5 +12953,23 @@ mod send_card_tests {
         ))
         .unwrap();
         assert_eq!(with_phone["phone"], "+84368983631");
+
+        // Từ chối chuỗi chứa ký tự điều khiển hoặc quá dài (>32 ký tự).
+        let bad_ctrl: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some("0909\n123456"),
+        ))
+        .unwrap();
+        assert!(bad_ctrl.get("phone").is_none());
+
+        let too_long = "0".repeat(40);
+        let bad_len: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(&too_long),
+        ))
+        .unwrap();
+        assert!(bad_len.get("phone").is_none());
     }
 }

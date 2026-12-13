@@ -3947,7 +3947,12 @@ impl GlobalModalsView {
         let st_cl3 = self.store.clone();
         let st_copy = self.store.clone();
 
-        let mut foot_right = div().flex().items_center().gap(px(8.0));
+        let mut foot_right = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0));
         if let Some(item) = preview.restore_item.clone() {
             if item.trashed {
                 let st_del = self.store.clone();

@@ -54,6 +54,7 @@ pub struct CollapsedPeekBubble {
     pub slot_from: usize,
     pub slot_to: usize,
     pub anim_gen: u64,
+    pub timer_gen: u64,
     pub entering: bool,
     pub promoted: bool,
     pub exiting: bool,

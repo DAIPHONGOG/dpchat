@@ -1134,6 +1134,7 @@ pub fn render_peek_bubble_stack(
         let promoted = b.promoted;
         let exiting = b.exiting;
         let tid_open = b.thread_id.clone();
+        let tid_hover = b.thread_id.clone();
         let tid_close = b.thread_id.clone();
         let st_open = store.clone();
         let st_close = store.clone();
@@ -1179,12 +1180,15 @@ pub fn render_peek_bubble_stack(
             .hover(move |s| s.border_color(pal.accent))
             .on_hover(move |hovered, _, cx| {
                 st_hover.update(cx, |s, _| {
-                    s.peek_hover_paused = *hovered;
+                    s.set_peek_bubble_hover(&tid_hover, *hovered);
                 });
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
+                st_open.update(cx, |s, _| {
+                    s.set_peek_bubble_hover(&tid_open, false);
+                });
                 chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
             })
             .child(av)
@@ -1231,15 +1235,14 @@ pub fn render_peek_bubble_stack(
                         cx.stop_propagation();
                         let tid_fin = tid_close.clone();
                         st_close.update(cx, |s, cx| {
-                            s.peek_hover_paused = false;
-                            if s.mark_peek_bubble_exiting(&tid_close) {
+                            if let Some(exp_gen) = s.mark_peek_bubble_exiting(&tid_close) {
                                 cx.notify();
                                 cx.spawn(async move |weak, cx| {
                                     cx.background_executor()
                                         .timer(Duration::from_millis(195))
                                         .await;
                                     let _ = weak.update(cx, |s, cx| {
-                                        if s.dismiss_peek_bubble(&tid_fin, true) {
+                                        if s.dismiss_exiting_peek_bubble(&tid_fin, exp_gen, true) {
                                             cx.notify();
                                         }
                                     });
@@ -1262,7 +1265,7 @@ pub fn render_peek_bubble_stack(
                 .with_animation(
                     ElementId::Name(SharedString::from(format!(
                         "peek-bbl-bar-{}-{}",
-                        b.thread_id, b.anim_gen
+                        b.thread_id, b.timer_gen
                     ))),
                     Animation::new(Duration::from_millis(dur_ms)),
                     |el, delta| el.w(px((1.0 - delta).max(0.0) * 286.0)),
