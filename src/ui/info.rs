@@ -157,14 +157,15 @@ fn is_video_media(kind: &str, url: &str, href: &str, ms_video: bool) -> bool {
 }
 
 fn collect_all_links(media: &api::Media, messages: &[api::Message]) -> Vec<api::MediaLink> {
-    let mut out: Vec<api::MediaLink> = media
-        .links
-        .iter()
-        .filter(|l| profile::is_user_shared_link(&l.url))
-        .cloned()
-        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(media.links.len() + 16);
+    let mut out: Vec<api::MediaLink> = Vec::with_capacity(media.links.len() + 16);
+    for l in &media.links {
+        if profile::is_user_shared_link(&l.url) && seen.insert(l.url.clone()) {
+            out.push(l.clone());
+        }
+    }
     for l in profile::extract_links(messages, 64) {
-        if !out.iter().any(|x| x.url == l.url) {
+        if seen.insert(l.url.clone()) {
             let host = l
                 .url
                 .trim()
@@ -344,6 +345,10 @@ pub struct InfoPanelView {
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
     archive_photo_limit: usize,
+    archive_file_limit: usize,
+    archive_link_limit: usize,
+    cached_links_key: (String, usize, usize, u64),
+    cached_links: Vec<api::MediaLink>,
     collapsed: HashSet<&'static str>,
     editing_name: bool,
     auto_del_ttl: i64,
@@ -380,7 +385,11 @@ impl InfoPanelView {
             if this.last_tid != cur_tid {
                 this.last_tid = cur_tid;
                 this.archive_tab = None;
-                this.archive_photo_limit = 120;
+                this.archive_photo_limit = 48;
+                this.archive_file_limit = 50;
+                this.archive_link_limit = 50;
+                this.cached_links_key = (String::new(), 0, 0, 0);
+                this.cached_links.clear();
                 this.editing_name = false;
                 this.auto_del_open = false;
                 this.group_link.clear();
@@ -446,7 +455,11 @@ impl InfoPanelView {
             group_name_input,
             archive_search_input,
             archive_tab: None,
-            archive_photo_limit: 120,
+            archive_photo_limit: 48,
+            archive_file_limit: 50,
+            archive_link_limit: 50,
+            cached_links_key: (String::new(), 0, 0, 0),
+            cached_links: Vec::new(),
             collapsed,
             editing_name: false,
             auto_del_ttl: 0,
@@ -1062,10 +1075,14 @@ impl InfoPanelView {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_archive_view(
         &mut self,
         atab: usize,
-        media: &api::Media,
+        photos: &[api::MediaPhoto],
+        photos_total: usize,
+        files: &[api::MediaFile],
+        files_total: usize,
         all_links: &[api::MediaLink],
         saved_files: &HashMap<String, String>,
         downloading: &HashSet<String>,
@@ -1142,8 +1159,8 @@ impl InfoPanelView {
             .gap(px(6.0));
 
         for (ti, lbl, cnt) in [
-            (0usize, t(lang, "Ảnh/Video", "Media"), media.photos.len()),
-            (1usize, t(lang, "File", "Files"), media.files.len()),
+            (0usize, t(lang, "Ảnh/Video", "Media"), photos_total),
+            (1usize, t(lang, "File", "Files"), files_total),
             (2usize, t(lang, "Link", "Links"), all_links.len()),
         ] {
             let on = atab == ti;
@@ -1190,7 +1207,7 @@ impl InfoPanelView {
 
         match atab {
             0 => {
-                if media.photos.is_empty() {
+                if photos_total == 0 {
                     body = body.child(
                         div()
                             .text_size(px(12.0))
@@ -1198,15 +1215,15 @@ impl InfoPanelView {
                             .child(t(lang, "Chưa có ảnh/video", "No photos/videos yet")),
                     );
                 } else {
-                    let vis_limit = self.archive_photo_limit.max(120);
-                    body = body.child(self.render_photo_grid_3col(&media.photos, vis_limit, pal, cx));
-                    if media.photos.len() > vis_limit {
-                        let remaining = media.photos.len() - vis_limit;
+                    let vis_limit = self.archive_photo_limit.max(48);
+                    body = body.child(self.render_photo_grid_3col(photos, vis_limit, pal, cx));
+                    if photos_total > vis_limit {
+                        let remaining = photos_total - vis_limit;
                         let view_more = cx.entity().clone();
                         let lbl = if lang.is_en() {
-                            format!("Load more (+120) · {remaining} left")
+                            format!("Load more (+48) · {remaining} left")
                         } else {
-                            format!("Xem thêm (+120) · Còn {remaining} mục")
+                            format!("Xem thêm (+48) · Còn {remaining} mục")
                         };
                         body = body.child(
                             div()
@@ -1229,7 +1246,7 @@ impl InfoPanelView {
                                 .on_click(move |_, _, cx| {
                                     view_more.update(cx, |this, cx| {
                                         this.archive_photo_limit =
-                                            this.archive_photo_limit.saturating_add(120);
+                                            this.archive_photo_limit.saturating_add(48);
                                         cx.notify();
                                     });
                                 })
@@ -1239,8 +1256,7 @@ impl InfoPanelView {
                 }
             }
             1 => {
-                let filt: Vec<&api::MediaFile> = media
-                    .files
+                let filt: Vec<&api::MediaFile> = files
                     .iter()
                     .filter(|f| q.is_empty() || crate::ui::sidebar::fold_vi_search(&f.title).contains(&q))
                     .collect();
@@ -1252,7 +1268,8 @@ impl InfoPanelView {
                             .child(t(lang, "Không có tệp phù hợp", "No matching files")),
                     );
                 } else {
-                    for (i, f) in filt.iter().enumerate() {
+                    let vis_limit = self.archive_file_limit.max(50);
+                    for (i, f) in filt.iter().take(vis_limit).enumerate() {
                         body = body.child(self.render_file_row(
                             i,
                             f,
@@ -1261,6 +1278,42 @@ impl InfoPanelView {
                             lang,
                             pal,
                         ));
+                    }
+                    if filt.len() > vis_limit {
+                        let remaining = filt.len() - vis_limit;
+                        let view_more = cx.entity().clone();
+                        let lbl = if lang.is_en() {
+                            format!("Load more (+50) · {remaining} left")
+                        } else {
+                            format!("Xem thêm (+50) · Còn {remaining} tệp")
+                        };
+                        body = body.child(
+                            div()
+                                .id("info-arch-load-more-files")
+                                .w_full()
+                                .mt(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_more.update(cx, |this, cx| {
+                                        this.archive_file_limit =
+                                            this.archive_file_limit.saturating_add(50);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lbl),
+                        );
                     }
                 }
             }
@@ -1282,8 +1335,45 @@ impl InfoPanelView {
                             .child(t(lang, "Không có liên kết phù hợp", "No matching links")),
                     );
                 } else {
-                    for (i, l) in filt.iter().enumerate() {
+                    let vis_limit = self.archive_link_limit.max(50);
+                    for (i, l) in filt.iter().take(vis_limit).enumerate() {
                         body = body.child(self.render_link_row(i, l, lang, pal, cx));
+                    }
+                    if filt.len() > vis_limit {
+                        let remaining = filt.len() - vis_limit;
+                        let view_more = cx.entity().clone();
+                        let lbl = if lang.is_en() {
+                            format!("Load more (+50) · {remaining} left")
+                        } else {
+                            format!("Xem thêm (+50) · Còn {remaining} liên kết")
+                        };
+                        body = body.child(
+                            div()
+                                .id("info-arch-load-more-links")
+                                .w_full()
+                                .mt(px(4.0))
+                                .py(px(8.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    view_more.update(cx, |this, cx| {
+                                        this.archive_link_limit =
+                                            this.archive_link_limit.saturating_add(50);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(lbl),
+                        );
                     }
                 }
             }
@@ -1307,19 +1397,28 @@ impl InfoPanelView {
 
 impl Render for InfoPanelView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let cur_archive_tab = self.archive_tab;
+        let photo_slice_limit = if cur_archive_tab == Some(0) {
+            self.archive_photo_limit.max(48)
+        } else {
+            6
+        };
         let (
             show_info,
             lang,
             pal,
             tid,
             thread,
-            media,
+            photos,
+            photos_total,
+            files,
+            files_total,
             group,
+            group_member_count,
             pinned,
             reminders,
             todos,
             todo_loading,
-            messages,
             info_tab,
             poll_cache,
             saved_files,
@@ -1335,6 +1434,16 @@ impl Render for InfoPanelView {
             let Some(tid) = s.active.clone() else {
                 return div().into_any_element();
             };
+            let links_key = (
+                tid.clone(),
+                s.media.links.len(),
+                s.messages.len(),
+                s.messages_rev,
+            );
+            if self.cached_links_key != links_key {
+                self.cached_links = collect_all_links(&s.media, &s.messages);
+                self.cached_links_key = links_key;
+            }
             let thread = s
                 .threads
                 .iter()
@@ -1346,19 +1455,49 @@ impl Render for InfoPanelView {
             } else {
                 (false, false)
             };
+            let photos_total = s.media.photos.len();
+            let photos: Vec<api::MediaPhoto> = s
+                .media
+                .photos
+                .iter()
+                .take(photo_slice_limit)
+                .cloned()
+                .collect();
+            let files_total = s.media.files.len();
+            let files: Vec<api::MediaFile> = if cur_archive_tab == Some(1) {
+                s.media.files.clone()
+            } else {
+                s.media.files.iter().take(3).cloned().collect()
+            };
+            let group_member_count = s.group_info.members.len();
+            let group = api::GroupInfo {
+                id: s.group_info.id.clone(),
+                name: s.group_info.name.clone(),
+                avatar: s.group_info.avatar.clone(),
+                desc: s.group_info.desc.clone(),
+                total: s.group_info.total,
+                creator_id: s.group_info.creator_id.clone(),
+                admin_ids: s.group_info.admin_ids.clone(),
+                settings: s.group_info.settings.clone(),
+                member_avatars: s.group_info.member_avatars.clone(),
+                members: Vec::new(),
+            };
             (
                 s.show_info,
                 s.lang(),
                 palette(&s.shell_settings.theme),
                 tid,
                 thread,
-                s.media.clone(),
-                s.group_info.clone(),
+                photos,
+                photos_total,
+                files,
+                files_total,
+                group,
+                group_member_count,
                 s.pinned.clone(),
                 s.reminders.clone(),
                 s.todos.clone(),
                 s.todo_loading,
-                s.messages.clone(),
                 s.info_tab,
                 s.poll_cache.clone(),
                 s.saved_files.clone(),
@@ -1376,12 +1515,14 @@ impl Render for InfoPanelView {
         self.sync_placeholders(lang, window, cx);
         self.fetch_auto_delete_if_needed(&tid, cx);
 
-        let all_links = collect_all_links(&media, &messages);
-
         if let Some(atab) = self.archive_tab {
+            let all_links = self.cached_links.clone();
             return self.render_archive_view(
                 atab,
-                &media,
+                &photos,
+                photos_total,
+                &files,
+                files_total,
                 &all_links,
                 &saved_files,
                 &downloading_files,
@@ -1391,6 +1532,8 @@ impl Render for InfoPanelView {
             );
         }
 
+        let all_links = &self.cached_links;
+
         let is_group = thread.group;
         let is_oa = thread.oa;
         let is_cloud = thread.cloud;
@@ -1399,7 +1542,7 @@ impl Render for InfoPanelView {
             group
                 .total
                 .max(thread.member)
-                .max(group.members.len() as i64)
+                .max(group_member_count as i64)
         } else {
             thread.member
         };
@@ -2175,7 +2318,7 @@ impl Render for InfoPanelView {
                 ));
 
             if !is_closed("media") {
-                if media.photos.is_empty() {
+                if photos_total == 0 {
                     sec_media = sec_media.child(
                         div()
                             .text_size(px(11.5))
@@ -2189,7 +2332,7 @@ impl Render for InfoPanelView {
                 } else {
                     let view_all_ph = cx.entity().clone();
                     sec_media = sec_media
-                        .child(self.render_photo_grid_3col(&media.photos, 6, pal, cx))
+                        .child(self.render_photo_grid_3col(&photos, 6, pal, cx))
                         .child(
                             div()
                                 .id("info-see-all-ph")
@@ -2211,11 +2354,11 @@ impl Render for InfoPanelView {
                                         cx.notify();
                                     });
                                 })
-                                .child(if media.photos.len() > 6 {
+                                .child(if photos_total > 6 {
                                     format!(
                                         "{} ({})",
                                         t(lang, "Xem tất cả", "View all"),
-                                        media.photos.len()
+                                        photos_total
                                     )
                                 } else {
                                     t(lang, "Xem tất cả", "View all").to_string()
@@ -2244,7 +2387,7 @@ impl Render for InfoPanelView {
                 ));
 
             if !is_closed("files") {
-                if media.files.is_empty() {
+                if files_total == 0 {
                     sec_files = sec_files.child(
                         div()
                             .text_size(px(11.5))
@@ -2256,7 +2399,7 @@ impl Render for InfoPanelView {
                             )),
                     );
                 } else {
-                    for (i, f) in media.files.iter().take(3).enumerate() {
+                    for (i, f) in files.iter().take(3).enumerate() {
                         sec_files = sec_files.child(self.render_file_row(
                             i,
                             f,
@@ -2288,11 +2431,11 @@ impl Render for InfoPanelView {
                                     cx.notify();
                                 });
                             })
-                            .child(if media.files.len() > 3 {
+                            .child(if files_total > 3 {
                                 format!(
                                     "{} ({})",
                                     t(lang, "Xem tất cả", "View all"),
-                                    media.files.len()
+                                    files_total
                                 )
                             } else {
                                 t(lang, "Xem tất cả", "View all").to_string()
@@ -5138,6 +5281,7 @@ pub fn render_group_card(
         is_leader,
         is_admin,
         my_uid,
+        group_member_count,
     ) = {
         let s = store.read(cx);
         let thread = s.active_thread().cloned().unwrap_or_default();
@@ -5152,17 +5296,40 @@ pub fn render_group_card(
         } else {
             (false, false)
         };
+        let group_member_count = s.group_info.members.len();
+        let group = api::GroupInfo {
+            id: s.group_info.id.clone(),
+            name: s.group_info.name.clone(),
+            avatar: s.group_info.avatar.clone(),
+            desc: s.group_info.desc.clone(),
+            total: s.group_info.total,
+            creator_id: s.group_info.creator_id.clone(),
+            admin_ids: s.group_info.admin_ids.clone(),
+            settings: s.group_info.settings.clone(),
+            member_avatars: s.group_info.member_avatars.clone(),
+            members: if s.group_popup_members {
+                s.group_info.members.clone()
+            } else {
+                s.group_info.members.iter().take(5).cloned().collect()
+            },
+        };
+        let media = api::Media {
+            photos: s.media.photos.iter().take(4).cloned().collect(),
+            files: Vec::new(),
+            links: Vec::new(),
+        };
         (
             s.lang(),
             palette(&s.shell_settings.theme),
             thread,
-            s.group_info.clone(),
-            s.media.clone(),
+            group,
+            media,
             s.group_popup_settings,
             s.group_popup_members,
             is_leader,
             is_admin,
             current_uid(s),
+            group_member_count,
         )
     };
 
@@ -5186,7 +5353,7 @@ pub fn render_group_card(
         group
             .total
             .max(thread.member)
-            .max(group.members.len() as i64)
+            .max(group_member_count as i64)
     } else {
         thread.member
     };
