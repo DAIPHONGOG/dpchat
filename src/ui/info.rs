@@ -349,6 +349,9 @@ pub struct InfoPanelView {
     archive_link_limit: usize,
     cached_links_key: (String, usize, usize, u64),
     cached_links: Vec<api::MediaLink>,
+    cached_polls_tid: String,
+    cached_polls_rev: u64,
+    cached_polls: Vec<api::PollHistoryEntry>,
     collapsed: HashSet<&'static str>,
     editing_name: bool,
     auto_del_ttl: i64,
@@ -390,6 +393,9 @@ impl InfoPanelView {
                 this.archive_link_limit = 50;
                 this.cached_links_key = (String::new(), 0, 0, 0);
                 this.cached_links.clear();
+                this.cached_polls_tid.clear();
+                this.cached_polls_rev = 0;
+                this.cached_polls.clear();
                 this.editing_name = false;
                 this.auto_del_open = false;
                 this.group_link.clear();
@@ -460,6 +466,9 @@ impl InfoPanelView {
             archive_link_limit: 50,
             cached_links_key: (String::new(), 0, 0, 0),
             cached_links: Vec::new(),
+            cached_polls_tid: String::new(),
+            cached_polls_rev: 0,
+            cached_polls: Vec::new(),
             collapsed,
             editing_name: false,
             auto_del_ttl: 0,
@@ -505,6 +514,39 @@ impl InfoPanelView {
             let _ = this.update(cx, |view, cx| {
                 if view.auto_del_tid == tid_check {
                     view.auto_del_ttl = ttl;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Nạp danh sách bình chọn nhóm từ SQLite hoàn toàn trên luồng nền (`spawn_bg` + `spawn_blocking`)
+    /// và lưu cache theo `(tid, messages_rev)`, tuyệt đối không quét `LIKE '%poll%'` đồng bộ trên luồng UI.
+    fn fetch_polls_if_needed(&mut self, tid: &str, messages_rev: u64, cx: &mut Context<Self>) {
+        if tid.is_empty()
+            || (self.cached_polls_tid == tid && self.cached_polls_rev == messages_rev)
+        {
+            return;
+        }
+        if self.cached_polls_tid != tid {
+            self.cached_polls.clear();
+            self.cached_polls_tid = tid.to_string();
+        }
+        self.cached_polls_rev = messages_rev;
+        let tid_bg = tid.to_string();
+        let tid_check = tid.to_string();
+        cx.spawn(async move |this, cx| {
+            let list = spawn_bg(async move {
+                tokio::task::spawn_blocking(move || api::polls_for_thread(&tid_bg))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = this.update(cx, |view, cx| {
+                if view.cached_polls_tid == tid_check && view.cached_polls_rev == messages_rev {
+                    view.cached_polls = list;
                     cx.notify();
                 }
             });
@@ -1426,6 +1468,7 @@ impl Render for InfoPanelView {
             is_leader,
             is_admin,
             my_uid,
+            messages_rev,
         ) = {
             let s = self.store.read(cx);
             if !s.show_info {
@@ -1505,6 +1548,7 @@ impl Render for InfoPanelView {
                 is_leader,
                 is_admin,
                 current_uid(s),
+                s.messages_rev,
             )
         };
 
@@ -1514,6 +1558,9 @@ impl Render for InfoPanelView {
 
         self.sync_placeholders(lang, window, cx);
         self.fetch_auto_delete_if_needed(&tid, cx);
+        if thread.group {
+            self.fetch_polls_if_needed(&tid, messages_rev, cx);
+        }
 
         if let Some(atab) = self.archive_tab {
             let all_links = self.cached_links.clone();
@@ -2681,12 +2728,12 @@ impl Render for InfoPanelView {
             body = body.child(pin_sec);
         }
 
-        // 6) BÌNH CHỌN (Group only)
+        // 6) BÌNH CHỌN (Group only) — đọc từ cache nạp nền, không bao giờ chặn luồng UI bằng SQLite.
         if is_group {
-            let raw_polls = api::polls_for_thread(&tid);
             let mut need_hyd = Vec::new();
-            let polls: Vec<(api::PollInfo, i64)> = raw_polls
-                .into_iter()
+            let polls: Vec<(api::PollInfo, i64)> = self
+                .cached_polls
+                .iter()
                 .map(|e| {
                     let p = if let Some(cached) = poll_cache.get(&e.poll.poll_id) {
                         let mut merged = cached.clone();
@@ -2704,7 +2751,7 @@ impl Render for InfoPanelView {
                         {
                             need_hyd.push(e.poll.poll_id);
                         }
-                        e.poll
+                        e.poll.clone()
                     };
                     (p, e.ts)
                 })
