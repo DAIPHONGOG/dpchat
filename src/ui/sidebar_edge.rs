@@ -9,7 +9,7 @@
 //!   (Đỏ nổi bật hoặc Theo màu Primary kèm chữ tương phản WCAG) khi có tin chưa đọc.
 //! - Hỗ trợ kéo dọc lên/xuống dạng slime (co giãn đuôi theo tốc độ kéo) và nhớ vị trí Y.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, BoxShadow, ElementId, Entity, FontWeight,
@@ -19,7 +19,7 @@ use gpui::{
 };
 
 use crate::api;
-use crate::app::{AppStore, CollapsedPeekBubble, chat_actions};
+use crate::app::{AppStore, CollapsedPeekBubble, LiquidBridgeKind, chat_actions};
 use crate::i18n::{Lang, t};
 use crate::ui::common::{count_badge, render_avatar};
 use crate::ui::icons::{IconKind, icon};
@@ -200,21 +200,121 @@ impl DropletGeom {
         pb.build().ok()
     }
 
-    fn build_specular_path(&self, origin: Point<Pixels>) -> Option<Path> {
+    fn build_specular_path(
+        &self,
+        origin: Point<Pixels>,
+        inset_delta: f32,
+        thick_delta: f32,
+    ) -> Option<Path> {
         let c = self.control_points();
-        if c.eff_w < 14.0 {
+        if c.eff_w < 12.0 {
             return None;
         }
-        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-        // Nét ánh sáng thuỷ tinh siêu mảnh (0.85px), ngắn gọn ôm vai trên-phải của giọt
-        let mut pb = PathBuilder::stroke(px(0.85));
-        pb.move_to(pt(c.eff_w * 0.62, c.mid_y - c.belly_top * 0.54));
-        pb.cubic_bezier_to(
-            pt(c.eff_w - 2.3, c.mid_y - c.belly_top * 0.02),
-            pt(c.eff_w - 2.1, c.mid_y - c.belly_top * 0.36),
-            pt(c.eff_w - 2.2, c.mid_y - c.belly_top * 0.16),
+        // Lấy mẫu chính xác đoạn cubic Bezier vai trên-phải B(t) và dịch vào theo pháp tuyến đơn vị N(t),
+        // tạo dải sáng hình trăng lưỡi liềm thuôn nhọn về 0px ở cả 2 đầu (ôm khít đường cong ở mọi kích cỡ/skew).
+        let p0 = (c.inf_x, c.inf_top_y);
+        let p1 = (
+            c.inf_x + (c.eff_w - c.inf_x) * 0.65,
+            c.inf_top_y + (c.mid_y - c.inf_top_y) * 0.22,
         );
+        let p2 = (c.eff_w, c.mid_y - c.belly_top);
+        let p3 = (c.eff_w, c.mid_y);
+
+        let eval = |t: f32| -> (f32, f32, f32, f32) {
+            let mt = 1.0 - t;
+            let x = mt * mt * mt * p0.0
+                + 3.0 * mt * mt * t * p1.0
+                + 3.0 * mt * t * t * p2.0
+                + t * t * t * p3.0;
+            let y = mt * mt * mt * p0.1
+                + 3.0 * mt * mt * t * p1.1
+                + 3.0 * mt * t * t * p2.1
+                + t * t * t * p3.1;
+            let dx = 3.0 * mt * mt * (p1.0 - p0.0)
+                + 6.0 * mt * t * (p2.0 - p1.0)
+                + 3.0 * t * t * (p3.0 - p2.0);
+            let dy = 3.0 * mt * mt * (p1.1 - p0.1)
+                + 6.0 * mt * t * (p2.1 - p1.1)
+                + 3.0 * t * t * (p3.1 - p2.1);
+            let len = dx.hypot(dy).max(1e-4);
+            // Đường cong đi xuống-phải -> pháp tuyến hướng vào trong (xuống-trái): (-dy/len, dx/len)
+            (x, y, -dy / len, dx / len)
+        };
+
+        let inset = ((c.eff_w * 0.115).clamp(1.7, 3.4) + inset_delta).max(0.8);
+        let max_thick = ((c.eff_w * 0.08).clamp(1.15, 2.1) + thick_delta).max(0.6);
+        let t_start = 0.14f32;
+        let t_end = 0.80f32;
+        const STEPS: usize = 14;
+        let mut outer = Vec::with_capacity(STEPS + 1);
+        let mut inner = Vec::with_capacity(STEPS + 1);
+        for i in 0..=STEPS {
+            let u = i as f32 / STEPS as f32;
+            let t = t_start + (t_end - t_start) * u;
+            let (x, y, nx, ny) = eval(t);
+            // Thuôn nhọn mềm về 0px ở hai đầu mút, nở đỉnh nhẹ ở vùng vai trên (u ~ 0.40)
+            let env = (std::f32::consts::PI * u).sin().max(0.0).powf(1.35) * (1.12 - 0.24 * u);
+            let thick = max_thick * env;
+            outer.push((x + nx * inset, y + ny * inset));
+            inner.push((x + nx * (inset + thick), y + ny * (inset + thick)));
+        }
+
+        let pt = |xy: (f32, f32)| point(origin.x + px(xy.0), origin.y + px(xy.1));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(pt(outer[0]));
+        for &p in &outer[1..] {
+            pb.line_to(pt(p));
+        }
+        for &p in inner[1..STEPS].iter().rev() {
+            pb.line_to(pt(p));
+        }
+        pb.close();
         pb.build().ok()
+    }
+
+    /// Dựng vùng sáng khối 3D dưới bề mặt (subsurface dome) dịch về vai trên-phải `(68%, 36%)` bên trong giọt.
+    fn build_dome_path(&self, origin: Point<Pixels>, scale: f32) -> Option<Path> {
+        let c = self.control_points();
+        let rx = (c.eff_w * 0.44 * scale).max(2.5);
+        let ry = ((c.bot_y - c.top_y) * 0.27 * scale).max(6.0);
+        let cx = (c.eff_w * 0.62).min(c.eff_w - rx * 0.55).max(rx * 0.6);
+        let cy = c.top_y + (c.bot_y - c.top_y) * 0.37;
+        let k = 0.552_284_8_f32;
+        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+        let mut pb = PathBuilder::fill();
+        pb.move_to(pt(cx, cy - ry));
+        pb.cubic_bezier_to(
+            pt(cx + rx, cy),
+            pt(cx + rx * k, cy - ry),
+            pt(cx + rx, cy - ry * k),
+        );
+        pb.cubic_bezier_to(
+            pt(cx, cy + ry),
+            pt(cx + rx, cy + ry * k),
+            pt(cx + rx * k, cy + ry),
+        );
+        pb.cubic_bezier_to(
+            pt(cx - rx, cy),
+            pt(cx - rx * k, cy + ry),
+            pt(cx - rx, cy + ry * k),
+        );
+        pb.cubic_bezier_to(
+            pt(cx, cy - ry),
+            pt(cx - rx, cy - ry * k),
+            pt(cx - rx * k, cy - ry),
+        );
+        pb.close();
+        pb.build().ok()
+    }
+
+    /// Biến dạng kích thước giọt nước theo cặp hệ số `(sx, sy)` bảo toàn thể tích (Eject / Absorb / Hover).
+    pub fn with_scale(&self, sx: f32, sy: f32) -> Self {
+        Self {
+            width: (self.width * sx).clamp(12.0, 56.0),
+            height: (self.height * sy).clamp(48.0, 184.0),
+            fullness: self.fullness,
+            skew: self.skew,
+        }
     }
 
     /// Tạo bản mở rộng nhẹ về phía bụng phải để vẽ hào quang lỏng (liquid glow) khi có tin chưa đọc.
@@ -226,6 +326,280 @@ impl DropletGeom {
             skew: self.skew,
         }
     }
+}
+
+/// Các nhịp biến dạng đàn hồi bảo toàn thể tích của giọt nước slime (khớp 100% keyframes demo).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropletPulseKind {
+    /// Tách bubble ra khỏi giọt (`340ms`): nở 1.22×/0.90y -> nảy ngược 0.93×/1.05y -> 1.0.
+    Eject,
+    /// Hút nhập bubble vào giọt (`440ms`): nở mạnh 1.30×/0.86y -> 0.90×/1.08y -> 1.06×/0.98y -> 1.0.
+    Absorb,
+    /// Nhún nhẹ khi rê chuột vào giọt (`240ms`): 1.13×/0.97y -> 1.05×/1.02y -> 1.08×/1.015y.
+    HoverBounce,
+}
+
+#[inline]
+fn lerp_kf(keys: &[(f32, f32, f32)], t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    for w in keys.windows(2) {
+        let (t0, sx0, sy0) = w[0];
+        let (t1, sx1, sy1) = w[1];
+        if t <= t1 {
+            let local = if (t1 - t0).abs() < 1e-5 {
+                1.0
+            } else {
+                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)
+            };
+            // Smoothstep trong từng chặng keyframe cho cảm giác chất lỏng mềm
+            let s = local * local * (3.0 - 2.0 * local);
+            return (sx0 + (sx1 - sx0) * s, sy0 + (sy1 - sy0) * s);
+        }
+    }
+    let last = keys[keys.len() - 1];
+    (last.1, last.2)
+}
+
+/// Trả về cặp `(scale_x, scale_y)` của nhịp giọt nước ở thời điểm `elapsed_secs`,
+/// hoặc `None` khi nhịp đã kết thúc hoàn toàn.
+pub fn droplet_pulse_scales(kind: DropletPulseKind, elapsed_secs: f32) -> Option<(f32, f32)> {
+    let dur = match kind {
+        DropletPulseKind::Eject => 0.34f32,
+        DropletPulseKind::Absorb => 0.44f32,
+        DropletPulseKind::HoverBounce => 0.24f32,
+    };
+    if elapsed_secs < 0.0 {
+        return Some((1.0, 1.0));
+    }
+    if elapsed_secs >= dur {
+        return None;
+    }
+    let t = (elapsed_secs / dur).clamp(0.0, 1.0);
+    let pair = match kind {
+        DropletPulseKind::Eject => lerp_kf(
+            &[
+                (0.00, 1.00, 1.00),
+                (0.25, 1.22, 0.90),
+                (0.58, 0.93, 1.05),
+                (1.00, 1.00, 1.00),
+            ],
+            t,
+        ),
+        DropletPulseKind::Absorb => lerp_kf(
+            &[
+                (0.00, 1.00, 1.00),
+                (0.26, 1.30, 0.86),
+                (0.56, 0.90, 1.08),
+                (0.82, 1.06, 0.98),
+                (1.00, 1.00, 1.00),
+            ],
+            t,
+        ),
+        DropletPulseKind::HoverBounce => lerp_kf(
+            &[
+                (0.00, 1.00, 1.00),
+                (0.38, 1.13, 0.97),
+                (0.72, 1.05, 1.02),
+                (1.00, 1.08, 1.015),
+            ],
+            t,
+        ),
+    };
+    Some(pair)
+}
+
+/// Trạng thái một cầu chất lỏng Metaball Split / Join đang chạy ở 120Hz.
+#[derive(Clone, Debug)]
+pub struct LiquidBridgeState {
+    pub mode: LiquidBridgeKind,
+    pub started_at: Instant,
+    pub dur_ms: u64,
+    pub bubble_center_y: f32,
+}
+
+impl LiquidBridgeState {
+    pub fn new(mode: LiquidBridgeKind, bubble_center_y: f32) -> Self {
+        Self {
+            mode,
+            started_at: Instant::now(),
+            dur_ms: match mode {
+                LiquidBridgeKind::Split => 250,
+                LiquidBridgeKind::Join => 280,
+            },
+            bubble_center_y,
+        }
+    }
+
+    pub fn raw_t(&self, now: Instant) -> f32 {
+        let elapsed_ms = now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0;
+        elapsed_ms / (self.dur_ms as f32)
+    }
+}
+
+/// Dựng hình cổ chất lỏng Metaball lõm giữa 2 tâm `(ax, ay)` bán kính `r_a` và `(bx, by)` bán kính `r_b`,
+/// với hệ số thắt eo `pinch` (càng nhỏ eo càng mảnh như sắp đứt).
+#[allow(clippy::too_many_arguments)]
+pub fn build_metaball_neck_path(
+    origin: Point<Pixels>,
+    ax: f32,
+    ay: f32,
+    r_a: f32,
+    bx: f32,
+    by: f32,
+    r_b: f32,
+    pinch: f32,
+) -> Option<Path> {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len = dx.hypot(dy).max(1.0);
+    let nx = -dy / len;
+    let ny = dx / len;
+    let mx = (ax + bx) * 0.5;
+    let my = (ay + by) * 0.5;
+    let waist = (r_a.min(r_b) * pinch).max(0.4);
+
+    let a_top = (ax + nx * r_a, ay + ny * r_a);
+    let a_bot = (ax - nx * r_a, ay - ny * r_a);
+    let b_top = (bx + nx * r_b, by + ny * r_b);
+    let b_bot = (bx - nx * r_b, by - ny * r_b);
+    let c_top = (mx + nx * waist, my + ny * waist);
+    let c_bot = (mx - nx * waist, my - ny * waist);
+
+    // Nâng bậc chính xác quadratic Bezier (p0, q, p2) -> cubic Bezier để vẽ chuẩn trên GPUI PathBuilder.
+    let quad_to_cubic = |p0: (f32, f32), q: (f32, f32), p2: (f32, f32)| {
+        let c1 = (
+            p0.0 + (2.0 / 3.0) * (q.0 - p0.0),
+            p0.1 + (2.0 / 3.0) * (q.1 - p0.1),
+        );
+        let c2 = (
+            p2.0 + (2.0 / 3.0) * (q.0 - p2.0),
+            p2.1 + (2.0 / 3.0) * (q.1 - p2.1),
+        );
+        (c1, c2)
+    };
+    let pt = |xy: (f32, f32)| point(origin.x + px(xy.0), origin.y + px(xy.1));
+
+    let (t1, t2) = quad_to_cubic(a_top, c_top, b_top);
+    let (b1, b2) = quad_to_cubic(b_bot, c_bot, a_bot);
+
+    let mut pb = PathBuilder::fill();
+    pb.move_to(pt(a_top));
+    pb.cubic_bezier_to(pt(b_top), pt(t1), pt(t2));
+    pb.line_to(pt(b_bot));
+    pb.cubic_bezier_to(pt(a_bot), pt(b1), pt(b2));
+    pb.close();
+    pb.build().ok()
+}
+
+/// Lớp overlay vẽ toàn bộ cầu chất lỏng Metaball Split & Join đang hoạt động (nằm dưới stack bubble).
+#[allow(clippy::too_many_arguments)]
+pub fn render_liquid_bridges(
+    bridges: &[LiquidBridgeState],
+    drop_w: f32,
+    drop_h: f32,
+    drop_y: f32,
+    stage_h: f32,
+    base_rgb: u32,
+    accent_rgb: u32,
+) -> Option<AnyElement> {
+    if bridges.is_empty() {
+        return None;
+    }
+    let now = Instant::now();
+    let clear_left = (drop_w + 14.0).round();
+    let ax = (drop_w * 0.62).max(6.0);
+    let ay = drop_y;
+    let mut active_shapes: Vec<(f32, f32, f32, f32, f32, f32)> = Vec::new();
+    for br in bridges {
+        let raw_t = br.raw_t(now);
+        if !(0.0..1.0).contains(&raw_t) {
+            continue;
+        }
+        match br.mode {
+            LiquidBridgeKind::Split => {
+                let ease = 1.0 - (1.0 - raw_t).powf(2.4);
+                let bx = ax + (clear_left + 10.0 - ax) * ease;
+                let by = ay + (br.bubble_center_y - ay) * ease;
+                let r_a = (drop_h * 0.24 * (1.0 - raw_t * 0.68)).max(4.0);
+                let r_b = (16.0 * (1.0 - raw_t * 0.85)).max(2.0);
+                let pinch = (0.58 * (1.0 - raw_t * 0.94)).max(0.05);
+                let alpha = (std::f32::consts::PI * raw_t)
+                    .sin()
+                    .max(0.0)
+                    .powf(0.55)
+                    * (1.0 - raw_t * 0.45);
+                if alpha > 0.01 {
+                    active_shapes.push((bx, by, r_a, r_b, pinch, alpha));
+                }
+            }
+            LiquidBridgeKind::Join => {
+                let u = ((raw_t - 0.10) / 0.82).clamp(0.0, 1.0);
+                if u <= 0.0 {
+                    continue;
+                }
+                let pull = u * u * (3.0 - 2.0 * u);
+                let bx = clear_left + 6.0 + (ax - (clear_left + 6.0)) * pull;
+                let by = br.bubble_center_y + (ay - br.bubble_center_y) * pull;
+                let r_a = drop_h * (0.14 + 0.14 * (std::f32::consts::PI * u).sin());
+                let r_b = (15.0 * (1.0 - pull * 0.35)).max(3.0);
+                let pinch = 0.24 + 0.52 * pull;
+                let alpha = (std::f32::consts::PI * u).sin().max(0.0) * 0.92;
+                if alpha > 0.01 {
+                    active_shapes.push((bx, by, r_a, r_b, pinch, alpha));
+                }
+            }
+        }
+    }
+    if active_shapes.is_empty() {
+        return None;
+    }
+
+    let overlay_w = clear_left + 32.0;
+    let el = canvas(
+        move |_bounds, _window, _cx| {},
+        move |bounds, _, window, _cx| {
+            let origin = bounds.origin;
+            for &(bx, by, r_a, r_b, pinch, alpha) in &active_shapes {
+                if let Some(path) =
+                    build_metaball_neck_path(origin, ax, ay, r_a, bx, by, r_b, pinch)
+                {
+                    let c_left = hexa(base_rgb, (0.92 * alpha).clamp(0.0, 1.0));
+                    let c_right = hexa(accent_rgb, (0.18 * alpha).clamp(0.0, 1.0));
+                    window.paint_path(
+                        path,
+                        linear_gradient(
+                            90.0,
+                            linear_color_stop(c_left, 0.0),
+                            linear_color_stop(c_right, 1.0),
+                        ),
+                    );
+                }
+            }
+        },
+    )
+    .absolute()
+    .left_0()
+    .top_0()
+    .w(px(overlay_w))
+    .h(px(stage_h));
+
+    Some(el.into_any_element())
+}
+
+/// Đường cong bung đàn hồi mềm (`ease-elastic-soft`, khớp `cubic-bezier(0.22, 1.30, 0.36, 1)` với đỉnh vượt ~1.049).
+#[inline]
+pub fn ease_elastic_soft(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let c1 = 1.15f32;
+    let c3 = c1 + 1.0;
+    let u = t - 1.0;
+    1.0 + c3 * u * u * u + c1 * u * u
 }
 
 /// Đường cong trượt mượt chuẩn drawer (`ease-out-quart`, phản hồi tức thì và êm khi dừng).
@@ -328,46 +702,47 @@ fn build_droplet_canvas(
     let cw = geom.canvas_width();
     let ch = geom.canvas_height();
     let sidebar_bg_rgb = if pal.is_dark { 0x0b0f17 } else { 0xffffff };
-    // Khi có tin chưa đọc: liquid dye đậm căng ở bụng phải.
+    // Khi có tin chưa đọc: liquid dye sâu 2 lớp (nền đậm mượt từ tường + nhấn căng sáng mép bụng phải).
     let dye_left = if pal.is_dark {
-        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.26), 0.78)
+        hexa(mix_rgb(sidebar_bg_rgb, drop_base_rgb, 0.28), 0.78)
     } else {
         hexa(mix_rgb(0xffffff, drop_base_rgb, 0.26), 0.82)
     };
-    let dye_right = if pal.is_dark {
-        hex(mix_rgb(drop_base_rgb, 0xffffff, 0.14))
+    let dye_mid = hex(drop_base_rgb);
+    let dye_edge_hi = if pal.is_dark {
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.18), 0.92)
     } else {
-        hex(mix_rgb(drop_base_rgb, 0x0b1220, 0.16))
+        hexa(mix_rgb(drop_base_rgb, 0x0b1220, 0.20), 0.88)
     };
     // Khi chưa có tin mới: phủ sắc nhạt theo màu Primary setup đủ tách biệt nhẹ khỏi nền chung.
     let idle_left_mix = if pal.is_dark {
-        if is_hovered { 0.14 } else { 0.09 }
+        if is_hovered { 0.24 } else { 0.18 }
     } else if is_hovered {
-        0.11
+        0.20
     } else {
-        0.07
+        0.14
     };
     let idle_right_mix = if pal.is_dark {
-        if is_hovered { 0.34 } else { 0.24 }
+        if is_hovered { 0.56 } else { 0.44 }
     } else if is_hovered {
-        0.25
+        0.48
     } else {
-        0.17
+        0.36
     };
     let idle_left = hex(mix_rgb(sidebar_bg_rgb, pal.accent_rgb, idle_left_mix));
     let idle_right = hex(mix_rgb(sidebar_bg_rgb, pal.accent_rgb, idle_right_mix));
 
     // 3 lớp hào quang mỏng siêu dịu (không tạo bậc thô quanh giọt)
-    let glow_1 = hexa(drop_base_rgb, if pal.is_dark { 0.085 } else { 0.055 });
-    let glow_2 = hexa(drop_base_rgb, if pal.is_dark { 0.045 } else { 0.030 });
-    let glow_3 = hexa(drop_base_rgb, if pal.is_dark { 0.020 } else { 0.014 });
+    let glow_1 = hexa(drop_base_rgb, if pal.is_dark { 0.10 } else { 0.065 });
+    let glow_2 = hexa(drop_base_rgb, if pal.is_dark { 0.055 } else { 0.036 });
+    let glow_3 = hexa(drop_base_rgb, if pal.is_dark { 0.024 } else { 0.016 });
 
     let rim_right = if show_unread_dye {
-        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.54), 0.62)
+        hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.72), 0.78)
     } else if pal.is_dark {
-        hexa(pal.accent_rgb, if is_hovered { 0.48 } else { 0.34 })
+        hexa(pal.accent_rgb, if is_hovered { 0.64 } else { 0.52 })
     } else {
-        hexa(pal.accent_rgb, if is_hovered { 0.42 } else { 0.28 })
+        hexa(pal.accent_rgb, if is_hovered { 0.56 } else { 0.44 })
     };
     let rim_left = if show_unread_dye {
         hexa(mix_rgb(drop_base_rgb, 0xffffff, 0.45), 0.0)
@@ -375,17 +750,24 @@ fn build_droplet_canvas(
         hexa(pal.accent_rgb, 0.0)
     };
 
-    let spec_top = hexa(0xffffff, 0.28);
-    let spec_bot = hexa(0xffffff, 0.0);
+    // Lớp dome 3D mềm & phản quang bám pháp tuyến Bezier (hiện dịu lúc idle, sáng trong lúc unread).
+    let dome_outer = hexa(0xffffff, if show_unread_dye { 0.085 } else { 0.032 });
+    let dome_inner = hexa(0xffffff, if show_unread_dye { 0.135 } else { 0.048 });
+    let spec_strength = if show_unread_dye { 1.0f32 } else { 0.28f32 };
+    let spec_halo_top = hexa(0xffffff, 0.24 * spec_strength);
+    let spec_halo_bot = hexa(0xffffff, 0.0);
+    let spec_core_top = hexa(0xffffff, 0.78 * spec_strength);
+    let spec_core_bot = hexa(0xffffff, 0.04 * spec_strength);
+
     canvas(
         move |_bounds, _window, _cx| {},
         move |bounds, _, window, _cx| {
             let origin = bounds.origin;
             if show_unread_dye {
                 for (pad_w, pad_h, col) in [
-                    (3.4f32, 2.4f32, glow_3),
-                    (2.1f32, 1.5f32, glow_2),
-                    (1.0f32, 0.8f32, glow_1),
+                    (3.6f32, 2.6f32, glow_3),
+                    (2.2f32, 1.6f32, glow_2),
+                    (1.1f32, 0.8f32, glow_1),
                 ] {
                     let g = geom.expanded(pad_w, pad_h);
                     if let Some(p) = g.build_fill_path(point(origin.x, origin.y - px(pad_h))) {
@@ -400,31 +782,71 @@ fn build_droplet_canvas(
                         linear_gradient(
                             90.0,
                             linear_color_stop(dye_left, 0.0),
-                            linear_color_stop(dye_right, 0.48),
+                            linear_color_stop(dye_mid, 0.48),
                         ),
                     );
+                    if let Some(edge_path) = geom.build_fill_path(origin) {
+                        window.paint_path(
+                            edge_path,
+                            linear_gradient(
+                                90.0,
+                                linear_color_stop(hexa(drop_base_rgb, 0.0), 0.45),
+                                linear_color_stop(dye_edge_hi, 1.0),
+                            ),
+                        );
+                    }
                 } else {
                     window.paint_path(
                         fill_path,
                         linear_gradient(
                             90.0,
                             linear_color_stop(idle_left, 0.0),
-                            linear_color_stop(idle_right, 0.62),
+                            linear_color_stop(idle_right, 0.75),
                         ),
                     );
                 }
             }
-            if show_unread_dye {
-                if let Some(spec_path) = geom.build_specular_path(origin) {
-                    window.paint_path(
-                        spec_path,
-                        linear_gradient(
-                            150.0,
-                            linear_color_stop(spec_top, 0.0),
-                            linear_color_stop(spec_bot, 0.85),
-                        ),
-                    );
-                }
+            // Khối sáng 3D dưới bề mặt (subsurface liquid dome)
+            if let Some(d_out) = geom.build_dome_path(origin, 1.0) {
+                window.paint_path(
+                    d_out,
+                    linear_gradient(
+                        155.0,
+                        linear_color_stop(dome_outer, 0.0),
+                        linear_color_stop(hexa(0xffffff, 0.0), 0.90),
+                    ),
+                );
+            }
+            if let Some(d_in) = geom.build_dome_path(origin, 0.62) {
+                window.paint_path(
+                    d_in,
+                    linear_gradient(
+                        155.0,
+                        linear_color_stop(dome_inner, 0.0),
+                        linear_color_stop(hexa(0xffffff, 0.0), 0.85),
+                    ),
+                );
+            }
+            // Phản quang liquid bám đúng pháp tuyến Bezier (2 lớp: halo mềm + lõi trăng lưỡi liềm sắc nét)
+            if let Some(spec_halo) = geom.build_specular_path(origin, -0.5, 1.0) {
+                window.paint_path(
+                    spec_halo,
+                    linear_gradient(
+                        162.0,
+                        linear_color_stop(spec_halo_top, 0.05),
+                        linear_color_stop(spec_halo_bot, 0.92),
+                    ),
+                );
+            }
+            if let Some(spec_core) = geom.build_specular_path(origin, 0.0, 0.0) {
+                window.paint_path(
+                    spec_core,
+                    linear_gradient(
+                        162.0,
+                        linear_color_stop(spec_core_top, 0.08),
+                        linear_color_stop(spec_core_bot, 0.96),
+                    ),
+                );
             }
             if let Some(rim_path) = geom.build_rim_path(origin) {
                 window.paint_path(
@@ -432,7 +854,7 @@ fn build_droplet_canvas(
                     linear_gradient(
                         90.0,
                         linear_color_stop(rim_left, 0.0),
-                        linear_color_stop(rim_right, 0.55),
+                        linear_color_stop(rim_right, 0.72),
                     ),
                 );
             }
@@ -722,6 +1144,7 @@ pub fn render_slime_droplet(
     use_primary_dye: bool,
     is_hovered: bool,
     is_dragging: bool,
+    pulse_scale: (f32, f32),
     anim_mode: u8,
     anim_gen: u64,
     pal: Palette,
@@ -729,15 +1152,19 @@ pub fn render_slime_droplet(
     on_mouse_up: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     on_hover: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    // Khi hover nhẹ nhàng nở rộng thêm +1.6px để tạo cảm giác đàn hồi sống động kể cả khi chưa có số
-    let draw_geom = if is_hovered && !is_dragging {
-        DropletGeom {
-            width: (geom.width + 1.6).min(44.0),
-            ..geom
+    // Biến dạng bảo toàn thể tích thực (Eject / Absorb / Hover Bounce) ngay trên hình học Bezier của giọt
+    let (base_sx, base_sy) = if !is_dragging {
+        if (pulse_scale.0 - 1.0).abs() > 0.002 || (pulse_scale.1 - 1.0).abs() > 0.002 {
+            pulse_scale
+        } else if is_hovered {
+            (1.08, 1.015)
+        } else {
+            (1.0, 1.0)
         }
     } else {
-        geom
+        (1.0, 1.0)
     };
+    let draw_geom = geom.with_scale(base_sx, base_sy);
     let cw = draw_geom.canvas_width();
     let ch = draw_geom.canvas_height();
     let anchor_top = center_y_px - (DROPLET_PAD_Y + draw_geom.height * 0.5);
@@ -832,28 +1259,20 @@ pub fn render_slime_droplet(
                 .into_any_element()
         }
     } else {
-        let dur_ms = match anim_mode {
-            2 => 300,
-            1 => 235,
-            _ => 220,
+        let animated_visual: AnyElement = if anim_mode == 0 {
+            visual_inner
+                .with_animation(
+                    ("sidebar-droplet-anim", anim_gen),
+                    Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+                    move |el, delta| {
+                        el.opacity(0.25 + 0.75 * delta)
+                            .ml(px(seam_pad - (1.0 - delta) * 6.0))
+                    },
+                )
+                .into_any_element()
+        } else {
+            visual_inner.into_any_element()
         };
-        let animated_visual = visual_inner.with_animation(
-            ("sidebar-droplet-anim", anim_gen),
-            Animation::new(Duration::from_millis(dur_ms)).with_easing(ease_out_quint()),
-            move |el, delta| match anim_mode {
-                2 => {
-                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 4.2;
-                    el.ml(px(seam_pad + bounce))
-                }
-                1 => {
-                    let bounce = (1.0 - delta) * (delta * std::f32::consts::PI).sin() * 2.5;
-                    el.ml(px(seam_pad + bounce))
-                }
-                _ => el
-                    .opacity(0.25 + 0.75 * delta)
-                    .ml(px(seam_pad - (1.0 - delta) * 6.0)),
-            },
-        );
         div()
             .id("sidebar-slime-droplet")
             .relative()
@@ -1119,10 +1538,11 @@ pub fn render_peek_bubble_stack(
 
     let stack_h = (bubbles.len() as f32) * PEEK_SLOT_PITCH - 8.0;
     let safe_top = clamp_safe_top(drop_y - PEEK_SLOT_H * 0.5, stack_h, stage_h);
+    let droplet_rel_y = drop_y - safe_top - PEEK_SLOT_H * 0.5;
 
     let mut host = div()
         .absolute()
-        .left(px(drop_w + 12.0))
+        .left(px(drop_w + 14.0))
         .top(px(safe_top))
         .w(px(292.0))
         .h(px(stack_h.max(PEEK_SLOT_H)));
@@ -1239,7 +1659,7 @@ pub fn render_peek_bubble_stack(
                                 cx.notify();
                                 cx.spawn(async move |weak, cx| {
                                     cx.background_executor()
-                                        .timer(Duration::from_millis(195))
+                                        .timer(Duration::from_millis(305))
                                         .await;
                                     let _ = weak.update(cx, |s, cx| {
                                         if s.dismiss_exiting_peek_bubble(&tid_fin, exp_gen, true) {
@@ -1280,24 +1700,37 @@ pub fn render_peek_bubble_stack(
                     b.thread_id, b.anim_gen
                 ))),
                 Animation::new(Duration::from_millis(if exiting {
-                    190
+                    300
+                } else if entering {
+                    360
                 } else if promoted {
-                    280
+                    320
                 } else {
-                    230
-                }))
-                .with_easing(ease_out_quint()),
-                move |el, delta| {
-                    let y = from_y + (to_y - from_y) * delta;
+                    280
+                })),
+                move |el, raw_t| {
                     if exiting {
-                        el.top(px(y))
-                            .ml(px(-delta * 22.0))
-                            .opacity((1.0 - delta).max(0.0))
+                        // Join: gia tốc hút chéo về đúng tâm Y của giọt nước, giữ rõ 58% đầu rồi mới tan vào giọt.
+                        let pull = raw_t.powf(2.15);
+                        let y = from_y + (droplet_rel_y - from_y) * pull;
+                        let x = -36.0 * pull;
+                        let op = if raw_t < 0.58 {
+                            1.0
+                        } else {
+                            (1.0 - ((raw_t - 0.58) / 0.38).clamp(0.0, 1.0)).max(0.0)
+                        };
+                        let w = 286.0 - 72.0 * pull * pull;
+                        el.top(px(y)).ml(px(x)).w(px(w)).opacity(op)
                     } else if entering {
-                        el.top(px(y))
-                            .ml(px(-(1.0 - delta) * 20.0))
-                            .opacity(delta)
+                        // Split: bung đàn hồi mềm từ tâm giọt (droplet_rel_y, -34px) ra Slot 0, bật rõ nhanh trong ~110ms.
+                        let e = ease_elastic_soft(raw_t);
+                        let y = droplet_rel_y + (to_y - droplet_rel_y) * e;
+                        let x = -34.0 * (1.0 - e);
+                        let op = (0.15 + (raw_t / 0.31).clamp(0.0, 1.0) * 0.85).min(1.0);
+                        el.top(px(y)).ml(px(x)).opacity(op)
                     } else {
+                        let e = ease_out_quint()(raw_t);
+                        let y = from_y + (to_y - from_y) * e;
                         el.top(px(y))
                     }
                 },
@@ -1332,6 +1765,37 @@ mod tests {
         assert!(dragged.glyph_shift_y() > 0.0);
         assert!(idle.build_fill_path(point(px(0.0), px(0.0))).is_some());
         assert!(idle.build_rim_path(point(px(0.0), px(0.0))).is_some());
+        assert!(idle.build_specular_path(point(px(0.0), px(0.0)), 0.0, 0.0).is_some());
+        assert!(idle.build_dome_path(point(px(0.0), px(0.0)), 1.0).is_some());
+        assert!(dragged.build_specular_path(point(px(0.0), px(0.0)), 0.0, 0.0).is_some());
+    }
+
+    #[test]
+    fn metaball_neck_and_liquid_pulses_produce_valid_geometry_and_curves() {
+        let origin = point(px(0.0), px(0.0));
+        // Cầu Metaball hoạt động cả khi cùng độ cao lẫn lệch dọc giữa giọt và bubble.
+        assert!(build_metaball_neck_path(origin, 12.0, 260.0, 18.0, 44.0, 260.0, 14.0, 0.35).is_some());
+        assert!(build_metaball_neck_path(origin, 12.0, 260.0, 15.0, 42.0, 420.0, 12.0, 0.55).is_some());
+
+        // Eject peak ~1.22x / 0.90y ở 25% của 340ms; kết thúc về None sau 340ms.
+        let (ex, ey) = droplet_pulse_scales(DropletPulseKind::Eject, 0.34 * 0.25).expect("eject peak");
+        assert!((ex - 1.22).abs() < 0.01 && (ey - 0.90).abs() < 0.01);
+        assert!(droplet_pulse_scales(DropletPulseKind::Eject, 0.35).is_none());
+
+        // Absorb peak ~1.30x / 0.86y ở 26% của 440ms; kết thúc về None sau 440ms.
+        let (ax, ay) = droplet_pulse_scales(DropletPulseKind::Absorb, 0.44 * 0.26).expect("absorb peak");
+        assert!((ax - 1.30).abs() < 0.01 && (ay - 0.86).abs() < 0.01);
+        assert!(droplet_pulse_scales(DropletPulseKind::Absorb, 0.45).is_none());
+
+        // HoverBounce nở nhẹ ở 38% của 240ms.
+        let (hx, hy) = droplet_pulse_scales(DropletPulseKind::HoverBounce, 0.24 * 0.38).expect("hover peak");
+        assert!((hx - 1.13).abs() < 0.01 && (hy - 0.97).abs() < 0.01);
+        assert!(droplet_pulse_scales(DropletPulseKind::HoverBounce, 0.25).is_none());
+
+        // ease_elastic_soft vượt nhẹ > 1.0 rồi về đúng 1.0.
+        assert_eq!(ease_elastic_soft(0.0), 0.0);
+        assert!(ease_elastic_soft(0.55) > 1.0);
+        assert_eq!(ease_elastic_soft(1.0), 1.0);
     }
 
     #[test]

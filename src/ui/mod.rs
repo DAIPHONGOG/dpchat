@@ -89,7 +89,12 @@ pub struct RootShell {
     peek_popover_hovered: bool,
     droplet_anim_mode: u8,
     droplet_anim_gen: u64,
+    last_droplet_eject_gen: u64,
     last_droplet_absorb_gen: u64,
+    last_liquid_cue_seq: u64,
+    droplet_pulse: Option<(sidebar_edge::DropletPulseKind, std::time::Instant)>,
+    active_bridges: Vec<sidebar_edge::LiquidBridgeState>,
+    liquid_anim_running: bool,
     was_droplet_sprouted: bool,
     unread_peek_closing: bool,
     unread_peek_anim_gen: u64,
@@ -298,7 +303,12 @@ impl RootShell {
             peek_popover_hovered: false,
             droplet_anim_mode: 0,
             droplet_anim_gen: 0,
+            last_droplet_eject_gen: 0,
             last_droplet_absorb_gen: 0,
+            last_liquid_cue_seq: 0,
+            droplet_pulse: None,
+            active_bridges: Vec::new(),
+            liquid_anim_running: false,
             was_droplet_sprouted: false,
             unread_peek_closing: false,
             unread_peek_anim_gen: 0,
@@ -322,6 +332,83 @@ impl RootShell {
             hover_edge_seq: 0,
             _subs: subs,
         }
+    }
+
+    /// Vòng chạy 120Hz cho cầu chất lỏng Metaball (Split / Join) và nhịp co giãn giọt nước (Eject / Absorb / Hover),
+    /// tự ngủ về `0% CPU` ngay khi mọi hoạt ảnh kết thúc.
+    fn start_liquid_anim_loop(&mut self, cx: &mut Context<Self>) {
+        if self.liquid_anim_running {
+            return;
+        }
+        self.liquid_anim_running = true;
+        cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let now = std::time::Instant::now();
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        this.active_bridges.retain(|br| br.raw_t(now) < 1.0);
+                        if let Some((kind, t0)) = this.droplet_pulse {
+                            let elapsed = now.saturating_duration_since(t0).as_secs_f32();
+                            if sidebar_edge::droplet_pulse_scales(kind, elapsed).is_none() {
+                                this.droplet_pulse = None;
+                            }
+                        }
+                        cx.notify();
+                        if this.active_bridges.is_empty() && this.droplet_pulse.is_none() {
+                            this.liquid_anim_running = false;
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn trigger_droplet_pulse(
+        &mut self,
+        kind: sidebar_edge::DropletPulseKind,
+        delay_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if delay_ms == 0 {
+            self.droplet_pulse = Some((kind, std::time::Instant::now()));
+            self.start_liquid_anim_loop(cx);
+            return;
+        }
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.droplet_pulse = Some((kind, std::time::Instant::now()));
+                this.start_liquid_anim_loop(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_liquid_bridge(
+        &mut self,
+        mode: crate::app::LiquidBridgeKind,
+        bubble_center_y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_bridges.len() >= 8 {
+            self.active_bridges.remove(0);
+        }
+        self.active_bridges
+            .push(sidebar_edge::LiquidBridgeState::new(mode, bubble_center_y));
+        self.start_liquid_anim_loop(cx);
     }
 
     /// Khởi chạy vòng vật lý lò xo slime 120Hz (bám Y mềm + rung thạch khi thả tay, tự ngủ về 0% CPU khi dừng).
@@ -1152,8 +1239,8 @@ impl Render for RootShell {
 
         let (logged_in, me_name, theme_name, primary_color, rail_tab, has_active, show_info,
             compact_sidebar_open, desktop_sidebar_collapsed, collapsed_drawer_open,
-            unread_peek_open, info_drawer_gen, droplet_absorb_gen,
-            total_visible_unread, peek_bubbles, sidebar_reveal_mode, drop_w, drop_h, drop_full,
+            unread_peek_open, info_drawer_gen, droplet_eject_gen, droplet_absorb_gen,
+            pending_liquid_cues, total_visible_unread, peek_bubbles, sidebar_reveal_mode, drop_w, drop_h, drop_full,
             drop_color_mode, cfg_drop_y_ratio, bubble_ttl_ms, bubble_timer_bar, sticker_open, toast, toast_error,
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
@@ -1173,7 +1260,9 @@ impl Render for RootShell {
                 s.collapsed_drawer_open,
                 s.unread_peek_open,
                 s.info_drawer_gen,
+                s.droplet_eject_gen,
                 s.droplet_absorb_gen,
+                s.pending_liquid_cues.clone(),
                 s.total_visible_unread(),
                 s.collapsed_peek_bubbles.clone(),
                 s.shell_settings.sidebar_reveal_mode.clone(),
@@ -1655,8 +1744,35 @@ impl Render for RootShell {
                 body = body.child(scrim).child(drawer);
             }
 
-            // 2) Khi đang thu gọn hoàn toàn: dải cảm ứng mép trái (Mode Hover), Quick Unread Peek & Stack Bubble tin mới
+            // 2) Khi đang thu gọn hoàn toàn: dải cảm ứng mép trái (Mode Hover), cầu Metaball, Quick Unread Peek & Stack Bubble tin mới
             if effective_collapsed && !show_floating_nav {
+                for cue in &pending_liquid_cues {
+                    if cue.seq > self.last_liquid_cue_seq {
+                        self.last_liquid_cue_seq = cue.seq;
+                        let stack_h =
+                            (cue.stack_len.max(1) as f32) * sidebar_edge::PEEK_SLOT_PITCH - 8.0;
+                        let safe_top = sidebar_edge::clamp_safe_top(
+                            drop_center_y - sidebar_edge::PEEK_SLOT_H * 0.5,
+                            stack_h,
+                            stage_h_f32,
+                        );
+                        let bubble_cy = safe_top
+                            + (cue.slot_idx as f32) * sidebar_edge::PEEK_SLOT_PITCH
+                            + sidebar_edge::PEEK_SLOT_H * 0.5;
+                        self.spawn_liquid_bridge(cue.kind, bubble_cy, cx);
+                        if cue.kind == crate::app::LiquidBridgeKind::Join {
+                            self.trigger_droplet_pulse(
+                                sidebar_edge::DropletPulseKind::Absorb,
+                                190,
+                                cx,
+                            );
+                        }
+                    }
+                }
+                if droplet_eject_gen != self.last_droplet_eject_gen {
+                    self.last_droplet_eject_gen = droplet_eject_gen;
+                    self.trigger_droplet_pulse(sidebar_edge::DropletPulseKind::Eject, 0, cx);
+                }
                 if is_hover_mode {
                     let strip = div()
                         .id("desktop-left-hover-strip")
@@ -1747,7 +1863,23 @@ impl Render for RootShell {
                     ) {
                         body = body.child(peek_el);
                     }
-                } else if !peek_bubbles.is_empty() {
+                } else if !peek_bubbles.is_empty() || !self.active_bridges.is_empty() {
+                    let bridge_base_rgb = if use_primary_dye {
+                        pal.accent_rgb
+                    } else {
+                        0xe11d48
+                    };
+                    if let Some(br_el) = sidebar_edge::render_liquid_bridges(
+                        &self.active_bridges,
+                        geom.width,
+                        geom.height,
+                        drop_center_y,
+                        stage_h_f32,
+                        bridge_base_rgb,
+                        pal.accent_rgb,
+                    ) {
+                        body = body.child(br_el);
+                    }
                     if let Some(stack_el) = sidebar_edge::render_peek_bubble_stack(
                         &self.store,
                         &peek_bubbles,
@@ -1761,6 +1893,14 @@ impl Render for RootShell {
                     ) {
                         body = body.child(stack_el);
                     }
+                }
+            } else {
+                if let Some(last_cue) = pending_liquid_cues.last() {
+                    self.last_liquid_cue_seq = self.last_liquid_cue_seq.max(last_cue.seq);
+                }
+                self.last_droplet_eject_gen = droplet_eject_gen;
+                if !self.active_bridges.is_empty() {
+                    self.active_bridges.clear();
                 }
             }
 
@@ -1780,12 +1920,26 @@ impl Render for RootShell {
             }
             if droplet_absorb_gen != self.last_droplet_absorb_gen {
                 self.last_droplet_absorb_gen = droplet_absorb_gen;
-                if sprouted && !nav_visually_open && total_visible_unread > 0 {
-                    self.droplet_anim_mode = 2;
-                    self.droplet_anim_gen = self.droplet_anim_gen.wrapping_add(1);
+                if sprouted
+                    && !nav_visually_open
+                    && total_visible_unread > 0
+                    && self.active_bridges.is_empty()
+                {
+                    self.trigger_droplet_pulse(sidebar_edge::DropletPulseKind::Absorb, 0, cx);
                 }
             }
             self.was_droplet_sprouted = sprouted;
+
+            let now_pulse = std::time::Instant::now();
+            let pulse_scale = self
+                .droplet_pulse
+                .and_then(|(kind, t0)| {
+                    sidebar_edge::droplet_pulse_scales(
+                        kind,
+                        now_pulse.saturating_duration_since(t0).as_secs_f32(),
+                    )
+                })
+                .unwrap_or((1.0, 1.0));
 
             let view_down = cx.entity().clone();
             let view_up = cx.entity().clone();
@@ -1800,6 +1954,7 @@ impl Render for RootShell {
                 use_primary_dye,
                 self.droplet_hovered,
                 self.droplet_dragging,
+                pulse_scale,
                 self.droplet_anim_mode,
                 self.droplet_anim_gen,
                 pal,
@@ -1832,7 +1987,11 @@ impl Render for RootShell {
                         this.droplet_hovered = *hovered;
                         if entering_hover && !this.droplet_dragging {
                             this.droplet_anim_mode = 1;
-                            this.droplet_anim_gen = this.droplet_anim_gen.wrapping_add(1);
+                            this.trigger_droplet_pulse(
+                                sidebar_edge::DropletPulseKind::HoverBounce,
+                                0,
+                                cx,
+                            );
                         }
                         this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                         let seq = this.hover_edge_seq;

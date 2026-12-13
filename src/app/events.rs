@@ -1950,7 +1950,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                         cx.notify();
                                         cx.spawn(async move |weak, cx| {
                                             cx.background_executor()
-                                                .timer(Duration::from_millis(195))
+                                                .timer(Duration::from_millis(305))
                                                 .await;
                                             let _ = weak.update(cx, |s, cx| {
                                                 let mut removed = false;
@@ -1980,8 +1980,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                             s.peek_timer_running = false;
                                             None
                                         } else {
-                                            // Còn bubble đang chạy 195ms exit -> chờ ngắn rồi kết thúc gọn
-                                            Some(Duration::from_millis(240))
+                                            // Còn bubble đang chạy 305ms Join -> chờ ngắn rồi kết thúc gọn
+                                            Some(Duration::from_millis(340))
                                         }
                                     } else {
                                         next

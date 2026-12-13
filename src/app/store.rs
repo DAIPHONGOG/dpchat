@@ -215,7 +215,10 @@ pub struct AppStore {
     pub peek_hovered_tid: Option<String>,
     pub peek_timer_running: bool,
     pub peek_bubble_seq: u64,
+    pub droplet_eject_gen: u64,
     pub droplet_absorb_gen: u64,
+    pub liquid_cue_seq: u64,
+    pub pending_liquid_cues: Vec<LiquidBridgeCue>,
 
     // --- Danh bạ, Lời mời kết bạn, Bình chọn, Thông báo, Tin ẩn ---
     pub contacts_tab: usize,
@@ -466,7 +469,10 @@ impl AppStore {
             peek_hovered_tid: None,
             peek_timer_running: false,
             peek_bubble_seq: 0,
+            droplet_eject_gen: 0,
             droplet_absorb_gen: 0,
+            liquid_cue_seq: 0,
+            pending_liquid_cues: Vec::new(),
             contacts_tab: 0,
             friends: Vec::new(),
             friends_loading: false,
@@ -521,8 +527,24 @@ impl AppStore {
             self.collapsed_peek_bubbles.clear();
             self.peek_hover_paused = false;
             self.peek_hovered_tid = None;
+            self.pending_liquid_cues.clear();
         }
         self.sidebar_drawer_gen = self.sidebar_drawer_gen.wrapping_add(1);
+    }
+
+    fn push_liquid_cue(&mut self, kind: LiquidBridgeKind, slot_idx: usize, stack_len: usize) {
+        self.liquid_cue_seq = self.liquid_cue_seq.wrapping_add(1);
+        let seq = self.liquid_cue_seq;
+        self.pending_liquid_cues.push(LiquidBridgeCue {
+            seq,
+            kind,
+            slot_idx,
+            stack_len: stack_len.max(1),
+        });
+        if self.pending_liquid_cues.len() > 8 {
+            let excess = self.pending_liquid_cues.len() - 8;
+            self.pending_liquid_cues.drain(0..excess);
+        }
     }
 
     /// Đẩy hội thoại có tin mới lên đỉnh Slot 0 (đẩy các bubble cũ xuống +1)
@@ -576,6 +598,11 @@ impl AppStore {
                 }
             }
             self.collapsed_peek_bubbles.insert(0, item);
+            self.droplet_eject_gen = self.droplet_eject_gen.wrapping_add(1);
+            if was_exiting && pos == 0 {
+                let len = self.collapsed_peek_bubbles.len();
+                self.push_liquid_cue(LiquidBridgeKind::Split, 0, len);
+            }
         } else {
             for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
                 b.slot_from = i;
@@ -602,6 +629,7 @@ impl AppStore {
                     expires_at,
                 },
             );
+            let mut evicted_any = false;
             if self.collapsed_peek_bubbles.len() > MAX_PEEK_BUBBLES {
                 let evicted: Vec<String> = self.collapsed_peek_bubbles[MAX_PEEK_BUBBLES..]
                     .iter()
@@ -617,6 +645,17 @@ impl AppStore {
                     self.peek_hover_paused = false;
                 }
                 self.droplet_absorb_gen = self.droplet_absorb_gen.wrapping_add(1);
+                evicted_any = true;
+            }
+            let len = self.collapsed_peek_bubbles.len();
+            self.droplet_eject_gen = self.droplet_eject_gen.wrapping_add(1);
+            self.push_liquid_cue(LiquidBridgeKind::Split, 0, len);
+            if evicted_any {
+                self.push_liquid_cue(
+                    LiquidBridgeKind::Join,
+                    MAX_PEEK_BUBBLES.saturating_sub(1),
+                    MAX_PEEK_BUBBLES,
+                );
             }
         }
         gen
@@ -683,6 +722,9 @@ impl AppStore {
 
     /// Đánh dấu một bubble đang chạy hiệu ứng trượt thu gọn về giọt nước (trả về `Some(anim_gen)` để khớp khi gỡ).
     pub fn mark_peek_bubble_exiting(&mut self, thread_id: &str) -> Option<u64> {
+        let stack_len = self.collapsed_peek_bubbles.len().max(1);
+        let mut matched_slot = None;
+        let mut out_gen = None;
         if let Some(b) = self
             .collapsed_peek_bubbles
             .iter_mut()
@@ -690,6 +732,7 @@ impl AppStore {
         {
             self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
             let gen = self.peek_bubble_seq;
+            matched_slot = Some(b.slot_to);
             b.exiting = true;
             b.entering = false;
             b.promoted = false;
@@ -699,9 +742,12 @@ impl AppStore {
                 self.peek_hovered_tid = None;
                 self.peek_hover_paused = false;
             }
-            return Some(gen);
+            out_gen = Some(gen);
         }
-        None
+        if let Some(slot_idx) = matched_slot {
+            self.push_liquid_cue(LiquidBridgeKind::Join, slot_idx, stack_len);
+        }
+        out_gen
     }
 
     /// Đánh dấu mọi bubble đã hết hạn chuyển sang trạng thái trượt thu gọn (trả về `(tid, anim_gen)`).
@@ -935,6 +981,7 @@ impl AppStore {
         self.peek_hover_paused = false;
         self.peek_hovered_tid = None;
         self.peek_timer_running = false;
+        self.pending_liquid_cues.clear();
         self.at_bottom = true;
         self.unread_below = 0;
         self.uploads.clear();
@@ -1712,13 +1759,24 @@ mod draft_tests {
 
         // Dismiss đúng generation khi đang exiting -> gỡ thành công và tăng droplet_absorb_gen.
         let t5_exit_gen = s.mark_peek_bubble_exiting("t5").expect("mark t5 exiting");
+        assert!(
+            s.pending_liquid_cues
+                .iter()
+                .any(|c| c.kind == LiquidBridgeKind::Split)
+        );
+        assert!(
+            s.pending_liquid_cues
+                .iter()
+                .any(|c| c.kind == LiquidBridgeKind::Join)
+        );
         assert!(s.dismiss_exiting_peek_bubble("t5", t5_exit_gen, true));
         assert_eq!(s.collapsed_peek_bubbles.len(), 3);
         assert_eq!(s.droplet_absorb_gen, 2);
 
-        // reset_account_session_state phải xoá sạch trạng thái peek.
+        // reset_account_session_state phải xoá sạch trạng thái peek và hàng đợi cầu liquid.
         s.reset_account_session_state();
         assert!(s.collapsed_peek_bubbles.is_empty());
+        assert!(s.pending_liquid_cues.is_empty());
         assert!(s.peek_hovered_tid.is_none());
         assert!(!s.peek_timer_running);
         assert!(!s.unread_peek_open);

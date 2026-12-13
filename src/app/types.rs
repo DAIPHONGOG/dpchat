@@ -61,6 +61,24 @@ pub struct CollapsedPeekBubble {
     pub expires_at: std::time::Instant,
 }
 
+/// Loại hiệu ứng cầu chất lỏng Metaball giữa giọt nước và bubble tin mới.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiquidBridgeKind {
+    /// Tách bubble mới ra khỏi giọt nước (250ms, eo thắt mỏng dần rồi đứt).
+    Split,
+    /// Hút bubble đang đóng quay trở về nhập vào giọt nước (280ms, eo thắt dày dần lên).
+    Join,
+}
+
+/// Sự kiện kích hoạt cầu chất lỏng Metaball kèm vị trí slot tại thời điểm phát sinh.
+#[derive(Clone, Copy, Debug)]
+pub struct LiquidBridgeCue {
+    pub seq: u64,
+    pub kind: LiquidBridgeKind,
+    pub slot_idx: usize,
+    pub stack_len: usize,
+}
+
 /// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
 #[derive(Clone, Debug, Default)]
 pub struct ThreadDraft {
