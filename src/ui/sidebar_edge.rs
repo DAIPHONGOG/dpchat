@@ -272,41 +272,6 @@ impl DropletGeom {
         pb.build().ok()
     }
 
-    /// Dựng vùng sáng khối 3D dưới bề mặt (subsurface dome) dịch về vai trên-phải `(68%, 36%)` bên trong giọt.
-    fn build_dome_path(&self, origin: Point<Pixels>, scale: f32) -> Option<Path> {
-        let c = self.control_points();
-        let rx = (c.eff_w * 0.44 * scale).max(2.5);
-        let ry = ((c.bot_y - c.top_y) * 0.27 * scale).max(6.0);
-        let cx = (c.eff_w * 0.62).min(c.eff_w - rx * 0.55).max(rx * 0.6);
-        let cy = c.top_y + (c.bot_y - c.top_y) * 0.37;
-        let k = 0.552_284_8_f32;
-        let pt = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
-        let mut pb = PathBuilder::fill();
-        pb.move_to(pt(cx, cy - ry));
-        pb.cubic_bezier_to(
-            pt(cx + rx, cy),
-            pt(cx + rx * k, cy - ry),
-            pt(cx + rx, cy - ry * k),
-        );
-        pb.cubic_bezier_to(
-            pt(cx, cy + ry),
-            pt(cx + rx, cy + ry * k),
-            pt(cx + rx * k, cy + ry),
-        );
-        pb.cubic_bezier_to(
-            pt(cx - rx, cy),
-            pt(cx - rx * k, cy + ry),
-            pt(cx - rx, cy + ry * k),
-        );
-        pb.cubic_bezier_to(
-            pt(cx, cy - ry),
-            pt(cx - rx, cy - ry * k),
-            pt(cx - rx * k, cy - ry),
-        );
-        pb.close();
-        pb.build().ok()
-    }
-
     /// Biến dạng kích thước giọt nước theo cặp hệ số `(sx, sy)` bảo toàn thể tích (Eject / Absorb / Hover).
     pub fn with_scale(&self, sx: f32, sy: f32) -> Self {
         Self {
@@ -750,9 +715,8 @@ fn build_droplet_canvas(
         hexa(pal.accent_rgb, 0.0)
     };
 
-    // Lớp dome 3D mềm & phản quang bám pháp tuyến Bezier (hiện dịu lúc idle, sáng trong lúc unread).
-    let dome_outer = hexa(0xffffff, if show_unread_dye { 0.085 } else { 0.032 });
-    let dome_inner = hexa(0xffffff, if show_unread_dye { 0.135 } else { 0.048 });
+    // Lớp dome 3D mềm phủ gọn bên trong đúng biên dạng giọt + phản quang bám pháp tuyến Bezier.
+    let dome_sheen = hexa(0xffffff, if show_unread_dye { 0.20 } else { 0.065 });
     let spec_strength = if show_unread_dye { 1.0f32 } else { 0.28f32 };
     let spec_halo_top = hexa(0xffffff, 0.24 * spec_strength);
     let spec_halo_bot = hexa(0xffffff, 0.0);
@@ -806,24 +770,14 @@ fn build_droplet_canvas(
                     );
                 }
             }
-            // Khối sáng 3D dưới bề mặt (subsurface liquid dome)
-            if let Some(d_out) = geom.build_dome_path(origin, 1.0) {
+            // Khối sáng 3D dưới bề mặt phủ gọn 100% bên trong đúng biên dạng giọt (không tràn ra ngoài cổ lõm)
+            if let Some(dome_path) = geom.build_fill_path(origin) {
                 window.paint_path(
-                    d_out,
+                    dome_path,
                     linear_gradient(
-                        155.0,
-                        linear_color_stop(dome_outer, 0.0),
-                        linear_color_stop(hexa(0xffffff, 0.0), 0.90),
-                    ),
-                );
-            }
-            if let Some(d_in) = geom.build_dome_path(origin, 0.62) {
-                window.paint_path(
-                    d_in,
-                    linear_gradient(
-                        155.0,
-                        linear_color_stop(dome_inner, 0.0),
-                        linear_color_stop(hexa(0xffffff, 0.0), 0.85),
+                        225.0,
+                        linear_color_stop(dome_sheen, 0.0),
+                        linear_color_stop(hexa(0xffffff, 0.0), 0.56),
                     ),
                 );
             }
@@ -1766,7 +1720,6 @@ mod tests {
         assert!(idle.build_fill_path(point(px(0.0), px(0.0))).is_some());
         assert!(idle.build_rim_path(point(px(0.0), px(0.0))).is_some());
         assert!(idle.build_specular_path(point(px(0.0), px(0.0)), 0.0, 0.0).is_some());
-        assert!(idle.build_dome_path(point(px(0.0), px(0.0)), 1.0).is_some());
         assert!(dragged.build_specular_path(point(px(0.0), px(0.0)), 0.0, 0.0).is_some());
     }
 
