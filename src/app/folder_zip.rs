@@ -47,7 +47,7 @@ impl std::fmt::Display for FolderZipError {
             Self::TooManyEntries(n) => {
                 write!(f, "Thư mục có quá nhiều mục ({n}), tối đa {MAX_ENTRIES}")
             }
-            Self::Io(e) => write!(f, "Không nén được thư mục: {e}"),
+            Self::Io(e) => write!(f, "Lỗi xử lý thư mục nén: {e}"),
         }
     }
 }
@@ -74,9 +74,21 @@ struct Entry {
     size: u64,
 }
 
-/// Tên tệp zip an toàn từ tên thư mục (bỏ ký tự cấm trên Windows/Linux).
-fn zip_file_name(folder_name: &str) -> String {
-    let cleaned: String = folder_name
+/// Kiểm tra tên thiết bị đặc biệt bị cấm trên Windows (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
+}
+
+/// Làm sạch 1 đoạn tên tệp/thư mục an toàn trên Windows/Linux/macOS (giới hạn <= 120 ký tự).
+fn sanitize_path_segment(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
@@ -84,12 +96,21 @@ fn zip_file_name(folder_name: &str) -> String {
             c => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "thu-muc.zip".to_string()
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let capped: String = trimmed.chars().take(120).collect();
+    let capped = capped.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    if capped.is_empty() {
+        fallback.to_string()
+    } else if is_windows_reserved_name(capped) {
+        format!("_{capped}")
     } else {
-        format!("{trimmed}.zip")
+        capped.to_string()
     }
+}
+
+/// Tên tệp zip an toàn từ tên thư mục (bỏ ký tự cấm trên Windows/Linux).
+fn zip_file_name(folder_name: &str) -> String {
+    format!("{}.zip", sanitize_path_segment(folder_name, "thu-muc"))
 }
 
 /// Duyệt cây thư mục (bỏ qua liên kết mềm để không lặp vô hạn hay rò tệp ngoài thư mục).
@@ -111,7 +132,8 @@ fn collect_entries(
             if meta.file_type().is_symlink() {
                 continue;
             }
-            let name = format!("{prefix}/{}", child.file_name().to_string_lossy());
+            let seg = sanitize_path_segment(&child.file_name().to_string_lossy(), "muc");
+            let name = format!("{prefix}/{seg}");
             if meta.is_dir() {
                 out.push(Entry {
                     path: path.clone(),
@@ -168,27 +190,17 @@ fn is_image_file(path: &Path) -> bool {
     )
 }
 
-/// Tên thư mục an toàn trên Windows/Linux (bỏ đuôi `.zip` nếu có và ký tự cấm).
+/// Tên thư mục an toàn trên Windows/Linux (bỏ đuôi `.zip` không phân biệt hoa/thường và ký tự cấm).
 pub fn safe_folder_display_name(raw: &str) -> String {
-    let stripped = raw
-        .trim()
-        .strip_suffix(".zip")
-        .or_else(|| raw.trim().strip_suffix(".ZIP"))
-        .unwrap_or_else(|| raw.trim());
-    let cleaned: String = stripped
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "thu-muc".to_string()
+    let trimmed_in = raw.trim();
+    let stripped = if trimmed_in.len() >= 4
+        && trimmed_in[trimmed_in.len() - 4..].eq_ignore_ascii_case(".zip")
+    {
+        &trimmed_in[..trimmed_in.len() - 4]
     } else {
-        trimmed.to_string()
-    }
+        trimmed_in
+    };
+    sanitize_path_segment(stripped, "thu-muc")
 }
 
 /// Nén `src` thành `<out_dir>/<TênThưMục>.zip` và trả về đường dẫn zip + thống kê tệp/ảnh.
@@ -205,11 +217,12 @@ pub fn zip_folder_with_limits(
     if !src.is_dir() {
         return Err(FolderZipError::NotADirectory);
     }
-    let folder_name = src
+    let raw_folder_name = src
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "thu-muc".to_string());
-    let entries = collect_entries(src, &folder_name, max_bytes, max_entries)?;
+    let root_name = sanitize_path_segment(&raw_folder_name, "thu-muc");
+    let entries = collect_entries(src, &root_name, max_bytes, max_entries)?;
     let total_files = entries.iter().filter(|e| !e.is_dir).count();
     if total_files == 0 {
         return Err(FolderZipError::Empty);
@@ -220,8 +233,8 @@ pub fn zip_folder_with_limits(
         .count();
 
     fs::create_dir_all(out_dir)?;
-    let zip_path = out_dir.join(zip_file_name(&folder_name));
-    let result = write_zip(&zip_path, &folder_name, &entries);
+    let zip_path = out_dir.join(zip_file_name(&root_name));
+    let result = write_zip(&zip_path, &root_name, &entries, max_bytes);
     if result.is_err() {
         let _ = fs::remove_file(&zip_path);
     }
@@ -232,25 +245,33 @@ pub fn zip_folder_with_limits(
     })
 }
 
-/// Chọn thư mục đích chưa tồn tại trong `target_root` (`name`, `name (2)`, `name (3)`…).
-fn next_unique_dir(target_root: &Path, base_name: &str) -> PathBuf {
+/// Tạo nguyên tử thư mục đích chưa tồn tại trong `target_root` (`name`, `name (2)`, `name (3)`…),
+/// tránh race khi hai lượt tải thư mục cùng tên giải nén song song hoặc gặp symlink gãy.
+fn create_unique_dir(target_root: &Path, base_name: &str) -> io::Result<PathBuf> {
     let first = target_root.join(base_name);
-    if !first.exists() {
-        return first;
+    match fs::create_dir(&first) {
+        Ok(()) => return Ok(first),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
     }
     for i in 2..=9999u32 {
         let cand = target_root.join(format!("{base_name} ({i})"));
-        if !cand.exists() {
-            return cand;
+        match fs::create_dir(&cand) {
+            Ok(()) => return Ok(cand),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
-    target_root.join(format!(
-        "{base_name}-{}",
+    let fallback = target_root.join(format!(
+        "{base_name}-{}-{}",
+        std::process::id(),
         SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_millis())
             .unwrap_or(0)
-    ))
+    ));
+    fs::create_dir(&fallback)?;
+    Ok(fallback)
 }
 
 /// Giải nén tệp `.zip` của tin nhắn thư mục vào `<target_root>/<folder_name>` (tránh lồng đôi
@@ -282,17 +303,28 @@ pub fn extract_folder_zip_with_limits(
         return Err(FolderZipError::TooManyEntries(ar.len()));
     }
 
-    // Kiểm tra trước mọi mục có cùng 1 thư mục gốc bọc ngoài không (để không tạo `plan/plan/...`).
+    // Kiểm tra trước mọi mục có cùng 1 thư mục gốc bọc ngoài không (để không tạo `plan/plan/...`),
+    // đồng thời chặn sớm zip-bomb khai báo kích thước vượt `max_bytes`.
     let mut common_root: Option<String> = None;
     let mut all_under_single_root = true;
     let mut valid_count = 0usize;
+    let mut declared_total: u64 = 0;
     for i in 0..ar.len() {
         let entry = ar.by_index(i)?;
+        if entry.is_symlink() {
+            continue;
+        }
         let Some(rel) = entry.enclosed_name() else {
             return Err(FolderZipError::Io(
                 "tệp nén chứa đường dẫn không hợp lệ".to_string(),
             ));
         };
+        if !entry.is_dir() {
+            declared_total = declared_total.saturating_add(entry.size());
+            if declared_total > max_bytes {
+                return Err(FolderZipError::TooLarge(declared_total));
+            }
+        }
         let mut comps = rel.components();
         let Some(Component::Normal(first)) = comps.next() else {
             continue;
@@ -317,8 +349,7 @@ pub fn extract_folder_zip_with_limits(
 
     let base_name = safe_folder_display_name(folder_name_hint);
     fs::create_dir_all(target_root)?;
-    let dest_root = next_unique_dir(target_root, &base_name);
-    fs::create_dir_all(&dest_root)?;
+    let dest_root = create_unique_dir(target_root, &base_name)?;
 
     let strip_prefix = if all_under_single_root {
         common_root
@@ -330,6 +361,9 @@ pub fn extract_folder_zip_with_limits(
     let extract_res: Result<(), FolderZipError> = (|| {
         for i in 0..ar.len() {
             let mut entry = ar.by_index(i)?;
+            if entry.is_symlink() {
+                continue;
+            }
             let Some(rel) = entry.enclosed_name() else {
                 return Err(FolderZipError::Io(
                     "tệp nén chứa đường dẫn không hợp lệ".to_string(),
@@ -377,7 +411,12 @@ pub fn extract_folder_zip_with_limits(
     extract_res.map(|()| dest_root)
 }
 
-fn write_zip(zip_path: &Path, root_name: &str, entries: &[Entry]) -> Result<(), FolderZipError> {
+fn write_zip(
+    zip_path: &Path,
+    root_name: &str,
+    entries: &[Entry],
+    max_bytes: u64,
+) -> Result<(), FolderZipError> {
     let file = File::create(zip_path)?;
     let mut zip = ZipWriter::new(BufWriter::new(file));
     let deflated = SimpleFileOptions::default()
@@ -387,18 +426,32 @@ fn write_zip(zip_path: &Path, root_name: &str, entries: &[Entry]) -> Result<(), 
         .compression_method(CompressionMethod::Stored)
         .unix_permissions(0o644);
     zip.add_directory(format!("{root_name}/"), stored.unix_permissions(0o755))?;
+    let mut total_copied: u64 = 0;
     for e in entries {
         if e.is_dir {
             zip.add_directory(format!("{}/", e.name), stored.unix_permissions(0o755))?;
         } else {
+            // Re-check symlink trước khi mở để chống TOCTOU thay file thành symlink
+            if fs::symlink_metadata(&e.path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(true)
+            {
+                continue;
+            }
             let opts = if is_already_compressed(&e.path) || e.size == 0 {
                 stored
             } else {
                 deflated
             };
             zip.start_file(&e.name, opts)?;
-            let mut f = File::open(&e.path)?;
-            io::copy(&mut f, &mut zip)?;
+            let remaining = max_bytes.saturating_sub(total_copied);
+            let f = File::open(&e.path)?;
+            let mut limited = f.take(remaining.saturating_add(1));
+            let copied = io::copy(&mut limited, &mut zip)?;
+            total_copied = total_copied.saturating_add(copied);
+            if total_copied > max_bytes {
+                return Err(FolderZipError::TooLarge(total_copied));
+            }
         }
     }
     zip.finish()?.into_inner().map_err(|e| e.into_error())?;
@@ -579,5 +632,32 @@ mod tests {
         assert_eq!(zip_file_name("a/b:c"), "a_b_c.zip");
         assert_eq!(zip_file_name("..."), "thu-muc.zip");
         assert_eq!(zip_file_name("Tài liệu"), "Tài liệu.zip");
+    }
+
+    #[test]
+    fn safe_folder_display_name_sanitizes_dots_reserved_and_length() {
+        assert_eq!(safe_folder_display_name(". .. ."), "thu-muc");
+        assert_eq!(safe_folder_display_name("foo . .ZIP"), "foo");
+        assert_eq!(safe_folder_display_name("CON.zip"), "_CON");
+        assert_eq!(safe_folder_display_name("nul.txt"), "_nul.txt");
+        let long = "a".repeat(200);
+        assert!(safe_folder_display_name(&long).chars().count() <= 120);
+    }
+
+    #[test]
+    fn extract_rejects_oversized_zip_and_cleans_up() {
+        let base = tmp("zip-bomb");
+        let zpath = base.join("bomb.zip");
+        {
+            let mut z = ZipWriter::new(File::create(&zpath).unwrap());
+            z.start_file("big.bin", SimpleFileOptions::default()).unwrap();
+            z.write_all(&vec![b'A'; 512]).unwrap();
+            z.finish().unwrap();
+        }
+        let dl = base.join("dl");
+        let err = extract_folder_zip_with_limits(&zpath, &dl, "bomb.zip", 100, 100);
+        assert!(matches!(err, Err(FolderZipError::TooLarge(_))));
+        assert!(!dl.join("bomb").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

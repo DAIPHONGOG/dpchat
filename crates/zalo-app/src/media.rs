@@ -1527,7 +1527,8 @@ impl AppCore {
         plan: &UploadPlan,
         parts: &crate::core::SessionParts,
     ) -> Result<Value, String> {
-        let bytes = tokio::fs::read(path)
+        use tokio::io::AsyncReadExt as _;
+        let mut file = tokio::fs::File::open(path)
             .await
             .map_err(|e| format!("không đọc được file: {e}"))?;
         let file_name = path
@@ -1555,7 +1556,27 @@ impl AppCore {
             .unwrap_or(zalo_core::context::DEFAULT_USER_AGENT);
         let client = self.upload_http_client()?;
         let mut last = json!({});
-        for (i, chunk) in bytes.chunks(UPLOAD_CHUNK_BYTES).enumerate() {
+        let mut buf = vec![0u8; UPLOAD_CHUNK_BYTES];
+        let mut chunk_idx = 0usize;
+        loop {
+            // Đọc luồng từng khối 2 MB thay vì nạp cả tệp 1 GB vào RAM
+            let mut filled = 0usize;
+            while filled < UPLOAD_CHUNK_BYTES {
+                let n = file
+                    .read(&mut buf[filled..])
+                    .await
+                    .map_err(|e| format!("không đọc được file: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
+                break;
+            }
+            let chunk = &buf[..filled];
+            let i = chunk_idx;
+            chunk_idx += 1;
             let mut params = json!({
                 "totalChunk": plan.chunks,
                 "fileName": file_name,
@@ -1617,12 +1638,24 @@ impl AppCore {
             let resp = resp_opt.ok_or_else(|| {
                 last_err.unwrap_or_else(|| "upload chunk: lỗi kết nối".to_string())
             })?;
+            if !resp.status().is_success() {
+                return Err(format!("upload chunk HTTP {}", resp.status()));
+            }
             let v: Value = resp
                 .json()
                 .await
                 .map_err(|e| format!("upload chunk json: {}", e.without_url()))?;
             let decoded = zalo_core::api::pc_decode_envelope(&parts.secret, &v)
                 .map_err(|e| e.to_string())?;
+            if let Some(ec) = decoded.get("error_code").and_then(|x| x.as_i64()) {
+                if ec != 0 {
+                    let msg = decoded
+                        .get("error_message")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("upload bị từ chối");
+                    return Err(format!("upload chunk lỗi ({ec}): {msg}"));
+                }
+            }
             // Envelope giải ra còn bọc `data`; lấy phần trong cho đồng nhất.
             last = decoded
                 .get("data")
@@ -1708,6 +1741,15 @@ impl AppCore {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                if let Some(ec) = resp.get("error_code").and_then(|x| x.as_i64()) {
+                    if ec != 0 {
+                        let msg = resp
+                            .get("error_message")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("gửi ảnh thất bại");
+                        return Err(format!("gửi ảnh lỗi ({ec}): {msg}"));
+                    }
+                }
                 let cli = p
                     .get("clientId")
                     .and_then(|x| x.as_str())
@@ -1759,9 +1801,13 @@ impl AppCore {
                     .to_ascii_lowercase();
                 let file_id = up
                     .get("fileId")
-                    .map(|x| match x {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
+                    .and_then(|x| match x {
+                        Value::String(s) => {
+                            let t = s.trim();
+                            (!t.is_empty()).then(|| t.to_string())
+                        }
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
                     })
                     .unwrap_or_default();
                 // fileUrl chỉ có trong WS `file_done` (cmd 601) sau khi upload xong.
@@ -1769,10 +1815,18 @@ impl AppCore {
                     .get("fileUrl")
                     .or_else(|| up.get("url"))
                     .and_then(|x| x.as_str())
-                    .filter(|s| !s.trim().is_empty())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                 {
-                    Some(u) => Some(u.to_string()),
-                    None => self.wait_file_done(&file_id).await,
+                    Some(u) => u.to_string(),
+                    None => {
+                        if file_id.is_empty() {
+                            return Err("máy chủ không trả fileId hợp lệ sau khi tải lên".into());
+                        }
+                        self.wait_file_done(&file_id).await.ok_or_else(|| {
+                            "hết thời gian chờ xác nhận tệp từ máy chủ Zalo (file_done)".to_string()
+                        })?
+                    }
                 };
                 let (f_type, file_count, fdata) = if let Some(fm) = folder {
                     (
@@ -1796,7 +1850,7 @@ impl AppCore {
                     "fType": f_type,
                     "fileCount": file_count,
                     "fdata": fdata,
-                    "fileUrl": file_url.clone().map(Value::String).unwrap_or(Value::Null),
+                    "fileUrl": file_url,
                     "zsource": -1,
                     "ttl": 0,
                 });
@@ -1816,6 +1870,15 @@ impl AppCore {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
+                if let Some(ec) = resp.get("error_code").and_then(|x| x.as_i64()) {
+                    if ec != 0 {
+                        let msg = resp
+                            .get("error_message")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("gửi tệp thất bại");
+                        return Err(format!("gửi tệp lỗi ({ec}): {msg}"));
+                    }
+                }
                 let cli = p
                     .get("clientId")
                     .map(|x| match x {
@@ -1824,24 +1887,22 @@ impl AppCore {
                     })
                     .unwrap_or_default();
                 if self.check_session_guard(guard) {
-                    if let Some(ref url_str) = file_url {
-                        let (link_path, is_folder_link) = match folder.and_then(|f| f.source_dir.as_deref()) {
-                            Some(dir) if dir.is_dir() => (dir, true),
-                            _ => (source_path, false),
-                        };
-                        self.link_sent_local_file(
-                            thread_id,
-                            link_path,
-                            &file_name,
-                            plan.size,
-                            &ext,
-                            plan.kind,
-                            is_folder_link,
-                            url_str,
-                            &cli,
-                            &resp,
-                        );
-                    }
+                    let (link_path, is_folder_link) = match folder.and_then(|f| f.source_dir.as_deref()) {
+                        Some(dir) if dir.is_dir() => (dir, true),
+                        _ => (source_path, false),
+                    };
+                    self.link_sent_local_file(
+                        thread_id,
+                        link_path,
+                        &file_name,
+                        plan.size,
+                        &ext,
+                        plan.kind,
+                        is_folder_link,
+                        &file_url,
+                        &cli,
+                        &resp,
+                    );
                     self.cache_sent_media(
                         thread_id,
                         if plan.kind == UploadKind::Video {
