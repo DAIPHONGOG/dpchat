@@ -1938,11 +1938,34 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                         return Some(Duration::from_millis(500));
                                     }
                                     let now = Instant::now();
-                                    if s.expire_due_peek_bubbles(now) {
+                                    let exiting_tids = s.mark_due_peek_bubbles_exiting(now);
+                                    if !exiting_tids.is_empty() {
                                         cx.notify();
+                                        cx.spawn(async move |weak, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(195))
+                                                .await;
+                                            let _ = weak.update(cx, |s, cx| {
+                                                let mut removed = false;
+                                                for tid in &exiting_tids {
+                                                    if s.collapsed_peek_bubbles
+                                                        .iter()
+                                                        .any(|b| b.thread_id == *tid && b.exiting)
+                                                        && s.dismiss_peek_bubble(tid, true)
+                                                    {
+                                                        removed = true;
+                                                    }
+                                                }
+                                                if removed {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
                                     }
                                     s.collapsed_peek_bubbles
                                         .iter()
+                                        .filter(|b| !b.exiting)
                                         .map(|b| b.expires_at.saturating_duration_since(now))
                                         .min()
                                         .map(|d| d.max(Duration::from_millis(120)))

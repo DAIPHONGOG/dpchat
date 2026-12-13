@@ -88,8 +88,14 @@ pub struct RootShell {
     nav_hovered: bool,
     droplet_hovered: bool,
     peek_popover_hovered: bool,
-    droplet_sprout_gen: u64,
+    droplet_anim_mode: u8,
+    droplet_anim_gen: u64,
+    last_droplet_absorb_gen: u64,
     was_droplet_sprouted: bool,
+    unread_peek_closing: bool,
+    unread_peek_anim_gen: u64,
+    floating_drawer_closing: bool,
+    floating_drawer_anim_gen: u64,
     droplet_dragging: bool,
     droplet_drag_start_y: f32,
     droplet_drag_start_ratio: f32,
@@ -292,8 +298,14 @@ impl RootShell {
             nav_hovered: false,
             droplet_hovered: false,
             peek_popover_hovered: false,
-            droplet_sprout_gen: 0,
+            droplet_anim_mode: 0,
+            droplet_anim_gen: 0,
+            last_droplet_absorb_gen: 0,
             was_droplet_sprouted: false,
+            unread_peek_closing: false,
+            unread_peek_anim_gen: 0,
+            floating_drawer_closing: false,
+            floating_drawer_anim_gen: 0,
             droplet_dragging: false,
             droplet_drag_start_y: 0.0,
             droplet_drag_start_ratio: initial_drop_y,
@@ -393,6 +405,101 @@ impl RootShell {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Mở (hoặc hủy đang đóng) popup xem nhanh tin chưa đọc bên cạnh giọt nước.
+    fn open_unread_peek(&mut self, cx: &mut Context<Self>) {
+        let already_open = self.store.read(cx).unread_peek_open;
+        if !already_open || self.unread_peek_closing {
+            self.unread_peek_closing = false;
+            self.unread_peek_anim_gen = self.unread_peek_anim_gen.wrapping_add(1);
+            self.store.update(cx, |s, cx| {
+                s.unread_peek_open = true;
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    /// Đóng mượt popup xem nhanh tin chưa đọc (fade + trượt nhẹ 170ms rồi mới gỡ khỏi cây).
+    fn begin_close_unread_peek(&mut self, cx: &mut Context<Self>) {
+        if !self.store.read(cx).unread_peek_open || self.unread_peek_closing {
+            return;
+        }
+        self.unread_peek_closing = true;
+        self.unread_peek_anim_gen = self.unread_peek_anim_gen.wrapping_add(1);
+        let gen = self.unread_peek_anim_gen;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(175))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.unread_peek_closing && this.unread_peek_anim_gen == gen {
+                    this.unread_peek_closing = false;
+                    this.store.update(cx, |s, cx| {
+                        if s.unread_peek_open {
+                            s.unread_peek_open = false;
+                            cx.notify();
+                        }
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Mở (hoặc hủy đang đóng) ngăn kéo Rail + Sidebar nổi khi đang thu gọn.
+    fn open_floating_drawer(&mut self, cx: &mut Context<Self>) {
+        let (collapsed, already_open) = {
+            let s = self.store.read(cx);
+            (s.desktop_sidebar_collapsed, s.collapsed_drawer_open)
+        };
+        if !collapsed {
+            return;
+        }
+        if !already_open || self.floating_drawer_closing {
+            self.floating_drawer_closing = false;
+            self.floating_drawer_anim_gen = self.floating_drawer_anim_gen.wrapping_add(1);
+            self.unread_peek_closing = false;
+            self.store.update(cx, |s, cx| {
+                s.collapsed_drawer_open = true;
+                s.unread_peek_open = false;
+                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
+    /// Đóng mượt ngăn kéo Rail + Sidebar nổi (trượt ngược 180ms rồi mới unmount).
+    fn begin_close_floating_drawer(&mut self, cx: &mut Context<Self>) {
+        if !self.store.read(cx).collapsed_drawer_open || self.floating_drawer_closing {
+            return;
+        }
+        self.floating_drawer_closing = true;
+        self.floating_drawer_anim_gen = self.floating_drawer_anim_gen.wrapping_add(1);
+        let gen = self.floating_drawer_anim_gen;
+        cx.notify();
+        cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(185))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.floating_drawer_closing && this.floating_drawer_anim_gen == gen {
+                    this.floating_drawer_closing = false;
+                    this.store.update(cx, |s, cx| {
+                        if s.collapsed_drawer_open {
+                            s.collapsed_drawer_open = false;
+                            cx.notify();
+                        }
+                    });
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1072,10 +1179,7 @@ impl Render for RootShell {
                     } else if was_drawer {
                         this.nav_hovered = false;
                         this.droplet_hovered = false;
-                        this.store.update(cx, |s, cx| {
-                            s.collapsed_drawer_open = false;
-                            cx.notify();
-                        });
+                        this.begin_close_floating_drawer(cx);
                     } else {
                         this.store.update(cx, |s, cx| {
                             s.set_desktop_sidebar_collapsed(false);
@@ -1347,8 +1451,15 @@ impl Render for RootShell {
             let use_primary_dye = drop_color_mode == "primary";
 
             // 1) Ngăn kéo Rail + Sidebar nổi khi đang thu gọn nhưng người dùng mở tạm (Hover mép / Peek)
+            if !collapsed_drawer_open && self.floating_drawer_closing {
+                self.floating_drawer_closing = false;
+            }
+            if !unread_peek_open && self.unread_peek_closing {
+                self.unread_peek_closing = false;
+            }
             if show_desktop_floating_nav {
-                let st_scrim = self.store.clone();
+                let drawer_closing = self.floating_drawer_closing;
+                let drawer_anim_key = sidebar_anim_key.wrapping_add(self.floating_drawer_anim_gen);
                 let scrim = div()
                     .id("desktop-collapsed-scrim")
                     .absolute()
@@ -1359,17 +1470,32 @@ impl Render for RootShell {
                     .bg(scrim_col)
                     .occlude()
                     .on_scroll(|_, _, cx| cx.stop_propagation())
-                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                        cx.stop_propagation();
-                        st_scrim.update(cx, |s, cx| {
-                            s.collapsed_drawer_open = false;
-                            cx.notify();
-                        });
-                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.begin_close_floating_drawer(cx);
+                        }),
+                    )
                     .with_animation(
-                        ("desktop-collapsed-scrim-in", sidebar_anim_key),
-                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                        |el, delta| el.opacity(delta),
+                        (
+                            if drawer_closing {
+                                "desktop-collapsed-scrim-out"
+                            } else {
+                                "desktop-collapsed-scrim-in"
+                            },
+                            drawer_anim_key,
+                        ),
+                        Animation::new(Duration::from_millis(if drawer_closing {
+                            175
+                        } else {
+                            185
+                        }))
+                        .with_easing(ease_out_quint()),
+                        move |el, delta| {
+                            let p = if drawer_closing { 1.0 - delta } else { delta };
+                            el.opacity(p)
+                        },
                     );
 
                 let st_pin = self.store.clone();
@@ -1426,12 +1552,15 @@ impl Render for RootShell {
                         this.nav_hovered = *hovered;
                         if *hovered {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
+                            if this.floating_drawer_closing {
+                                this.open_floating_drawer(cx);
+                            }
                         } else if is_hover_mode {
                             this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                             let seq = this.hover_edge_seq;
                             cx.spawn(async move |weak, cx| {
                                 cx.background_executor()
-                                    .timer(Duration::from_millis(260))
+                                    .timer(Duration::from_millis(220))
                                     .await;
                                 let _ = weak.update(cx, |this, cx| {
                                     if this.hover_edge_seq == seq
@@ -1439,12 +1568,7 @@ impl Render for RootShell {
                                         && !this.droplet_hovered
                                         && !this.droplet_dragging
                                     {
-                                        this.store.update(cx, |s, cx| {
-                                            if s.collapsed_drawer_open {
-                                                s.collapsed_drawer_open = false;
-                                                cx.notify();
-                                            }
-                                        });
+                                        this.begin_close_floating_drawer(cx);
                                     }
                                 });
                             })
@@ -1463,11 +1587,24 @@ impl Render for RootShell {
                     .child(self.sidebar.clone())
                     .child(pin_btn)
                     .with_animation(
-                        ("desktop-floating-nav-in", sidebar_anim_key),
-                        Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
-                        |el, delta| {
-                            el.opacity(0.32 + 0.68 * delta)
-                                .ml(px(-(1.0 - delta) * 36.0))
+                        (
+                            if drawer_closing {
+                                "desktop-floating-nav-out"
+                            } else {
+                                "desktop-floating-nav-in"
+                            },
+                            drawer_anim_key,
+                        ),
+                        Animation::new(Duration::from_millis(if drawer_closing {
+                            180
+                        } else {
+                            210
+                        }))
+                        .with_easing(ease_out_quint()),
+                        move |el, delta| {
+                            let p = if drawer_closing { 1.0 - delta } else { delta };
+                            el.opacity(if drawer_closing { p } else { 0.32 + 0.68 * p })
+                                .ml(px(-(1.0 - p) * 36.0))
                         },
                     );
 
@@ -1494,17 +1631,7 @@ impl Render for RootShell {
                                         .await;
                                     let _ = weak.update(cx, |this, cx| {
                                         if this.hover_edge_seq == seq && !this.droplet_dragging {
-                                            this.store.update(cx, |s, cx| {
-                                                if s.desktop_sidebar_collapsed
-                                                    && !s.collapsed_drawer_open
-                                                {
-                                                    s.collapsed_drawer_open = true;
-                                                    s.unread_peek_open = false;
-                                                    s.sidebar_drawer_gen =
-                                                        s.sidebar_drawer_gen.wrapping_add(1);
-                                                    cx.notify();
-                                                }
-                                            });
+                                            this.open_floating_drawer(cx);
                                         }
                                     });
                                 })
@@ -1524,6 +1651,8 @@ impl Render for RootShell {
                         geom.width,
                         drop_center_y,
                         stage_h_f32,
+                        self.unread_peek_closing,
+                        self.unread_peek_anim_gen,
                         lang,
                         pal,
                         move |hovered, _, cx| {
@@ -1531,22 +1660,21 @@ impl Render for RootShell {
                                 this.peek_popover_hovered = *hovered;
                                 this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                                 let seq = this.hover_edge_seq;
-                                if !*hovered {
+                                if *hovered {
+                                    if this.unread_peek_closing {
+                                        this.open_unread_peek(cx);
+                                    }
+                                } else {
                                     cx.spawn(async move |weak, cx| {
                                         cx.background_executor()
-                                            .timer(Duration::from_millis(220))
+                                            .timer(Duration::from_millis(160))
                                             .await;
                                         let _ = weak.update(cx, |this, cx| {
                                             if this.hover_edge_seq == seq
                                                 && !this.peek_popover_hovered
                                                 && !this.droplet_hovered
                                             {
-                                                this.store.update(cx, |s, cx| {
-                                                    if s.unread_peek_open {
-                                                        s.unread_peek_open = false;
-                                                        cx.notify();
-                                                    }
-                                                });
+                                                this.begin_close_unread_peek(cx);
                                             }
                                         });
                                     })
@@ -1592,7 +1720,18 @@ impl Render for RootShell {
                 || self.droplet_hovered
                 || self.droplet_dragging;
             if sprouted && !self.was_droplet_sprouted {
-                self.droplet_sprout_gen = self.droplet_sprout_gen.wrapping_add(1);
+                self.droplet_anim_mode = 0;
+                self.droplet_anim_gen = self.droplet_anim_gen.wrapping_add(1);
+            } else if !sprouted && self.was_droplet_sprouted {
+                self.droplet_anim_mode = 3;
+                self.droplet_anim_gen = self.droplet_anim_gen.wrapping_add(1);
+            }
+            if droplet_absorb_gen != self.last_droplet_absorb_gen {
+                self.last_droplet_absorb_gen = droplet_absorb_gen;
+                if sprouted && !nav_visually_open && total_visible_unread > 0 {
+                    self.droplet_anim_mode = 2;
+                    self.droplet_anim_gen = self.droplet_anim_gen.wrapping_add(1);
+                }
             }
             self.was_droplet_sprouted = sprouted;
 
@@ -1606,9 +1745,10 @@ impl Render for RootShell {
                 sprouted,
                 total_visible_unread,
                 use_primary_dye,
+                self.droplet_hovered,
                 self.droplet_dragging,
-                self.droplet_sprout_gen,
-                droplet_absorb_gen,
+                self.droplet_anim_mode,
+                self.droplet_anim_gen,
                 pal,
                 move |ev, _, cx| {
                     let y = f32::from(ev.position.y);
@@ -1617,6 +1757,7 @@ impl Render for RootShell {
                         this.droplet_drag_start_y = y;
                         this.droplet_drag_start_ratio = this.droplet_target_y_ratio;
                         this.droplet_drag_moved = false;
+                        this.unread_peek_closing = false;
                         this.store.update(cx, |s, _| {
                             s.unread_peek_open = false;
                         });
@@ -1626,7 +1767,12 @@ impl Render for RootShell {
                 },
                 move |hovered, _, cx| {
                     view_hover.update(cx, |this, cx| {
+                        let entering_hover = *hovered && !this.droplet_hovered;
                         this.droplet_hovered = *hovered;
+                        if entering_hover && !this.droplet_dragging {
+                            this.droplet_anim_mode = 1;
+                            this.droplet_anim_gen = this.droplet_anim_gen.wrapping_add(1);
+                        }
                         this.hover_edge_seq = this.hover_edge_seq.wrapping_add(1);
                         let seq = this.hover_edge_seq;
                         if *hovered {
@@ -1638,34 +1784,21 @@ impl Render for RootShell {
                                             .await;
                                         let _ = weak.update(cx, |this, cx| {
                                             if this.hover_edge_seq == seq && this.droplet_hovered {
-                                                this.store.update(cx, |s, cx| {
-                                                    if s.desktop_sidebar_collapsed
-                                                        && !s.collapsed_drawer_open
-                                                    {
-                                                        s.collapsed_drawer_open = true;
-                                                        s.unread_peek_open = false;
-                                                        s.sidebar_drawer_gen =
-                                                            s.sidebar_drawer_gen.wrapping_add(1);
-                                                        cx.notify();
-                                                    }
-                                                });
+                                                this.open_floating_drawer(cx);
                                             }
                                         });
                                     })
                                     .detach();
                                 } else if total_visible_unread > 0 {
-                                    this.store.update(cx, |s, cx| {
-                                        if !s.unread_peek_open {
-                                            s.unread_peek_open = true;
-                                            cx.notify();
-                                        }
-                                    });
+                                    this.open_unread_peek(cx);
                                 }
+                            } else if show_desktop_floating_nav && this.floating_drawer_closing {
+                                this.open_floating_drawer(cx);
                             }
                         } else {
                             cx.spawn(async move |weak, cx| {
                                 cx.background_executor()
-                                    .timer(Duration::from_millis(200))
+                                    .timer(Duration::from_millis(160))
                                     .await;
                                 let _ = weak.update(cx, |this, cx| {
                                     if this.hover_edge_seq == seq
@@ -1673,15 +1806,14 @@ impl Render for RootShell {
                                         && !this.droplet_dragging
                                     {
                                         if !this.nav_hovered && nav_visually_open {
-                                            cx.notify();
+                                            if is_hover_mode && this.store.read(cx).collapsed_drawer_open {
+                                                this.begin_close_floating_drawer(cx);
+                                            } else {
+                                                cx.notify();
+                                            }
                                         }
                                         if !this.peek_popover_hovered {
-                                            this.store.update(cx, |s, cx| {
-                                                if s.unread_peek_open {
-                                                    s.unread_peek_open = false;
-                                                    cx.notify();
-                                                }
-                                            });
+                                            this.begin_close_unread_peek(cx);
                                         }
                                     }
                                 });

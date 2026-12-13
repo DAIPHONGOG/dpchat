@@ -56,6 +56,7 @@ pub struct CollapsedPeekBubble {
     pub anim_gen: u64,
     pub entering: bool,
     pub promoted: bool,
+    pub exiting: bool,
     pub expires_at: std::time::Instant,
 }
 

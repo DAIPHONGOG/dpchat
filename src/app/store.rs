@@ -553,6 +553,7 @@ impl AppStore {
             item.anim_gen = gen;
             item.entering = false;
             item.promoted = pos > 0;
+            item.exiting = false;
             item.expires_at = expires_at;
 
             for (i, b) in self.collapsed_peek_bubbles.iter_mut().enumerate() {
@@ -589,6 +590,7 @@ impl AppStore {
                     anim_gen: gen,
                     entering: true,
                     promoted: false,
+                    exiting: false,
                     expires_at,
                 },
             );
@@ -626,24 +628,42 @@ impl AppStore {
         true
     }
 
-    /// Thu gọn mọi bubble đã hết thời gian hiển thị (khi không bị tạm dừng bởi hover).
-    pub fn expire_due_peek_bubbles(&mut self, now: std::time::Instant) -> bool {
-        if self.peek_hover_paused || self.collapsed_peek_bubbles.is_empty() {
-            return false;
+    /// Đánh dấu một bubble đang chạy hiệu ứng trượt thu gọn về giọt nước (trước khi gỡ hẳn).
+    pub fn mark_peek_bubble_exiting(&mut self, thread_id: &str) -> bool {
+        if let Some(b) = self
+            .collapsed_peek_bubbles
+            .iter_mut()
+            .find(|b| b.thread_id == thread_id && !b.exiting)
+        {
+            self.peek_bubble_seq = self.peek_bubble_seq.wrapping_add(1);
+            b.exiting = true;
+            b.entering = false;
+            b.promoted = false;
+            b.slot_from = b.slot_to;
+            b.anim_gen = self.peek_bubble_seq;
+            return true;
         }
-        let expired: Vec<String> = self
+        false
+    }
+
+    /// Đánh dấu mọi bubble đã hết hạn chuyển sang trạng thái trượt thu gọn (trả về danh sách `tid` vừa đánh dấu).
+    pub fn mark_due_peek_bubbles_exiting(&mut self, now: std::time::Instant) -> Vec<String> {
+        if self.peek_hover_paused || self.collapsed_peek_bubbles.is_empty() {
+            return Vec::new();
+        }
+        let due: Vec<String> = self
             .collapsed_peek_bubbles
             .iter()
-            .filter(|b| b.expires_at <= now)
+            .filter(|b| !b.exiting && b.expires_at <= now)
             .map(|b| b.thread_id.clone())
             .collect();
-        if expired.is_empty() {
-            return false;
+        let mut marked = Vec::new();
+        for tid in due {
+            if self.mark_peek_bubble_exiting(&tid) {
+                marked.push(tid);
+            }
         }
-        for tid in expired {
-            self.dismiss_peek_bubble(&tid, true);
-        }
-        true
+        marked
     }
 
     /// Tổng số tin chưa đọc trên các hội thoại không ẩn để hiển thị trên giọt nước thu gọn.
