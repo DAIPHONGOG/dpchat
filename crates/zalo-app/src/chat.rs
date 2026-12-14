@@ -303,6 +303,9 @@ impl AppCore {
         {
             Ok(p) => Ok(p),
             Err(e) => {
+                // Lỗi có thể do phiên hết hạn (`Coded{600}: zpw_sek bị thiếu hoặc không đúng`)
+                // -> validate & force_logout về màn QR thay vì nằm trong shell "không gửi được" (#79).
+                self.note_session_error_if_auth(&e);
                 eprintln!(
                     "[chat] get-last-msgs lỗi ({e}) -> thử lại với threadIdLocalMsgId rỗng"
                 );
@@ -318,6 +321,7 @@ impl AppCore {
                 {
                     Ok(p) => Ok(p),
                     Err(e2) => {
+                        self.note_session_error_if_auth(&e2);
                         eprintln!("[chat] get-last-msgs fallback lỗi: {e2}");
                         Err(e2)
                     }
@@ -1374,7 +1378,20 @@ impl AppCore {
                 without_quote = true;
                 continue;
             }
+            // Lỗi transport nghi "phiên hết hạn" -> validate & force_logout nếu server xác nhận (#79).
+            if let Err(e) = &result {
+                self.note_session_error_if_auth(e);
+            }
             let inner = result.map_err(|e| e.to_string())?;
+            // Lỗi logic 600 (phiên hết hạn) từ chính response gửi tin -> validate (#79).
+            let inner_ec = inner
+                .get("error_code")
+                .or_else(|| inner.pointer("/data/error_code"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if inner_ec == 600 {
+                self.spawn_session_validate();
+            }
             check_zalo_ec(&inner, "Gửi tin nhắn")?;
             break inner;
         };

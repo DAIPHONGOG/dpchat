@@ -158,6 +158,10 @@ pub struct QrBegin {
     pub scan_url: String,
     /// `chk_wait_cfirm` URL (poll until the phone confirms).
     pub confirm_url: String,
+    /// `token_id` dùng poll `pc-status?src=pc&code=<token_id>` (luồng PC gốc).
+    /// Server cấp token mới mỗi lần xoay QR — token này không bao giờ "hết hạn"
+    /// như URL `chk_wait_scan` một-lần-dùng (#79).
+    pub token_id: String,
     pub qr_image_b64: String,
     pub timeout_secs: i64,
     pub retry_secs: i64,
@@ -238,6 +242,7 @@ pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<Q
     Ok(QrBegin {
         scan_url,
         confirm_url,
+        token_id: find_code(data).unwrap_or_default(),
         qr_image_b64: get("base64_qr"),
         timeout_secs: data.get("qr_timeout").and_then(|n| n.as_i64()).unwrap_or(180),
         retry_secs: data.get("qr_retry").and_then(|n| n.as_i64()).unwrap_or(3),
@@ -599,15 +604,17 @@ pub struct LoggedSession {
 
 /// Step 3: after QR confirmed — getServerInfo (unsigned then signed) + getLoginInfo.
 /// Luôn dùng `qr_http_client()` (`.cookie_store(false)`) để đảm bảo chỉ gửi ĐÚNG 1 header `Cookie:`
-/// sạch từ `webqr::cookie_header()` (0% trùng lặp header Cookie gây lỗi `102`), kèm retry ngắn
-/// khi `wpa.chat.zalo.me` trễ đồng bộ phiên `zpw_sek` vài trăm ms ngay sau khi điện thoại xác nhận.
-pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
-    let client = qr_http_client()?;
+/// sạch từ `webqr::cookie_header()` (0% trùng lặp header Cookie gây lỗi `102`), kèm retry ngắn.
+///
+/// Bước init phiên QR giống client PC chính thức: `getServerInfo` unsigned rồi signed
+/// **TRƯỚC khi `reqqr`** — thiết lập cookie trên `wpa.chat.zalo.me`. Thiếu bước này,
+/// phiên QR được tạo khi jar rỗng có thể bị server coi là bất thường và xoay QR
+/// liên tục (`error_code -20`) — nghi vấn gốc rễ của #79.
+pub async fn qr_server_info(client: &reqwest::Client, ctx: &mut Context) -> Result<()> {
     eprintln!(
-        "[login] 3a getServerInfo unsigned (cookies={:?})",
+        "[login] getServerInfo unsigned (cookies={:?})",
         crate::webqr::cookie_names()
     );
-    // 3a. getServerInfo unsigned (mirrors official client first call; extra params best-effort).
     let mut p = BTreeMap::new();
     p.insert("imei".into(), ctx.imei.clone().unwrap_or_default());
     p.insert("type".into(), ctx.api_type.to_string());
@@ -624,8 +631,7 @@ pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Res
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(1): {e}")))?;
-    eprintln!("[login] 3b getServerInfo signed");
-    // 3b. getServerInfo signed (computer_name = hostname, như client PC thật).
+    eprintln!("[login] getServerInfo signed");
     let sign = crate::login::server_signkey_for(ctx, &hostname());
     let mut p2 = p.clone();
     p2.insert("signkey".into(), sign);
@@ -640,6 +646,13 @@ pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Res
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(2): {e}")))?;
+    Ok(())
+}
+
+/// khi `wpa.chat.zalo.me` trễ đồng bộ phiên `zpw_sek` vài trăm ms ngay sau khi điện thoại xác nhận.
+pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
+    let client = qr_http_client()?;
+    qr_server_info(&client, ctx).await?;
 
     let imei = ctx.imei.clone().unwrap_or_default();
     let mut last_inner: Option<serde_json::Value> = None;
@@ -884,5 +897,51 @@ mod tests {
         assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
         assert_eq!(sanitize_hostname("   "), "Zalux");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
+    }
+
+    /// Bug #79: server xoay QR với `error_code -20` kèm QR + URL poll mới
+    /// ("Vui lòng thử lại QR mới.") — phải phân loại là `NewQr` để caller
+    /// xử lý (tạo phiên mới trong suốt), không coi là Expired/Waiting.
+    #[test]
+    fn classify_scan_response_minus_20_with_fresh_qr_is_new_qr() {
+        let resp = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "base64_qr": "IMGDATA",
+                "chk_wait_scan": "https://qr.id.zalo.me/scan2",
+                "chk_wait_cfirm": "https://qr.id.zalo.me/confirm2",
+                "qr_timeout": 180,
+                "qr_retry": 1
+            }
+        });
+        match classify_scan_response(&resp, false) {
+            QrStatus::NewQr { scan_url, confirm_url, .. } => {
+                assert_eq!(scan_url, "https://qr.id.zalo.me/scan2");
+                assert_eq!(confirm_url, "https://qr.id.zalo.me/confirm2");
+            }
+            other => panic!("expected NewQr, got {other:?}"),
+        }
+    }
+
+    /// Bug #79: `18010 Expired QR Code` (phiên đã chết — thường gặp ngay sau xoay)
+    /// phải là `Expired` chứ không phải `Waiting` (giữ người dùng đợi vô vọng).
+    #[test]
+    fn classify_scan_and_confirm_18010_are_expired() {
+        let resp = json!({"error_code": 18010, "error_message": "Expired QR Code", "data": null});
+        assert!(matches!(classify_scan_response(&resp, false), QrStatus::Expired));
+        assert!(matches!(classify_confirm_response(&resp, false), QrStatus::Expired));
+    }
+
+    /// `-20` nhưng KHÔNG kèm QR mới (bất thường) -> không được nhận diện nhầm
+    /// thành NewQr với URL rỗng; phải rơi về Waiting/Expired an toàn.
+    #[test]
+    fn classify_scan_response_minus_20_without_qr_is_not_new_qr() {
+        let resp = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": null
+        });
+        assert!(!matches!(classify_scan_response(&resp, false), QrStatus::NewQr { .. }));
     }
 }

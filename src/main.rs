@@ -299,6 +299,44 @@ fn configure_safe_stdio_log() {
     }
 }
 
+/// Parity Windows với `configure_safe_stdio_log` (#79): với `windows_subsystem = "windows"`
+/// stderr/stdout không gắn đâu cả, mọi `eprintln!` chẩn đoán (luồng QR, sync, call) đều
+/// mất trắng. Chuyển hướng cả hai handle sang `<data_dir>/app.log` (quay vòng 2 MB),
+/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `ZALUX_STDERR=1` để giữ terminal.
+#[cfg(target_os = "windows")]
+fn configure_safe_stdio_log_windows() {
+    use std::os::windows::io::AsRawHandle;
+
+    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+        || selftest::is_headless_self_test()
+    {
+        return;
+    }
+
+    let Some(dir) = zalo_app::default_data_dir().ok() else {
+        return;
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    zalo_app::vault::set_dir_mode_0700(&dir);
+    let log_path = dir.join("app.log");
+    rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    else {
+        return;
+    };
+    let handle = file.as_raw_handle();
+    // Giữ handle sống suốt tiến trình (không đóng khi `file` bị drop).
+    std::mem::forget(file);
+    unsafe {
+        use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        let _ = SetStdHandle(STD_ERROR_HANDLE, handle);
+    }
+}
+
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
     // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
@@ -312,6 +350,9 @@ fn main() {
 
     #[cfg(unix)]
     configure_safe_stdio_log();
+
+    #[cfg(target_os = "windows")]
+    configure_safe_stdio_log_windows();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.

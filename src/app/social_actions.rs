@@ -169,6 +169,7 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
         s.qr_image = None;
         s.qr_name.clear();
         s.qr_avatar.clear();
+        s.qr_auto_retries = 0;
         s.qr_msg = t(lang, "Đang tạo mã QR…", "Generating QR code…").to_string();
         cx.notify();
         s.session_gen
