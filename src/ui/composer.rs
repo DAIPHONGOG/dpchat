@@ -1136,6 +1136,53 @@ impl ComposerView {
         sync_editor_decorations(store, input, cx);
     }
 
+    /// Tab / Shift+Tab trên dòng bullet/numbered: tăng/giảm depth thụt lề.
+    /// Trả `true` nếu dòng hiện tại thuộc list (đã xử lý — caller chặn event),
+    /// `false` nếu không phải dòng list (caller propagate hành vi cũ).
+    fn indent_current_list_line(
+        &self,
+        delta: i8,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let sel = self.draft_input.read(cx).selected_range();
+        let is_list_line = {
+            let s = self.store.read(cx);
+            let caret = crate::app::types::clamp_char_boundary(&s.draft, sel.start.min(sel.end));
+            let line_idx = s.draft[..caret]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            s.composer_fmt.line_lists.contains_key(&line_idx)
+        };
+        if !is_list_line {
+            return false;
+        }
+        let job = self.store.update(cx, |s, cx| {
+            let cur = s.draft.clone();
+            s.composer_fmt
+                .adjust_line_list_depth_in_text(&cur, sel.clone(), delta)
+                .map(|(updated, nsel)| {
+                    s.draft = updated.clone();
+                    s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                    s.sync_active_draft(chat_actions::now_ms());
+                    cx.notify();
+                    (updated, nsel)
+                })
+        });
+        if let Some((new_text, new_sel)) = job {
+            self.draft_input.update(cx, |ed, cx| {
+                ed.set_value(new_text, window, cx);
+                ed.set_selected_range(new_sel, cx);
+                ed.focus(window, cx);
+            });
+            sync_editor_decorations(&self.store, &self.draft_input, cx);
+            true
+        } else {
+            false
+        }
+    }
+
     fn toggle_fmt_list(
         store: &Entity<AppStore>,
         input: &Entity<TextareaState>,
@@ -1215,8 +1262,17 @@ impl ComposerView {
 
         // Tab thường bị focus-traversal xử lý ở tầng window (không luôn đi qua action IndentInline):
         // chặn bằng `window.prevent_default()` + `stop_propagation()` ngay khi popup `@mention` đang mở.
-        if !ctrl && !mods.alt && !mods.shift && key.eq_ignore_ascii_case("tab") {
+        if !ctrl && !mods.alt && key.eq_ignore_ascii_case("tab") {
             if self.try_accept_active_mention(window, cx) {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
+            // Bullet/numbered list: Tab tăng depth thụt lề (0..=4), Shift+Tab giảm —
+            // wire encode `ind_{depth+1}` (tương thích Zalo). Không phải dòng list
+            // thì propagate hành vi cũ (gpui indent 2 space / focus-traversal).
+            let delta: i8 = if mods.shift { -1 } else { 1 };
+            if self.indent_current_list_line(delta, window, cx) {
                 window.prevent_default();
                 cx.stop_propagation();
                 return;

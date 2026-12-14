@@ -7863,6 +7863,18 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
+    /// Xoá entry cache hỏng trong `local_files` (#84): file rác/0-byte đã được ghi
+    /// chỉ mục trước đây sẽ được bỏ khỏi chỉ mục để `save_for_thread` tải lại.
+    pub fn delete_local_file_entry(&self, file_key: &str) {
+        if file_key.trim().is_empty() {
+            return;
+        }
+        let Ok(conn) = self.lock() else {
+            return;
+        };
+        let _ = conn.execute("DELETE FROM local_files WHERE file_key = ?1", [file_key]);
+    }
+
     /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng).
     /// Ưu tiên `try_lock` trên `bg_read_conn` để không bao giờ bị kẹt chờ tác vụ nền nặng
     /// (vd `backfill_cached_sender_names`), fallback sang `read_conn` (bảng `local_files` nhỏ, < 1ms).

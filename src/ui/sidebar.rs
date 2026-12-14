@@ -575,6 +575,8 @@ pub struct SidebarView {
     last_search_sync: String,
     last_recalled_search: String,
     last_search_open: bool,
+    last_drawer_open: bool,
+    last_drawer_open_set: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -665,6 +667,8 @@ impl SidebarView {
             last_search_sync: initial_search,
             last_recalled_search: String::new(),
             last_search_open: initial_search_open,
+            last_drawer_open: false,
+            last_drawer_open_set: false,
             last_filter_key: (false, false, false, false, None),
             last_lang: lang,
             _subscriptions: subscriptions,
@@ -5453,7 +5457,7 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout) = {
+        let (lang, pal, rail_tab, sync_prog, store_search, store_search_open, viewport, compact_layout, store_drawer_open) = {
             let s = self.store.read(cx);
             (
                 s.lang(),
@@ -5464,6 +5468,7 @@ impl Render for SidebarView {
                 s.search_open,
                 s.viewport,
                 s.compact_layout,
+                s.collapsed_drawer_open,
             )
         };
 
@@ -5475,6 +5480,16 @@ impl Render for SidebarView {
         if store_search_open && !self.last_search_open {
             let fh = self.search_input.focus_handle(cx);
             window.focus(&fh, cx);
+        }
+        // Drawer hover đóng/mở lại tháo input khỏi cây element → mất focus; khi search
+        // vẫn bật thì refocus mỗi lần drawer vừa mở lại (transition false→true).
+        if store_search_open && store_drawer_open && !self.last_drawer_open && self.last_drawer_open_set {
+            let fh = self.search_input.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+        if self.last_drawer_open != store_drawer_open || !self.last_drawer_open_set {
+            self.last_drawer_open = store_drawer_open;
+            self.last_drawer_open_set = true;
         }
         self.last_search_open = store_search_open;
 

@@ -6673,12 +6673,19 @@ fn render_rtf_document(
         h.finish()
     };
 
-    let mut ord_counter = 0usize;
+    // Đánh số numbered list THEO DEPTH (indent/16): tăng counter ở level hiện tại,
+    // reset các counter level sâu hơn khi xuống dòng mới — nested numbered list
+    // đánh `1,2` + `1,2` như Zalo native thay vì tuyến tính 1,2,3,4.
+    let mut ord_counters: std::collections::HashMap<u16, usize> =
+        std::collections::HashMap::new();
     for (line_idx, line) in doc.lines.iter().enumerate() {
         if line.list == zalo_app::rtf::RtfListKind::Ordered {
-            ord_counter += 1;
+            let level = line.indent / 16;
+            let entry = ord_counters.entry(level).or_insert(0);
+            *entry += 1;
+            ord_counters.retain(|&k, _| k <= level);
         } else {
-            ord_counter = 0;
+            ord_counters.clear();
         }
 
         if line.runs.is_empty() {
@@ -6712,7 +6719,13 @@ fn render_rtf_document(
                         .text_size(px(base_font_px))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.accent_fg)
-                        .child(format!("{ord_counter}.")),
+                        .child(format!(
+                            "{}.",
+                            ord_counters
+                                .get(&(line.indent / 16))
+                                .copied()
+                                .unwrap_or(0)
+                        )),
                 );
             }
             zalo_app::rtf::RtfListKind::None => {}

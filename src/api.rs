@@ -4275,6 +4275,14 @@ pub async fn save_media(url: &str, name_hint: &str) -> Result<String, String> {
     save_media_for_thread("", "", "", url, name_hint).await
 }
 
+/// #84: buộc tải lại media (xoá cache hỏng + tải lại từ CDN) cho nút "Tải lại".
+pub async fn redownload_media(url: &str, name_hint: &str) -> Result<String, String> {
+    let path = core()
+        .force_redownload_media("", "", "", url, name_hint)
+        .await?;
+    Ok(path.to_string_lossy().to_string())
+}
+
 /// Xuất (Save As) media/tệp ra đường dẫn do người dùng chọn (ưu tiên copy từ kho tài khoản nếu đã tải).
 pub async fn export_media_to_path(
     thread_id: &str,

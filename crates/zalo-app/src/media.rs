@@ -583,7 +583,16 @@ impl AppCore {
 
         let fk = media_file_key(url);
         if let Some(existing) = self.db.lookup_local_file(&fk) {
-            return Ok(PathBuf::from(existing.local_path));
+            // #84: cache lookup phải kiểm tra file còn tồn tại và > 0 byte — file rác
+            // (đứt ngang giữa chừng / HTML lỗi CDN) được cache trước đây sẽ làm video
+            // không phát vĩnh viễn; bỏ entry hỏng để tải lại ngay bên dưới.
+            let valid = std::fs::metadata(&existing.local_path)
+                .map(|md| md.len() > 0)
+                .unwrap_or(false);
+            if valid {
+                return Ok(PathBuf::from(existing.local_path));
+            }
+            self.db.delete_local_file_entry(&fk);
         }
 
         let name = sanitize_download_name(file_name, parsed.path());
@@ -648,6 +657,75 @@ impl AppCore {
     /// Giữ chữ ký cũ tương thích mọi caller: lưu vào kho tài khoản hiện tại (không giới hạn 32MB).
     pub async fn save_original(&self, url: &str, file_name: &str) -> Result<PathBuf, String> {
         self.save_for_thread("", "", "", url, file_name).await
+    }
+
+    /// #84: buộc tải lại media — xoá entry cache (`local_files`) + các file cache
+    /// nội bộ của `file_key` rồi gọi lại `save_for_thread`. Dùng cho nút "Tải lại"
+    /// trên lightbox video khi cache/file rác làm phát thất bại.
+    pub async fn force_redownload_media(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        kind: &str,
+        url: &str,
+        file_name: &str,
+    ) -> Result<PathBuf, String> {
+        let fk = media_file_key(url);
+        let root = self.account_files_dir();
+        let mut cache_dirs: Vec<PathBuf> = Vec::new();
+
+        if let Some(existing) = self.db.lookup_local_file(&fk) {
+            let path = PathBuf::from(&existing.local_path);
+            // Thư mục thực tế đang giữ file là nguồn chuẩn — không phụ thuộc
+            // `thread_id` caller truyền vào (có thể rỗng/khác hội thoại gốc).
+            if let Some(parent) = path.parent() {
+                if parent.starts_with(&root) && parent != root {
+                    cache_dirs.push(parent.to_path_buf());
+                }
+            }
+            // Xoá file trước; lỗi thật (bị khoá/quyền) phải báo lên caller và giữ
+            // nguyên DB entry để lần retry sau còn dọn đúng đường dẫn.
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("không xoá được cache video cũ: {e}")),
+            }
+            // Thư mục key legacy/thread cũ (nếu khác thư mục hiện tại).
+            let mut owners: Vec<&str> = vec![existing.thread_id.as_str(), thread_id];
+            owners.sort_unstable();
+            owners.dedup();
+            for owner in owners {
+                let thread_seg = sanitize_thread_dir(owner);
+                for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                    let dir = root.join(&thread_seg).join(key);
+                    if dir.is_dir() && !cache_dirs.iter().any(|d| d == &dir) {
+                        cache_dirs.push(dir);
+                    }
+                }
+            }
+        } else {
+            // Không có entry DB: vẫn dọn vị trí mà `save_for_thread` sẽ ghi tới.
+            let thread_seg = sanitize_thread_dir(thread_id);
+            for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                let dir = root.join(&thread_seg).join(key);
+                if dir.is_dir() {
+                    cache_dirs.push(dir);
+                }
+            }
+        }
+
+        for dir in cache_dirs {
+            // Nếu xoá thất bại (file bị khoá/không quyền) phải báo lên caller —
+            // không âm thầm để `save_for_thread` trả lại file rác đã cache (#84).
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("không xoá được cache video cũ: {e}"));
+                }
+            }
+        }
+        self.db.delete_local_file_entry(&fk);
+        self.save_for_thread(thread_id, msg_id, kind, url, file_name)
+            .await
     }
 
     /// Xuất (Save As) tệp/media ra đường dẫn do người dùng chọn (ví dụ `~/Downloads/...`):
@@ -1712,7 +1790,17 @@ impl AppCore {
             UploadKind::Image => {
                 let width = plan.width.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
                 let height = plan.height.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
-                let desc = caption.trim();
+                // Guard phòng thủ #82: wire rule Zalo chỉ cho phép `desc` trên TẤM ảnh
+                // duy nhất. Album (totalItemInGroup > 1) phải để `desc` rỗng — caption
+                // gửi riêng bằng tin nhắn text.
+                let desc = if photo_group
+                    .map(|g| g.total_item_in_group > 1)
+                    .unwrap_or(false)
+                {
+                    String::new()
+                } else {
+                    caption.trim().to_string()
+                };
                 let mut p = json!({
                     "photoId": up.get("photoId").cloned().unwrap_or(Value::Null),
                     "clientId": now_ms().to_string(),
