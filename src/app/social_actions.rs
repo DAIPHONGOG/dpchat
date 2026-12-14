@@ -1811,6 +1811,7 @@ pub fn toggle_info(store: Entity<AppStore>, cx: &mut App) {
         s.show_info = !s.show_info;
         if s.show_info {
             s.compact_sidebar_open = false;
+            s.collapsed_drawer_open = false;
             s.info_drawer_gen = s.info_drawer_gen.wrapping_add(1);
         }
         cx.notify();

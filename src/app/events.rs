@@ -1740,17 +1740,32 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
             if !m.mine {
-                let found_thread = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| (t.name.clone(), t.muted, t.group));
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let sender = m.sender.clone();
+                let (found_thread, sender) = {
+                    let s = store.read(cx);
+                    let ft = s.threads.iter().find(|t| t.id == tid).map(|t| {
+                        let display_tname = if !t.group && !t.alias.trim().is_empty() {
+                            t.alias.trim().to_string()
+                        } else {
+                            t.name.clone()
+                        };
+                        (display_tname, t.muted, t.group)
+                    });
+                    let is_group = ft.as_ref().map(|(_, _, g)| *g).unwrap_or(false)
+                        || payload_is_group;
+                    let resolved_sender = resolve_notification_sender_name(
+                        &s.threads,
+                        &s.friends,
+                        &tid,
+                        &m.sender_uid,
+                        &m.sender,
+                        is_group,
+                    );
+                    (ft, resolved_sender)
+                };
                 let preview = api::preview_text(&m);
                 let tid_noti = tid.clone();
                 match found_thread {
@@ -1802,9 +1817,12 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let is_call_msg = m.kind == "chat.recommended"
                         || m.attachment.as_ref().is_some_and(|a| a.kind == "call");
                     let dup_idx = s.messages.iter().position(|x| {
+                        if crate::app::chat_actions::distinct_local_sends(x, &m) {
+                            return false;
+                        }
                         (!m.id.is_empty() && !x.id.is_empty() && x.id == m.id)
                             || (!m.cli_id.is_empty()
-                                && !x.cli_id.is_empty()
+                                && x.mine == m.mine
                                 && x.cli_id == m.cli_id)
                             || (x.ts == m.ts
                                 && x.kind == m.kind
@@ -1900,6 +1918,102 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
                 });
+                // Khi Sidebar đang thu gọn (cả desktop thu gọn lẫn màn hẹp): búng bubble tin mới cạnh giọt nước.
+                let start_timer = store.update(cx, |s, cx| {
+                    let effective_collapsed = s.compact_layout || s.desktop_sidebar_collapsed;
+                    if !effective_collapsed || s.collapsed_drawer_open {
+                        return None;
+                    }
+                    let th = s.threads.iter().find(|t| t.id == tid);
+                    if th.is_some_and(|t| t.hidden || t.muted) {
+                        return None;
+                    }
+                    let name = th
+                        .map(|t| t.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| m.sender.clone());
+                    let avatar = th.map(|t| t.avatar.clone()).unwrap_or_default();
+                    let prev = api::preview_text(&m);
+                    let ttl = s.shell_settings.sidebar_bubble_ttl_ms;
+                    s.push_or_promote_peek_bubble(tid.clone(), name, avatar, prev, ttl);
+                    cx.notify();
+                    if s.peek_timer_running {
+                        None
+                    } else {
+                        s.peek_timer_running = true;
+                        Some((s.session_gen, ttl))
+                    }
+                });
+                if let Some((sess_gen, ttl_ms)) = start_timer {
+                    let store_exp = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let wait = Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64 + 60);
+                        cx.background_executor().timer(wait).await;
+                        loop {
+                            let next_wait = cx.update(|cx| {
+                                store_exp.update(cx, |s, cx| {
+                                    if !s.logged_in
+                                        || s.session_gen != sess_gen
+                                        || s.collapsed_peek_bubbles.is_empty()
+                                    {
+                                        s.peek_timer_running = false;
+                                        return None;
+                                    }
+                                    if s.peek_hover_paused {
+                                        return Some(Duration::from_millis(500));
+                                    }
+                                    let now = Instant::now();
+                                    let exiting_items = s.mark_due_peek_bubbles_exiting(now);
+                                    if !exiting_items.is_empty() {
+                                        cx.notify();
+                                        cx.spawn(async move |weak, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(305))
+                                                .await;
+                                            let _ = weak.update(cx, |s, cx| {
+                                                let mut removed = false;
+                                                for (tid, exp_gen) in &exiting_items {
+                                                    if s.dismiss_exiting_peek_bubble(
+                                                        tid, *exp_gen, true,
+                                                    ) {
+                                                        removed = true;
+                                                    }
+                                                }
+                                                if removed {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    let next = s
+                                        .collapsed_peek_bubbles
+                                        .iter()
+                                        .filter(|b| !b.exiting)
+                                        .map(|b| b.expires_at.saturating_duration_since(now))
+                                        .min()
+                                        .map(|d| d.max(Duration::from_millis(120)));
+                                    if next.is_none() {
+                                        if s.collapsed_peek_bubbles.is_empty() {
+                                            s.peek_timer_running = false;
+                                            None
+                                        } else {
+                                            // Còn bubble đang chạy 305ms Join -> chờ ngắn rồi kết thúc gọn
+                                            Some(Duration::from_millis(340))
+                                        }
+                                    } else {
+                                        next
+                                    }
+                                })
+                            });
+                            match next_wait {
+                                Some(d) => cx.background_executor().timer(d).await,
+                                None => break,
+                            }
+                        }
+                    })
+                    .detach();
+                }
             }
 
             // Khi có tin nhắn hệ thống/sự kiện nhóm (vd đổi tên nhóm, đổi ảnh nhóm, bật/tắt khoá gửi tin nhắn),
@@ -3165,4 +3279,84 @@ fn sys_group_invite_members(store: Entity<AppStore>, user_ids: Vec<String>, cx: 
         });
     })
     .detach();
+}
+
+/// Ưu tiên biệt danh (alias) do người dùng đặt riêng khi hiển thị tiêu đề/người gửi
+/// trên thông báo đẩy desktop (cả chat 1-1 lẫn tên người gửi trong nhóm).
+fn resolve_notification_sender_name(
+    threads: &[api::Thread],
+    friends: &[api::FriendItem],
+    tid: &str,
+    sender_uid: &str,
+    raw_sender: &str,
+    is_group: bool,
+) -> String {
+    let target_uid = if is_group {
+        sender_uid.trim()
+    } else if !tid.trim().is_empty() {
+        tid.trim()
+    } else {
+        sender_uid.trim()
+    };
+
+    if !target_uid.is_empty() {
+        if let Some(t) = threads.iter().find(|t| !t.group && t.id == target_uid) {
+            if !t.alias.trim().is_empty() {
+                return t.alias.trim().to_string();
+            }
+            if !is_group && !t.name.trim().is_empty() && t.name.trim() != target_uid {
+                return t.name.trim().to_string();
+            }
+        }
+        if let Some(f) = friends.iter().find(|f| f.uid == target_uid) {
+            if !f.name.trim().is_empty() && f.name.trim() != target_uid {
+                return f.name.trim().to_string();
+            }
+        }
+    }
+
+    raw_sender.to_string()
+}
+
+#[cfg(test)]
+mod notification_sender_tests {
+    use super::resolve_notification_sender_name;
+    use crate::api::{FriendItem, Thread};
+
+    #[test]
+    fn notification_sender_prefers_custom_alias_for_dm_and_group() {
+        let threads = vec![Thread {
+            id: "1001".into(),
+            name: "Quân".into(),
+            alias: "Quân - Dev".into(),
+            ..Default::default()
+        }];
+        let friends = vec![FriendItem {
+            uid: "2002".into(),
+            name: "Hùng Sếp".into(),
+            zalo_name: "Nguyễn Hùng".into(),
+            ..Default::default()
+        }];
+
+        // Chat 1-1: ưu tiên biệt danh thay vì tên Zalo gốc `m.sender` ("Quân").
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "1001", "1001", "Quân", false),
+            "Quân - Dev"
+        );
+        // Chat nhóm: tên người gửi trong nội dung thông báo cũng ưu tiên biệt danh theo `sender_uid`.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "1001", "Quân", true),
+            "Quân - Dev"
+        );
+        // Nếu chưa có thread 1-1 nhưng có trong danh bạ với biệt danh `FriendItem.name` → dùng biệt danh.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "2002", "Nguyễn Hùng", true),
+            "Hùng Sếp"
+        );
+        // Người lạ chưa có biệt danh → giữ nguyên tên gốc từ payload.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
+            "Khách lạ"
+        );
+    }
 }

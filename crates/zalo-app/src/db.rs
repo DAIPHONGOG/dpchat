@@ -7328,25 +7328,26 @@ fn merge_call_content(old: &str, new: &str) -> String {
     ) -> Result<usize, String> {
         let conn = self.lock()?;
         let flag = if hidden { 1 } else { 0 };
-        let updated = if !msg_id.trim().is_empty() || !cli_msg_id.trim().is_empty() {
+        let mut updated = 0usize;
+        if valid_msg_id(Some(msg_id)).is_some() || valid_msg_id(Some(cli_msg_id)).is_some() {
             let row_ids = find_message_rowids_by_ids(&conn, msg_id, cli_msg_id);
-            let mut cnt = 0usize;
             for rid in row_ids {
-                cnt += conn
+                updated += conn
                     .execute(
                         "UPDATE messages SET hidden = ?1 WHERE id = ?2 AND thread_id = ?3",
                         rusqlite::params![flag, rid, thread_id],
                     )
                     .map_err(|e| e.to_string())?;
             }
-            cnt
-        } else {
-            conn.execute(
-                "UPDATE messages SET hidden = ?1 WHERE thread_id = ?2 AND ts = ?3",
-                rusqlite::params![flag, thread_id, ts],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        }
+        if updated == 0 && ts > 0 {
+            updated = conn
+                .execute(
+                    "UPDATE messages SET hidden = ?1 WHERE thread_id = ?2 AND ts = ?3",
+                    rusqlite::params![flag, thread_id, ts],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if updated > 0 {
             refresh_conversation_last_in_conn(&conn, thread_id);
             if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
@@ -7366,25 +7367,26 @@ fn merge_call_content(old: &str, new: &str) -> String {
     ) -> Result<usize, String> {
         let conn = self.lock()?;
         let flag = if trashed { 1 } else { 0 };
-        let updated = if !msg_id.trim().is_empty() || !cli_msg_id.trim().is_empty() {
+        let mut updated = 0usize;
+        if valid_msg_id(Some(msg_id)).is_some() || valid_msg_id(Some(cli_msg_id)).is_some() {
             let row_ids = find_message_rowids_by_ids(&conn, msg_id, cli_msg_id);
-            let mut cnt = 0usize;
             for rid in row_ids {
-                cnt += conn
+                updated += conn
                     .execute(
                         "UPDATE messages SET trashed = ?1 WHERE id = ?2 AND thread_id = ?3",
                         rusqlite::params![flag, rid, thread_id],
                     )
                     .map_err(|e| e.to_string())?;
             }
-            cnt
-        } else {
-            conn.execute(
-                "UPDATE messages SET trashed = ?1 WHERE thread_id = ?2 AND ts = ?3",
-                rusqlite::params![flag, thread_id, ts],
-            )
-            .map_err(|e| e.to_string())?
-        };
+        }
+        if updated == 0 && ts > 0 {
+            updated = conn
+                .execute(
+                    "UPDATE messages SET trashed = ?1 WHERE thread_id = ?2 AND ts = ?3",
+                    rusqlite::params![flag, thread_id, ts],
+                )
+                .map_err(|e| e.to_string())?;
+        }
         if updated > 0 {
             refresh_conversation_last_in_conn(&conn, thread_id);
             if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
@@ -7392,6 +7394,215 @@ fn merge_call_content(old: &str, new: &str) -> String {
             }
         }
         Ok(updated)
+    }
+
+    /// Xoá vĩnh viễn một tin nhắn đang nằm trong Thùng rác (`trashed = 1`), ghi tombstone để đồng bộ
+    /// server không khôi phục ngược lại bản ghi đã xoá hẳn.
+    pub fn permanently_delete_trashed_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        ts: i64,
+    ) -> Result<usize, String> {
+        let has_valid_id = |s: &str| {
+            let t = s.trim();
+            !t.is_empty() && t != "0"
+        };
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let mut target_rows: Vec<(i64, String, String, String, i64)> = Vec::new();
+        {
+            if has_valid_id(msg_id) || has_valid_id(cli_msg_id) {
+                let row_ids = find_message_rowids_by_ids(&tx, msg_id, cli_msg_id);
+                let mut st = tx
+                    .prepare_cached(
+                        "SELECT id, thread_id, COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(ts,0)
+                         FROM messages WHERE id = ?1 AND thread_id = ?2 AND COALESCE(trashed, 0) = 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                for rid in row_ids {
+                    if let Ok(row) = st.query_row(rusqlite::params![rid, thread_id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    }) {
+                        target_rows.push(row);
+                    }
+                }
+            }
+            if target_rows.is_empty() && ts > 0 {
+                let mut st = tx
+                    .prepare_cached(
+                        "SELECT id, thread_id, COALESCE(msg_id,''), COALESCE(cli_msg_id,''), COALESCE(ts,0)
+                         FROM messages WHERE thread_id = ?1 AND ts = ?2 AND COALESCE(trashed, 0) = 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map(rusqlite::params![thread_id, ts], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for r in rows.flatten() {
+                    target_rows.push(r);
+                }
+            }
+        }
+        if target_rows.is_empty() {
+            return Ok(0);
+        }
+        let mut tombstones: Vec<String> = Vec::new();
+        let mut removed = 0usize;
+        {
+            let mut st_del = tx
+                .prepare_cached("DELETE FROM messages WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (rid, tid, mid, cid, rts) in &target_rows {
+                let deleted = st_del
+                    .execute(rusqlite::params![rid])
+                    .map_err(|e| e.to_string())?;
+                if deleted > 0 {
+                    removed += deleted;
+                    let tid_t = tid.trim();
+                    let mid_t = mid.trim();
+                    let cid_t = cid.trim();
+                    if !tid_t.is_empty() && *rts > 0 {
+                        tombstones.push(format!("ts:{tid_t}:{rts}"));
+                    }
+                    if !mid_t.is_empty() && mid_t != "0" {
+                        tombstones.push(mid_t.to_string());
+                    }
+                    if !cid_t.is_empty() && cid_t != "0" {
+                        tombstones.push(cid_t.to_string());
+                    }
+                }
+            }
+        }
+        let pruned = if tombstones.is_empty() {
+            false
+        } else {
+            record_deleted_tombstones_in_conn(&tx, &tombstones)
+        };
+        refresh_conversation_last_in_conn(&tx, thread_id);
+        tx.commit().map_err(|e| e.to_string())?;
+
+        if !tombstones.is_empty() {
+            if let Ok(mut dg) = self.deleted_ids.lock() {
+                if pruned || dg.len() + tombstones.len() > MAX_DELETED_TOMBSTONES {
+                    *dg = load_deleted_ids_from_conn(&conn);
+                } else {
+                    for id in tombstones {
+                        dg.insert(id);
+                    }
+                }
+            }
+        }
+        if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
+            *tg = load_trashed_or_hidden_from_conn(&conn);
+        }
+        Ok(removed)
+    }
+
+    /// Dọn sạch toàn bộ tin nhắn đang nằm trong Thùng rác (`trashed = 1`) thuộc các hội thoại không khoá PIN
+    /// (tuyệt đối giữ nguyên tin nhắn ẩn `hidden = 1` và hội thoại ẩn).
+    pub fn clear_all_trashed_messages(&self) -> Result<usize, String> {
+        let mut conn = self.lock()?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let target_rows: Vec<(i64, String, String, String, i64)> = {
+            let mut st = tx
+                .prepare_cached(
+                    "SELECT m.id, m.thread_id, COALESCE(m.msg_id,''), COALESCE(m.cli_msg_id,''), COALESCE(m.ts,0)
+                     FROM messages m
+                     LEFT JOIN conversations c ON c.id = m.thread_id
+                     WHERE COALESCE(m.trashed, 0) = 1
+                       AND COALESCE(m.hidden, 0) = 0
+                       AND COALESCE(c.hidden, 0) = 0",
+                )
+                .map_err(|e| e.to_string())?;
+            let mapped = st
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped.flatten().collect()
+        };
+        if target_rows.is_empty() {
+            return Ok(0);
+        }
+        let mut tombstones: Vec<String> = Vec::new();
+        let mut touched_threads: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut removed = 0usize;
+        {
+            let mut st_del = tx
+                .prepare_cached("DELETE FROM messages WHERE id = ?1")
+                .map_err(|e| e.to_string())?;
+            for (rid, tid, mid, cid, rts) in &target_rows {
+                let deleted = st_del
+                    .execute(rusqlite::params![rid])
+                    .map_err(|e| e.to_string())?;
+                if deleted > 0 {
+                    removed += deleted;
+                    touched_threads.insert(tid.clone());
+                    let tid_t = tid.trim();
+                    let mid_t = mid.trim();
+                    let cid_t = cid.trim();
+                    if !tid_t.is_empty() && *rts > 0 {
+                        tombstones.push(format!("ts:{tid_t}:{rts}"));
+                    }
+                    if !mid_t.is_empty() && mid_t != "0" {
+                        tombstones.push(mid_t.to_string());
+                    }
+                    if !cid_t.is_empty() && cid_t != "0" {
+                        tombstones.push(cid_t.to_string());
+                    }
+                }
+            }
+        }
+        let pruned = if tombstones.is_empty() {
+            false
+        } else {
+            record_deleted_tombstones_in_conn(&tx, &tombstones)
+        };
+        for tid in &touched_threads {
+            refresh_conversation_last_in_conn(&tx, tid);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        if !tombstones.is_empty() {
+            if let Ok(mut dg) = self.deleted_ids.lock() {
+                if pruned || dg.len() + tombstones.len() > MAX_DELETED_TOMBSTONES {
+                    *dg = load_deleted_ids_from_conn(&conn);
+                } else {
+                    for id in tombstones {
+                        dg.insert(id);
+                    }
+                }
+            }
+        }
+        if let Ok(mut tg) = self.trashed_or_hidden_ids.lock() {
+            *tg = load_trashed_or_hidden_from_conn(&conn);
+        }
+        Ok(removed)
     }
 
     /// Liệt kê các tin nhắn đã ẩn hoặc nằm trong thùng rác trên toàn app
@@ -7639,7 +7850,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
             })
             .ok()
             .flatten()?;
-        if !row.local_path.is_empty() && Path::new(&row.local_path).is_file() {
+        let p = Path::new(&row.local_path);
+        let exists = if row.kind == "folder" {
+            p.is_dir()
+        } else {
+            p.is_file()
+        };
+        if !row.local_path.is_empty() && exists {
             Some(row)
         } else {
             None
@@ -9544,6 +9761,37 @@ mod tests {
         assert_eq!(db.todo_list_local()[0]["status"], 2);
         db.todo_delete_local(&tid).unwrap();
         assert!(db.todo_list_local().is_empty());
+    }
+
+    #[test]
+    fn permanent_delete_and_clear_trash_preserve_hidden_messages() {
+        let dir = TempDir::new("perm-delete-trash");
+        let db = Db::open(&dir.0).expect("open db");
+        db.cache_message("t1", "them", "An", "Tin ẩn", 1000, Some("m1"), Some("c1"), "webchat", "");
+        db.cache_message("t1", "them", "An", "Tin rác 1", 2000, Some("m2"), Some("c2"), "webchat", "");
+        db.cache_message("t1", "them", "An", "Tin rác 2", 3000, Some("m3"), Some("c3"), "webchat", "");
+        db.cache_message("t1", "them", "An", "Tin bình thường", 4000, Some("m4"), Some("c4"), "webchat", "");
+
+        assert_eq!(db.set_message_hidden("t1", "m1", "c1", 1000, true).unwrap(), 1);
+        assert_eq!(db.set_message_trashed("t1", "m2", "c2", 2000, true).unwrap(), 1);
+        assert_eq!(db.set_message_trashed("t1", "m3", "c3", 3000, true).unwrap(), 1);
+
+        // Xoá hẳn 1 tin trong thùng rác
+        assert_eq!(db.permanently_delete_trashed_message("t1", "m2", "c2", 2000).unwrap(), 1);
+        assert!(db.is_message_deleted("t1", Some("m2"), Some("c2"), 2000));
+        // Không xoá tin đang chỉ ẩn (hidden = 1, trashed = 0)
+        assert_eq!(db.permanently_delete_trashed_message("t1", "m1", "c1", 1000).unwrap(), 0);
+        assert!(!db.is_message_deleted("t1", Some("m1"), Some("c1"), 1000));
+
+        // Dọn sạch thùng rác: chỉ xoá m3 (trashed = 1), giữ nguyên m1 (hidden) và m4 (bình thường)
+        assert_eq!(db.clear_all_trashed_messages().unwrap(), 1);
+        assert!(db.is_message_deleted("t1", Some("m3"), Some("c3"), 3000));
+        assert!(!db.is_message_deleted("t1", Some("m1"), Some("c1"), 1000));
+        assert!(!db.is_message_deleted("t1", Some("m4"), Some("c4"), 4000));
+
+        let remaining = db.list_hidden_or_trashed_messages(20);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["msg_id"], "m1");
     }
 
     #[test]
@@ -11941,5 +12189,36 @@ mod tests {
         let msgs = db.history("t_trash", None, None, 50).expect("history");
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0]["text"], "tin cần giữ trong thùng rác");
+    }
+
+    #[test]
+    fn permanently_delete_handles_zero_id_and_clear_trash_preserves_hidden_messages() {
+        let dir = TempDir::new("perm_del_and_clear_trash");
+        let db = Db::open(&dir.0).expect("open");
+
+        // Tin chỉ có msg_id="0" -> xoá hẳn bằng fallback (thread_id, ts).
+        db.cache_message("t1", "me", "Me", "zero id msg", 5001, Some("0"), None, "webchat", "");
+        db.set_message_trashed("t1", "0", "", 5001, true).expect("trash zero id");
+        let deleted = db
+            .permanently_delete_trashed_message("t1", "0", "", 5001)
+            .expect("perm delete zero id");
+        assert_eq!(deleted, 1);
+        assert!(db.list_hidden_or_trashed_messages(50).is_empty());
+
+        // Tin bình thường trong thùng rác + tin vừa ẩn vừa thùng rác (hidden=1, trashed=1).
+        db.cache_message("t1", "me", "Me", "trash only", 6001, Some("m_tr"), None, "webchat", "");
+        db.cache_message("t1", "me", "Me", "hidden+trash", 6002, Some("m_ht"), None, "webchat", "");
+        db.set_message_trashed("t1", "m_tr", "", 0, true).expect("trash m_tr");
+        db.set_message_hidden("t1", "m_ht", "", 0, true).expect("hide m_ht");
+        db.set_message_trashed("t1", "m_ht", "", 0, true).expect("trash m_ht");
+
+        // clear_all_trashed_messages chỉ xoá m_tr, KHÔNG xoá m_ht (có hidden=1).
+        let cleared = db
+            .clear_all_trashed_messages()
+            .expect("clear_all_trashed_messages");
+        assert_eq!(cleared, 1);
+        let remaining = db.list_hidden_or_trashed_messages(50);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0]["msg_id"], "m_ht");
     }
 }

@@ -89,6 +89,8 @@ pub struct ChatPaneView {
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
+    /// Mốc `store.scroll_seq` đã áp dụng xuống cuối sau khi `list_state` splice xong.
+    last_scroll_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -287,6 +289,7 @@ impl ChatPaneView {
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
+            last_scroll_seq: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -409,8 +412,11 @@ impl ChatPaneView {
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
-            let compact_layout = self.store.read(cx).compact_layout;
-            return render_empty_pane(&self.store, compact_layout, lang, pal);
+            let show_open_btn = {
+                let s = self.store.read(cx);
+                s.compact_layout || s.desktop_sidebar_collapsed
+            };
+            return render_empty_pane(&self.store, show_open_btn, lang, pal);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -452,7 +458,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev) = {
+        let (last_msg_id, messages_rev, scroll_seq) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -464,7 +470,7 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev)
+            (lid, s.messages_rev, s.scroll_seq)
         };
         let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
@@ -559,9 +565,10 @@ impl ChatPaneView {
             // thay vì cắt ở đuôi để không làm lệch cache chiều cao các hàng phía dưới.
             self.list_state.splice(1..2, 0);
         } else if prepended_older {
-            // Chèn tin cũ lên đầu danh sách: dùng `splice` và neo lại đúng tin đầu cũ
-            // (nằm ngay đáy đoạn tin vừa lazy-load) để người dùng tiếp tục cuộn lên mạch lạc,
-            // không bị nhảy cóc lên đầu đoạn tin vừa tải.
+            // Chèn tin cũ lên đầu danh sách: nếu đang neo ở đáy (`is_following_tail()`) thì giữ nguyên
+            // ở cuối khung chat thay vì giật ngược lên đầu; chỉ neo lại `prev_first_msg_id` khi người
+            // dùng thực sự đang cuộn lên trên để tải thêm tin cũ.
+            let was_following = self.list_state.is_following_tail();
             let (insert_at, added) = if self.prev_has_older == has_older {
                 let ins = 1 + usize::from(has_older);
                 let add = total_entries - old_len;
@@ -576,32 +583,37 @@ impl ChatPaneView {
                 self.list_state.splice(1..1, add);
                 (1, add)
             };
-            let prev_id = self.prev_first_msg_id.as_str();
-            let prev_msg_idx = {
-                let s = self.store.read(cx);
-                s.messages.iter().position(|m| {
-                    let key = if !m.id.is_empty() {
-                        m.id.as_str()
-                    } else {
-                        m.cli_id.as_str()
-                    };
-                    key == prev_id
-                })
-            };
-            let anchor_ix = prev_msg_idx
-                .and_then(|target_idx| {
-                    self.cached_entries.iter().position(|entry| match entry {
-                        ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
-                            *idx == target_idx || run.contains(&target_idx)
-                        }
-                        _ => false,
+            if was_following {
+                self.list_state.set_follow_mode(FollowMode::Tail);
+                self.list_state.scroll_to_end();
+            } else {
+                let prev_id = self.prev_first_msg_id.as_str();
+                let prev_msg_idx = {
+                    let s = self.store.read(cx);
+                    s.messages.iter().position(|m| {
+                        let key = if !m.id.is_empty() {
+                            m.id.as_str()
+                        } else {
+                            m.cli_id.as_str()
+                        };
+                        key == prev_id
                     })
-                })
-                .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
-            self.list_state.scroll_to(ListOffset {
-                item_ix: anchor_ix,
-                offset_in_item: px(0.0),
-            });
+                };
+                let anchor_ix = prev_msg_idx
+                    .and_then(|target_idx| {
+                        self.cached_entries.iter().position(|entry| match entry {
+                            ChatListEntry::Row(Row::Msg { idx, run, .. }) => {
+                                *idx == target_idx || run.contains(&target_idx)
+                            }
+                            _ => false,
+                        })
+                    })
+                    .unwrap_or_else(|| (insert_at + added).min(total_entries.saturating_sub(1)));
+                self.list_state.scroll_to(ListOffset {
+                    item_ix: anchor_ix,
+                    offset_in_item: px(0.0),
+                });
+            }
         } else if total_entries != old_len {
             if self.list_state.is_following_tail() {
                 self.list_state.splice(0..old_len, total_entries);
@@ -616,14 +628,21 @@ impl ChatPaneView {
                 self.list_state.splice(total_entries..old_len, 0);
             }
         } else if entries_rebuilt && old_len > 0 {
-            // Cùng số lượng dòng nhưng nội dung/thứ tự tin nhắn đổi (vd pending -> real ID,
-            // hoặc đồng bộ tin mới thay chỗ): ép `ListState` vẽ lại ngay để không bị kẹt frame cũ.
+            // Cùng số lượng dòng nhưng nội dung/trạng thái tin nhắn đổi (vd pending -> real ID,
+            // delivered/seen, hoặc mở menu chuột phải khi đồng bộ nền): dùng `remeasure_items`
+            // thay vì `splice(0..old_len)` để KHÔNG xoá `logical_scroll_top` gây giật lên đầu khung chat.
             let was_following = self.list_state.is_following_tail();
-            self.list_state.splice(0..old_len, total_entries);
+            self.list_state.remeasure_items(0..old_len);
             if was_following {
                 self.list_state.set_follow_mode(FollowMode::Tail);
                 self.list_state.scroll_to_end();
             }
+        }
+        if scroll_seq != self.last_scroll_seq {
+            self.last_scroll_seq = scroll_seq;
+            self.is_scrolled_up = false;
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
         }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
@@ -1785,14 +1804,14 @@ impl ChatPaneView {
             let st_n = self.store.clone();
             let is_exp = self.pinned_expanded;
             let pill_bg = if is_exp {
-                hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.18 })
+                hexa(pal.accent_rgb, if pal.is_dark { 0.26 } else { 0.18 })
             } else {
                 pal.accent_soft
             };
             let pill_border = if is_exp {
-                hexa(0x3f9bff, 0.45)
+                hexa(pal.accent_rgb, 0.45)
             } else {
-                hexa(0x0b7cff, 0.25)
+                hexa(pal.accent_rgb, 0.25)
             };
             right = right
                 .child(icon_btn(
@@ -1823,7 +1842,7 @@ impl ChatPaneView {
                         .text_color(pal.accent_fg)
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.26)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.pinned_expanded = !this.pinned_expanded;
@@ -2540,11 +2559,25 @@ fn render_empty_pane(
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        st_open.update(cx, |s, cx| {
-                            s.compact_sidebar_open = true;
-                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                            cx.notify();
+                        let should_uncollapse = st_open.update(cx, |s, cx| {
+                            if s.compact_layout {
+                                s.collapsed_drawer_open = true;
+                                s.unread_peek_open = false;
+                                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                                cx.notify();
+                                false
+                            } else {
+                                s.set_desktop_sidebar_collapsed(false);
+                                cx.notify();
+                                true
+                            }
                         });
+                        if should_uncollapse {
+                            let updated = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ "sidebar_collapsed": false }),
+                            );
+                            st_open.update(cx, |s, _| s.shell_settings = updated);
+                        }
                     })
                     .child(icon(IconKind::Chat, 14.0, pal.accent_fg))
                     .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),
@@ -2636,7 +2669,7 @@ pub(crate) fn render_group_greeting_card(
             .rounded_full()
             .bg(pal.accent_soft)
             .border_1()
-            .border_color(hexa(0x0b7cff, 0.28))
+            .border_color(pal.accent_border)
             .flex()
             .items_center()
             .justify_center()

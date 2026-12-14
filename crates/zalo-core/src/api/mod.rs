@@ -390,9 +390,7 @@ async fn decode_pc_post(
     pc_decode_envelope(secret_b64, &v)
 }
 
-#[cfg(any(target_os = "windows", test))]
 mod text_send;
-#[cfg(target_os = "windows")]
 pub use text_send::post_text;
 
 fn urlencoding(s: &str) -> String {
