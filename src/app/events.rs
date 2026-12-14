@@ -1161,7 +1161,6 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
-        #[cfg(target_os = "windows")]
         if store.read(cx).app_lock.locked() {
             return;
         }
@@ -1445,7 +1444,6 @@ fn handle_group_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
-        #[cfg(target_os = "windows")]
         if store.read(cx).app_lock.locked() {
             return;
         }
@@ -1602,7 +1600,6 @@ fn handle_post_sync_or_reconnect(
             return;
         }
         load_threads_async(store_s.clone(), cx).await;
-        #[cfg(target_os = "windows")]
         if store_s.read_with(cx, |s, _| s.app_lock.locked()) {
             return;
         }
@@ -1730,9 +1727,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
     if !matches!(kind, "typing" | "typing_stop" | "presence") {
         api::invalidate_thread_msg_cache(&tid);
     }
-    let active = store.read(cx).active.as_deref() == Some(tid.as_str());
-    #[cfg(target_os = "windows")]
-    let active = active && !store.read(cx).app_lock.locked();
+    let active = store.read(cx).active.as_deref() == Some(tid.as_str())
+        && !store.read(cx).app_lock.locked();
 
     match kind {
         "message" => {
@@ -1753,22 +1749,33 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            #[cfg(target_os = "windows")]
-            let notify = !m.mine && !store.read(cx).app_lock.locked();
-            #[cfg(not(target_os = "windows"))]
-            let notify = !m.mine;
-            if notify {
-                let found_thread = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| (t.name.clone(), t.muted, t.group));
+            if !m.mine && !store.read(cx).app_lock.locked() {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let sender = m.sender.clone();
+                let (found_thread, sender) = {
+                    let s = store.read(cx);
+                    let ft = s.threads.iter().find(|t| t.id == tid).map(|t| {
+                        let display_tname = if !t.group && !t.alias.trim().is_empty() {
+                            t.alias.trim().to_string()
+                        } else {
+                            t.name.clone()
+                        };
+                        (display_tname, t.muted, t.group)
+                    });
+                    let is_group = ft.as_ref().map(|(_, _, g)| *g).unwrap_or(false)
+                        || payload_is_group;
+                    let resolved_sender = resolve_notification_sender_name(
+                        &s.threads,
+                        &s.friends,
+                        &tid,
+                        &m.sender_uid,
+                        &m.sender,
+                        is_group,
+                    );
+                    (ft, resolved_sender)
+                };
                 let preview = api::preview_text(&m);
                 let tid_noti = tid.clone();
                 match found_thread {
@@ -2596,7 +2603,6 @@ pub fn update_thread_from_message(
 
 pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
-    #[cfg(target_os = "windows")]
     if store.read(cx).app_lock.locked() && action != "quit" {
         store.update(cx, |_, cx| cx.emit(AppEvent::FocusMainWindow));
         return;
@@ -3284,4 +3290,84 @@ fn sys_group_invite_members(store: Entity<AppStore>, user_ids: Vec<String>, cx: 
         });
     })
     .detach();
+}
+
+/// Ưu tiên biệt danh (alias) do người dùng đặt riêng khi hiển thị tiêu đề/người gửi
+/// trên thông báo đẩy desktop (cả chat 1-1 lẫn tên người gửi trong nhóm).
+fn resolve_notification_sender_name(
+    threads: &[api::Thread],
+    friends: &[api::FriendItem],
+    tid: &str,
+    sender_uid: &str,
+    raw_sender: &str,
+    is_group: bool,
+) -> String {
+    let target_uid = if is_group {
+        sender_uid.trim()
+    } else if !tid.trim().is_empty() {
+        tid.trim()
+    } else {
+        sender_uid.trim()
+    };
+
+    if !target_uid.is_empty() {
+        if let Some(t) = threads.iter().find(|t| !t.group && t.id == target_uid) {
+            if !t.alias.trim().is_empty() {
+                return t.alias.trim().to_string();
+            }
+            if !is_group && !t.name.trim().is_empty() && t.name.trim() != target_uid {
+                return t.name.trim().to_string();
+            }
+        }
+        if let Some(f) = friends.iter().find(|f| f.uid == target_uid) {
+            if !f.name.trim().is_empty() && f.name.trim() != target_uid {
+                return f.name.trim().to_string();
+            }
+        }
+    }
+
+    raw_sender.to_string()
+}
+
+#[cfg(test)]
+mod notification_sender_tests {
+    use super::resolve_notification_sender_name;
+    use crate::api::{FriendItem, Thread};
+
+    #[test]
+    fn notification_sender_prefers_custom_alias_for_dm_and_group() {
+        let threads = vec![Thread {
+            id: "1001".into(),
+            name: "Quân".into(),
+            alias: "Quân - Dev".into(),
+            ..Default::default()
+        }];
+        let friends = vec![FriendItem {
+            uid: "2002".into(),
+            name: "Hùng Sếp".into(),
+            zalo_name: "Nguyễn Hùng".into(),
+            ..Default::default()
+        }];
+
+        // Chat 1-1: ưu tiên biệt danh thay vì tên Zalo gốc `m.sender` ("Quân").
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "1001", "1001", "Quân", false),
+            "Quân - Dev"
+        );
+        // Chat nhóm: tên người gửi trong nội dung thông báo cũng ưu tiên biệt danh theo `sender_uid`.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "1001", "Quân", true),
+            "Quân - Dev"
+        );
+        // Nếu chưa có thread 1-1 nhưng có trong danh bạ với biệt danh `FriendItem.name` → dùng biệt danh.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "grp_1", "2002", "Nguyễn Hùng", true),
+            "Hùng Sếp"
+        );
+        // Người lạ chưa có biệt danh → giữ nguyên tên gốc từ payload.
+        assert_eq!(
+            resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
+            "Khách lạ"
+        );
+    }
 }

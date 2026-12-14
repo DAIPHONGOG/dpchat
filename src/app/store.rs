@@ -22,7 +22,6 @@ pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
 pub struct AppStore {
-    #[cfg(target_os = "windows")]
     pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
@@ -295,7 +294,6 @@ impl AppStore {
         let sticker_recent = api::recent_stickers();
         let labels = api::cached_labels();
         Self {
-            #[cfg(target_os = "windows")]
             app_lock: Default::default(),
             session_gen: api::current_session_gen(),
             logged_in: false,
@@ -1418,7 +1416,6 @@ impl AppStore {
     }
 
     pub fn emit_incoming_call_window(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "windows")]
         if self.app_lock.locked() {
             cx.emit(AppEvent::SyncIncomingCallWindow(None));
             return;
@@ -1460,11 +1457,6 @@ impl AppStore {
     }
 
     pub fn emit_active_call_window(&mut self, cx: &mut Context<Self>) {
-        #[cfg(target_os = "windows")]
-        if self.app_lock.locked() {
-            cx.emit(AppEvent::SyncActiveCallWindow(ActiveCallSnapshot::None));
-            return;
-        }
         let snap = if let Some(c) = self
             .call_state
             .as_ref()

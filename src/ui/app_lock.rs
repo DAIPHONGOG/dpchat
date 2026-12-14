@@ -5,10 +5,11 @@ use super::{
     theme,
 };
 use crate::app::{
-    app_lock::{self, IdleTimer, Mode, Outcome, DIGITS},
+    app_lock::{self, IdleTimer, LockError, Mode, Outcome, DIGITS},
     chat_actions, events, spawn_bg, AppEvent, AppStore,
 };
 use crate::i18n::t;
+use crate::system::auth::{NativeAuth, SystemAuth};
 use gpui::prelude::*;
 use gpui::{
     div, px, AnyElement, App, AsyncApp, Div, Entity, FocusHandle, FontWeight, Stateful, Window,
@@ -22,7 +23,7 @@ pub fn start(store: Entity<AppStore>, cx: &mut App) {
         cx.update(|cx| {
             if store.read(cx).app_lock.due() {
                 lock(&store, cx);
-            } else if store.read(cx).app_lock.error {
+            } else if store.read(cx).app_lock.error.is_some() {
                 store.update(cx, |s, cx| {
                     if s.app_lock.expire_cooldown() {
                         cx.notify();
@@ -61,7 +62,6 @@ pub fn lock(store: &Entity<AppStore>, cx: &mut App) {
         }
         l.enter(Mode::Unlock);
         s.emit_incoming_call_window(cx);
-        s.emit_active_call_window(cx);
         cx.notify();
     });
 }
@@ -110,7 +110,6 @@ pub fn track(root: Stateful<Div>, store: &Entity<AppStore>, cx: &App) -> Statefu
                 s.app_lock.shortcut();
                 if s.app_lock.locked() {
                     s.emit_incoming_call_window(cx);
-                    s.emit_active_call_window(cx);
                 }
                 cx.notify();
             });
@@ -142,25 +141,109 @@ fn submit(store: &Entity<AppStore>, cx: &mut App) {
         let result = spawn_bg(async move { app_lock::run(mode, input) })
             .await
             .unwrap_or(Outcome::StorageError);
+        cx.update(|cx| finish(store, mode, result, cx));
+    })
+    .detach();
+}
+
+fn native_unlock(store: &Entity<AppStore>, cx: &mut App) {
+    let Some(timer) = store.update(cx, |s, cx| {
+        if !s.app_lock.begin_native() {
+            return None;
+        }
+        cx.notify();
+        Some(s.app_lock.timer)
+    }) else {
+        return;
+    };
+    let auth = SystemAuth::capture();
+    let store = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let verified = spawn_bg(async move {
+            let task = tokio::task::spawn_blocking(move || auth.verify());
+            matches!(
+                tokio::time::timeout(Duration::from_secs(100), task).await,
+                Ok(Ok(true))
+            )
+        })
+        .await
+        .unwrap_or(false);
+        let result = if verified {
+            Outcome::Ready(Some(timer))
+        } else {
+            Outcome::NativeFailed
+        };
+        cx.update(|cx| finish(store, Mode::Unlock, result, cx));
+    })
+    .detach();
+}
+
+fn finish(store: Entity<AppStore>, mode: Mode, result: Outcome, cx: &mut App) {
+    let mut boot = false;
+    let mut reload = None;
+    store.update(cx, |s, cx| {
+        s.app_lock.finish(result);
+        if s.app_lock.mode == Mode::Ready {
+            boot = std::mem::take(&mut s.app_lock.boot_pending);
+            if !boot && mode == Mode::Unlock && s.logged_in {
+                reload = s.active.clone();
+                s.emit_incoming_call_window(cx);
+                s.emit_active_call_window(cx);
+            }
+        }
+        cx.notify();
+    });
+    if boot {
+        events::boot_session(store.clone(), cx);
+    } else if let Some(tid) = reload {
+        chat_actions::load_chat(store.clone(), tid, cx);
+    }
+}
+
+fn confirm_logout(store: &Entity<AppStore>, cx: &mut App) {
+    let start = store.update(cx, |s, cx| {
+        let l = &mut s.app_lock;
+        if l.mode != Mode::ConfirmLogout || l.busy {
+            return false;
+        }
+        l.busy = true;
+        cx.notify();
+        true
+    });
+    if !start {
+        return;
+    }
+    let store = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let logged_out = matches!(spawn_bg(crate::api::logout(false)).await, Ok(Ok(())));
+        let cleared = logged_out
+            && matches!(
+                spawn_bg(async {
+                    let dir = zalo_app::default_data_dir().map_err(|_| ())?;
+                    app_lock::clear_pin_after_logout(&dir)
+                })
+                .await,
+                Ok(Ok(()))
+            );
         cx.update(|cx| {
-            let mut boot = false;
-            let mut reload = None;
+            if logged_out {
+                events::reset_session(store.clone(), cx);
+            }
             store.update(cx, |s, cx| {
-                s.app_lock.finish(result);
-                if s.app_lock.mode == Mode::Ready {
-                    boot = std::mem::take(&mut s.app_lock.boot_pending);
-                    if !boot && mode == Mode::Unlock && s.logged_in {
-                        reload = s.active.clone();
-                        s.emit_incoming_call_window(cx);
-                        s.emit_active_call_window(cx);
-                    }
+                if logged_out {
+                    s.app_lock.boot_pending = false;
+                }
+                if cleared {
+                    s.app_lock.finish(Outcome::Ready(None));
+                } else {
+                    s.app_lock.busy = false;
+                    s.app_lock.enter(Mode::Unlock);
+                    s.app_lock.error = Some(LockError::Logout);
                 }
                 cx.notify();
             });
-            if boot {
-                events::boot_session(store.clone(), cx);
-            } else if let Some(tid) = reload {
-                chat_actions::load_chat(store.clone(), tid, cx);
+            if logged_out {
+                events::start_qr(store, cx);
             }
         });
     })
@@ -168,6 +251,7 @@ fn submit(store: &Entity<AppStore>, cx: &mut App) {
 }
 
 fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
+    let key = app_lock::normalize_key(key);
     if key == "enter" {
         submit(store, cx);
         return;
@@ -178,6 +262,13 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             || l.cooling_down()
             || matches!(l.mode, Mode::Loading | Mode::Unavailable | Mode::Ready)
         {
+            return;
+        }
+        if l.mode == Mode::ConfirmLogout {
+            if key == "escape" {
+                l.enter(Mode::Unlock);
+                cx.notify();
+            }
             return;
         }
         l.activity();
@@ -191,7 +282,7 @@ fn input(store: &Entity<AppStore>, key: &str, cx: &mut App) {
             }
             _ => return,
         }
-        l.error = false;
+        l.error = None;
         cx.notify();
     });
 }
@@ -218,6 +309,7 @@ pub fn render(
             "Không đọc được cấu hình PIN",
             "Unable to load PIN settings",
         ),
+        Mode::ConfirmLogout => t(lang, "Đăng xuất và xoá PIN?", "Log out and remove PIN?"),
         Mode::Loading => "Zalux",
         _ => t(lang, "Zalux đã khoá", "Zalux is locked"),
     };
@@ -240,6 +332,38 @@ pub fn render(
         );
     if l.busy {
         card = card.child(t(lang, "Đang kiểm tra…", "Checking…"));
+    } else if l.mode == Mode::ConfirmLogout {
+        let confirm = store.clone();
+        let cancel = store.clone();
+        card = card
+            .child(t(
+                lang,
+                "Bạn cần quét QR để đăng nhập lại.",
+                "Scan a QR code to sign in again.",
+            ))
+            .child(action_btn(
+                "confirm-logout",
+                t(lang, "Đăng xuất", "Log out"),
+                true,
+                true,
+                pal,
+                move |_, cx| confirm_logout(&confirm, cx),
+            ))
+            .child(action_btn(
+                "cancel-logout",
+                t(lang, "Huỷ", "Cancel"),
+                false,
+                false,
+                pal,
+                move |_, cx| {
+                    cancel.update(cx, |s, cx| {
+                        if !s.app_lock.busy && s.app_lock.mode == Mode::ConfirmLogout {
+                            s.app_lock.enter(Mode::Unlock);
+                            cx.notify();
+                        }
+                    })
+                },
+            ));
     } else if l.mode == Mode::Unavailable {
         let st = store.clone();
         card = card.child(action_btn(
@@ -264,9 +388,27 @@ pub fn render(
                 "Sai 5 lần. Thử lại sau 30 giây.",
                 "Five attempts. Retry in 30 seconds.",
             )
-        } else if !l.error {
+        } else if l.error.is_none() {
             ""
-        } else if l.mode == Mode::Create {
+        } else if l.error == Some(LockError::Mismatch) {
+            t(
+                lang,
+                "Hai lần nhập PIN không khớp.",
+                "The PINs do not match.",
+            )
+        } else if l.error == Some(LockError::Native) {
+            t(
+                lang,
+                "Chưa xác thực được. Bạn có thể nhập PIN.",
+                "Could not verify. You can use your PIN.",
+            )
+        } else if l.error == Some(LockError::Logout) {
+            t(
+                lang,
+                "Chưa xoá được phiên hoặc PIN. Vui lòng thử lại.",
+                "Could not clear the session or PIN. Try again.",
+            )
+        } else if l.error == Some(LockError::Storage) {
             t(
                 lang,
                 "Kiểm tra lại PIN và quyền lưu tệp.",
@@ -301,7 +443,40 @@ pub fn render(
             }
             card = card.child(row);
         }
-        if !l.locked() {
+        if l.mode == Mode::Unlock {
+            let auth = store.clone();
+            let label = if cfg!(target_os = "windows") {
+                "Windows Hello"
+            } else if cfg!(target_os = "macos") {
+                t(lang, "Touch ID hoặc mật khẩu", "Touch ID or password")
+            } else {
+                t(lang, "Xác thực qua Polkit", "Authenticate with Polkit")
+            };
+            card = card.child(action_btn(
+                "lock-native",
+                label,
+                false,
+                false,
+                pal,
+                move |_, cx| native_unlock(&auth, cx),
+            ));
+            let st = store.clone();
+            card = card.child(action_btn(
+                "lock-logout",
+                t(lang, "Đăng xuất", "Log out"),
+                false,
+                true,
+                pal,
+                move |_, cx| {
+                    st.update(cx, |s, cx| {
+                        if !s.app_lock.busy && s.app_lock.mode == Mode::Unlock {
+                            s.app_lock.enter(Mode::ConfirmLogout);
+                            cx.notify();
+                        }
+                    })
+                },
+            ));
+        } else if !l.locked() {
             let st = store.clone();
             card = card.child(action_btn(
                 "cancel-pin",

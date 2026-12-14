@@ -3423,7 +3423,6 @@ impl SettingsModalView {
         let st_deliv = self.store.clone();
         let st_seen = self.store.clone();
 
-        #[cfg(target_os = "windows")]
         let pin_row = {
             use crate::app::app_lock::{IdleTimer, INTERVALS};
 
@@ -3485,11 +3484,7 @@ impl SettingsModalView {
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .map(|row| {
-                #[cfg(target_os = "windows")]
-                let row = row.child(pin_row);
-                row
-            })
+            .child(pin_row)
             .child(section_title(
                 t(
                     lang,

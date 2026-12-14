@@ -5094,6 +5094,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-local-authentication"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e48e0b8b339e0d9d2ed4416b7f93f9d4daadff7d4dd797f89867cde11aeac607"
+dependencies = [
+ "block2 0.6.2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
 name = "objc2-metal"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9334,6 +9345,7 @@ dependencies = [
  "anyhow",
  "arboard",
  "base64 0.22.1",
+ "block2 0.6.2",
  "cpal",
  "embed-resource",
  "futures-lite",
@@ -9344,6 +9356,9 @@ dependencies = [
  "ksni",
  "mimalloc",
  "notify-rust",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-local-authentication",
  "open",
  "qrcodegen",
  "reqwest",
@@ -9358,6 +9373,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
+ "windows-future 0.3.2",
  "windows-sys 0.61.2",
  "zalo-app",
  "zalo-core",

@@ -1,4 +1,4 @@
-//! Khoá giao diện theo hồ sơ Windows, độc lập với PIN ẩn từng cuộc trò chuyện.
+//! Khoá giao diện theo hồ sơ người dùng, độc lập với PIN ẩn từng cuộc trò chuyện.
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -119,6 +119,40 @@ pub enum Mode {
     Confirm,
     Disable,
     Unlock,
+    ConfirmLogout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LockError {
+    Mismatch,
+    Invalid,
+    Storage,
+    Native,
+    Logout,
+}
+
+pub fn normalize_key(key: &str) -> &str {
+    match key {
+        "numpad_enter" => "enter",
+        _ => key
+            .strip_prefix("numpad")
+            .filter(|s| s.len() == 1 && s.as_bytes()[0].is_ascii_digit())
+            .unwrap_or(key),
+    }
+}
+
+pub fn clear_pin_after_logout(dir: &Path) -> Result<(), ()> {
+    if zalo_app::session::session_path(dir)
+        .try_exists()
+        .map_err(|_| ())?
+    {
+        return Err(());
+    }
+    match fs::remove_file(dir.join("app-lock.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(()),
+    }
 }
 
 pub struct AppLock {
@@ -128,7 +162,7 @@ pub struct AppLock {
     pub busy: bool,
     pub input: String,
     first: String,
-    pub error: bool,
+    pub error: Option<LockError>,
     pub boot_pending: bool,
     pub closed: bool,
     failures: u8,
@@ -145,7 +179,7 @@ impl Default for AppLock {
             busy: false,
             input: String::new(),
             first: String::new(),
-            error: false,
+            error: None,
             boot_pending: true,
             closed: false,
             failures: 0,
@@ -157,12 +191,15 @@ impl Default for AppLock {
 
 impl AppLock {
     pub fn locked(&self) -> bool {
-        matches!(self.mode, Mode::Loading | Mode::Unavailable | Mode::Unlock)
+        matches!(
+            self.mode,
+            Mode::Loading | Mode::Unavailable | Mode::Unlock | Mode::ConfirmLogout
+        )
     }
 
     pub fn enter(&mut self, mode: Mode) {
         self.mode = mode;
-        self.error = false;
+        self.error = None;
         self.first.clear();
         self.input.clear();
         self.last_input = Instant::now();
@@ -219,14 +256,28 @@ impl AppLock {
     pub fn expire_cooldown(&mut self) -> bool {
         if self.retry_at.is_some() && !self.cooling_down() {
             self.retry_at = None;
-            self.error = false;
+            self.error = None;
             return true;
         }
         false
     }
 
+    pub fn begin_native(&mut self) -> bool {
+        if self.mode != Mode::Unlock || !self.enabled || self.busy {
+            return false;
+        }
+        self.busy = true;
+        self.closed = false;
+        self.input.clear();
+        self.error = None;
+        true
+    }
+
     pub fn begin(&mut self) -> Option<(Mode, String)> {
-        if self.busy || self.cooling_down() || self.mode == Mode::Ready {
+        if self.busy
+            || self.cooling_down()
+            || matches!(self.mode, Mode::Ready | Mode::ConfirmLogout)
+        {
             return None;
         }
         if !matches!(self.mode, Mode::Loading | Mode::Unavailable) && self.input.len() != DIGITS {
@@ -240,7 +291,7 @@ impl AppLock {
         }
         if self.mode == Mode::Confirm && std::mem::take(&mut self.first) != input {
             self.enter(Mode::Create);
-            self.error = true;
+            self.error = Some(LockError::Mismatch);
             return None;
         }
         self.busy = true;
@@ -270,8 +321,9 @@ impl AppLock {
                 self.timer = timer;
                 self.enter(Mode::Unlock);
             }
+            Outcome::NativeFailed => self.error = Some(LockError::Native),
             Outcome::Invalid => {
-                self.error = true;
+                self.error = Some(LockError::Invalid);
                 self.failures += 1;
                 if self.failures >= 5 {
                     self.failures = 0;
@@ -287,7 +339,7 @@ impl AppLock {
                     } else {
                         Mode::Create
                     });
-                    self.error = true;
+                    self.error = Some(LockError::Storage);
                 }
             }
         }
@@ -298,6 +350,7 @@ pub enum Outcome {
     Ready(Option<IdleTimer>),
     Locked(IdleTimer),
     Invalid,
+    NativeFailed,
     StorageError,
 }
 
@@ -532,13 +585,74 @@ mod tests {
         assert!(lock.begin().is_none() && lock.mode == Mode::Confirm);
         lock.input = "999999".into();
         assert!(lock.begin().is_none() && lock.mode == Mode::Create);
-        assert!(lock.error && lock.first.is_empty() && lock.input.is_empty());
+        assert!(
+            lock.error == Some(LockError::Mismatch)
+                && lock.first.is_empty()
+                && lock.input.is_empty()
+        );
         lock.input = "123456".into();
         assert!(lock.begin().is_none());
         lock.input = "123456".into();
         assert!(matches!(lock.begin(), Some((Mode::Confirm, _))));
         assert!(lock.busy && lock.first.is_empty() && lock.input.is_empty());
         assert!(lock.begin().is_none());
+    }
+
+    #[test]
+    fn logout_confirmation_cannot_unlock_or_remove_pin_before_session() {
+        let mut lock = AppLock::default();
+        lock.finish(Outcome::Locked(IdleTimer::default()));
+        lock.enter(Mode::ConfirmLogout);
+        lock.input = "012345".into();
+        assert!(lock.locked() && lock.begin().is_none());
+        let path = test_path();
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        fs::write(&path, "pin").unwrap();
+        fs::write(dir.join("session.json"), "{}").unwrap();
+        assert!(clear_pin_after_logout(dir).is_err());
+        assert!(path.exists());
+        fs::remove_file(dir.join("session.json")).unwrap();
+        clear_pin_after_logout(dir).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn native_auth_only_unlocks_an_open_lock_screen_and_keeps_pin() {
+        let mut lock = AppLock::default();
+        assert!(!lock.begin_native());
+        let timer = IdleTimer {
+            enabled: true,
+            minutes: 5,
+        };
+        lock.finish(Outcome::Locked(timer));
+        assert!(lock.begin_native());
+        assert!(!lock.begin_native());
+        lock.finish(Outcome::NativeFailed);
+        assert!(lock.locked() && !lock.busy && lock.enabled);
+        lock.input = "012345".into();
+        assert!(matches!(lock.begin(), Some((Mode::Unlock, _))));
+        lock.finish(Outcome::Invalid);
+        assert!(lock.begin_native());
+        lock.closed = true;
+        lock.finish(Outcome::Ready(Some(timer)));
+        assert!(lock.locked());
+        assert!(lock.begin_native());
+        lock.finish(Outcome::Ready(Some(timer)));
+        assert!(!lock.locked() && lock.enabled);
+        assert_eq!(lock.timer, timer);
+        assert!(!lock.begin_native());
+    }
+
+    #[test]
+    fn numpad_keys_match_pin_pad() {
+        for digit in 0..=9 {
+            assert_eq!(normalize_key(&format!("numpad{digit}")), digit.to_string());
+        }
+        assert_eq!(normalize_key("numpad_enter"), "enter");
+        assert_eq!(normalize_key("numpad12"), "numpad12");
+        assert_eq!(normalize_key("numpad_add"), "numpad_add");
     }
 
     #[test]

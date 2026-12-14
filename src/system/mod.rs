@@ -3,6 +3,7 @@
 //! lưu trữ hình học cửa sổ cho giao diện GPUI thuần Rust.
 
 pub mod appicon;
+pub mod auth;
 pub mod dock_badge;
 pub mod notification;
 pub mod single_instance;

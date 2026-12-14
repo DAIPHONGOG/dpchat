@@ -1,7 +1,6 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
-#[cfg(target_os = "windows")]
 pub mod app_lock;
 pub mod bubbles;
 pub mod call;
@@ -205,7 +204,6 @@ impl RootShell {
             if !active {
                 this.cancel_droplet_drag(cx);
             } else if this.store.read(cx).logged_in {
-                #[cfg(target_os = "windows")]
                 if this.store.read(cx).app_lock.locked() {
                     return;
                 }
@@ -1332,7 +1330,6 @@ impl Render for RootShell {
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }
 
-        #[cfg(target_os = "windows")]
         if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
             if self.last_window_title != "Zalux" {
                 self.last_window_title = "Zalux".to_string();
@@ -1381,10 +1378,7 @@ impl Render for RootShell {
             if needs_csd && !window.is_maximized() {
                 login_root = append_csd_resize_handles(login_root);
             }
-            #[cfg(target_os = "windows")]
-            {
-                login_root = app_lock::track(login_root, &self.store, cx);
-            }
+            login_root = app_lock::track(login_root, &self.store, cx);
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
         }
@@ -1471,10 +1465,7 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
-        #[cfg(target_os = "windows")]
-        {
-            root = app_lock::track(root, &self.store, cx);
-        }
+        root = app_lock::track(root, &self.store, cx);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {
