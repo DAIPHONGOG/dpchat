@@ -158,6 +158,10 @@ pub struct QrBegin {
     pub scan_url: String,
     /// `chk_wait_cfirm` URL (poll until the phone confirms).
     pub confirm_url: String,
+    /// `token_id` dùng poll `pc-status?src=pc&code=<token_id>` (luồng PC gốc).
+    /// Server cấp token mới mỗi lần xoay QR — token này không bao giờ "hết hạn"
+    /// như URL `chk_wait_scan` một-lần-dùng (#79).
+    pub token_id: String,
     pub qr_image_b64: String,
     pub timeout_secs: i64,
     pub retry_secs: i64,
@@ -238,6 +242,7 @@ pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<Q
     Ok(QrBegin {
         scan_url,
         confirm_url,
+        token_id: find_code(data).unwrap_or_default(),
         qr_image_b64: get("base64_qr"),
         timeout_secs: data.get("qr_timeout").and_then(|n| n.as_i64()).unwrap_or(180),
         retry_secs: data.get("qr_retry").and_then(|n| n.as_i64()).unwrap_or(3),
@@ -599,15 +604,17 @@ pub struct LoggedSession {
 
 /// Step 3: after QR confirmed — getServerInfo (unsigned then signed) + getLoginInfo.
 /// Luôn dùng `qr_http_client()` (`.cookie_store(false)`) để đảm bảo chỉ gửi ĐÚNG 1 header `Cookie:`
-/// sạch từ `webqr::cookie_header()` (0% trùng lặp header Cookie gây lỗi `102`), kèm retry ngắn
-/// khi `wpa.chat.zalo.me` trễ đồng bộ phiên `zpw_sek` vài trăm ms ngay sau khi điện thoại xác nhận.
-pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
-    let client = qr_http_client()?;
+/// sạch từ `webqr::cookie_header()` (0% trùng lặp header Cookie gây lỗi `102`), kèm retry ngắn.
+///
+/// Bước init phiên QR giống client PC chính thức: `getServerInfo` unsigned rồi signed
+/// **TRƯỚC khi `reqqr`** — thiết lập cookie trên `wpa.chat.zalo.me`. Thiếu bước này,
+/// phiên QR được tạo khi jar rỗng có thể bị server coi là bất thường và xoay QR
+/// liên tục (`error_code -20`) — nghi vấn gốc rễ của #79.
+pub async fn qr_server_info(client: &reqwest::Client, ctx: &mut Context) -> Result<()> {
     eprintln!(
-        "[login] 3a getServerInfo unsigned (cookies={:?})",
+        "[login] getServerInfo unsigned (cookies={:?})",
         crate::webqr::cookie_names()
     );
-    // 3a. getServerInfo unsigned (mirrors official client first call; extra params best-effort).
     let mut p = BTreeMap::new();
     p.insert("imei".into(), ctx.imei.clone().unwrap_or_default());
     p.insert("type".into(), ctx.api_type.to_string());
@@ -624,8 +631,7 @@ pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Res
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(1): {e}")))?;
-    eprintln!("[login] 3b getServerInfo signed");
-    // 3b. getServerInfo signed (computer_name = hostname, như client PC thật).
+    eprintln!("[login] getServerInfo signed");
     let sign = crate::login::server_signkey_for(ctx, &hostname());
     let mut p2 = p.clone();
     p2.insert("signkey".into(), sign);
@@ -640,6 +646,13 @@ pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Res
         .json()
         .await
         .map_err(|e| ZaloApiError::Message(format!("getServerInfo(2): {e}")))?;
+    Ok(())
+}
+
+/// khi `wpa.chat.zalo.me` trễ đồng bộ phiên `zpw_sek` vài trăm ms ngay sau khi điện thoại xác nhận.
+pub async fn complete_login(_client: &reqwest::Client, ctx: &mut Context) -> Result<LoggedSession> {
+    let client = qr_http_client()?;
+    qr_server_info(&client, ctx).await?;
 
     let imei = ctx.imei.clone().unwrap_or_default();
     let mut last_inner: Option<serde_json::Value> = None;

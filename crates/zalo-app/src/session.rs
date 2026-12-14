@@ -22,9 +22,10 @@ const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
 
-/// Giới hạn số lần tự tạo lại phiên QR khi server xoay mã (`error_code -20`).
-/// Mỗi phiên mới có cửa sổ hợp lệ đầy đủ, nhưng nếu server cứ xoay liên tục
-/// (bất thường) thì dừng sau giới hạn và trả quyền chủ động về người dùng (#79).
+/// Giới hạn số lần tự tạo lại phiên QR trong suốt khi phiên chết giữa chừng
+/// (`18010`/`18012` — server xoay QR với nhịp ngắn, phiên xoay sống ~15s nếu không
+/// ai quét kịp, #79). Xoay `-20` bình thường KHÔNG đếm (hiển thị QR mới trong cùng
+/// phiên). Vượt giới hạn thì dừng và trả nút "Lấy mã mới" về người dùng.
 const MAX_QR_AUTO_RESTARTS: u32 = 4;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -303,18 +304,53 @@ impl AppCore {
                 return;
             }
             match qr::poll_scan(&client, &scan_url).await {
-                Ok(qr::QrStatus::NewQr { .. }) => {
-                    // Server chủ động xoay QR (`error_code -20`, kèm QR + URL mới).
-                    // Theo dõi thực tế (#79): phiên sau xoay chỉ sống ~15s rồi `18010
-                    // Expired QR Code` vĩnh viễn — follow URL mới là cái bẫy gây vòng
-                    // "liên tục bị refresh". Vì vậy tạo phiên QR mới hoàn chỉnh
-                    // (request_qr) trong suốt, UI chỉ thấy QR thay đổi, không nháy lỗi.
+                Ok(qr::QrStatus::NewQr {
+                    qr_image_b64,
+                    scan_url: s2,
+                    confirm_url: c2,
+                }) => {
+                    // Server xoay QR (`error_code -20`): QR MỚI trong response là mã
+                    // HỢP LỆ duy nhất (chứng minh bằng log thật — quét được trọn vẹn
+                    // scan→confirm), còn QR gốc vừa xoay là chết. Hiển thị QR mới và
+                    // poll URL mới trong cùng phiên — đúng hành vi v1.0.0 (#79).
+                    scan_url = s2;
+                    if !c2.is_empty() {
+                        confirm_url = c2;
+                    }
+                    deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+                    self.emit_status(json!({
+                        "state": "waiting",
+                        "qr_image": qr_image_b64,
+                        "refreshed": true,
+                    }));
+                }
+                Ok(qr::QrStatus::Confirmed(data)) => {
+                    early_confirm = Some(data);
+                    break;
+                }
+                Ok(qr::QrStatus::Waiting) => {
+                    self.emit_status(json!({"state": "waiting"}));
+                }
+                Ok(qr::QrStatus::Scanned { avatar, name }) => {
+                    self.emit_status(json!({
+                        "state": "scanned",
+                        "avatar": avatar,
+                        "name": name,
+                    }));
+                    break;
+                }
+                Ok(qr::QrStatus::Expired) => {
+                    // Phiên chết giữa chừng (`18010 Expired` / `18012 Invalid status`):
+                    // server xoay QR với nhịp ngắn đối với client bị flag, phiên xoay
+                    // chỉ sống ~15s nếu không ai quét kịp (#79). Tự tạo phiên mới
+                    // TRONG SUỐT (không emit `expired` để UI không xoá QR/nháy lỗi —
+                    // người dùng chỉ thấy QR thay đổi và quét tiếp như thường).
                     qr_auto_restarts = qr_auto_restarts.saturating_add(1);
                     eprintln!(
-                        "[qr] server xoay QR lần {qr_auto_restarts}/{MAX_QR_AUTO_RESTARTS} -> tạo phiên mới trong suốt"
+                        "[qr] phiên chết sau xoay, tự tạo phiên mới trong suốt lần {qr_auto_restarts}/{MAX_QR_AUTO_RESTARTS}"
                     );
                     if qr_auto_restarts > MAX_QR_AUTO_RESTARTS {
-                        eprintln!("[qr] xoay QR quá nhiều lần -> dừng, đợi người dùng lấy mã thủ công");
+                        eprintln!("[qr] tự tạo phiên quá nhiều lần -> trả quyền chủ động về người dùng");
                         self.emit_status(json!({
                             "state": "error",
                             "message": "Mã QR liên tục được server làm mới. Bấm “Lấy mã mới”.",
@@ -334,30 +370,11 @@ impl AppCore {
                             }));
                         }
                         Err(e) => {
-                            eprintln!("[qr] tạo lại phiên QR sau xoay thất bại: {e}");
+                            eprintln!("[qr] tạo lại phiên QR thất bại: {e}");
                             self.emit_status(json!({"state": "expired"}));
                             return;
                         }
                     }
-                }
-                Ok(qr::QrStatus::Confirmed(data)) => {
-                    early_confirm = Some(data);
-                    break;
-                }
-                Ok(qr::QrStatus::Waiting) => {
-                    self.emit_status(json!({"state": "waiting"}));
-                }
-                Ok(qr::QrStatus::Scanned { avatar, name }) => {
-                    self.emit_status(json!({
-                        "state": "scanned",
-                        "avatar": avatar,
-                        "name": name,
-                    }));
-                    break;
-                }
-                Ok(qr::QrStatus::Expired) => {
-                    self.emit_status(json!({"state": "expired"}));
-                    return;
                 }
                 Err(e) => {
                     eprintln!("[qr] scan poll: {e}");
