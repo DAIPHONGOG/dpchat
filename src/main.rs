@@ -139,15 +139,45 @@ fn open_main_window(
     .detach();
 }
 
+#[cfg(target_os = "linux")]
+const VULKAN_ICD_DIRS: [&str; 2] = ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
+
+#[cfg(target_os = "linux")]
+fn lavapipe_icd(dirs: &[&str]) -> Option<std::path::PathBuf> {
+    let native = format!("lvp_icd.{}.json", std::env::consts::ARCH);
+    for dir in dirs {
+        for name in [native.as_str(), "lvp_icd.json"] {
+            let path = std::path::Path::new(dir).join(name);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
 /// Trên Linux, nếu máy có GPU phần cứng (`/dev/dri/renderD128`) và có sẵn Vulkan ICD tương ứng,
 /// chỉ định `VK_DRIVER_FILES` bỏ qua `lvp_icd` (driver CPU `llvmpipe`) để tránh `wgpu` nạp thừa
 /// `libLLVM.so` + `libgallium` (~35 MB RAM chết). Nếu không tìm thấy ICD phần cứng phù hợp sẽ giữ nguyên mặc định.
 #[cfg(target_os = "linux")]
-fn configure_hardware_vulkan_icd() {
+fn configure_vulkan_icd() {
     if std::env::var_os("VK_DRIVER_FILES").is_some()
         || std::env::var_os("VK_ICD_FILENAMES").is_some()
         || selftest::is_headless_self_test()
     {
+        return;
+    }
+    // Chọn Lavapipe trước khi dò GPU để dùng được cả khi không có render node.
+    if std::env::args_os().any(|arg| arg == "--lavapipe") {
+        let Some(path) = lavapipe_icd(&VULKAN_ICD_DIRS) else {
+            eprintln!(
+                "Zalux: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
+                 Hãy cài driver Vulkan của Mesa hoặc chạy lại không kèm --lavapipe."
+            );
+            std::process::exit(1);
+        };
+        // Chạy đơn luồng trước khi khởi tạo Tokio/GPUI/Vulkan.
+        unsafe { std::env::set_var("VK_DRIVER_FILES", path) };
         return;
     }
     if !std::path::Path::new("/dev/dri/renderD128").exists() {
@@ -165,7 +195,7 @@ fn configure_hardware_vulkan_icd() {
     };
     let mut matched = Vec::new();
     let mut non_lvp = Vec::new();
-    for dir in ["/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d"] {
+    for dir in VULKAN_ICD_DIRS {
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;
         };
@@ -275,11 +305,11 @@ fn main() {
         std::process::exit(code);
     }
 
+    #[cfg(target_os = "linux")]
+    configure_vulkan_icd();
+
     #[cfg(unix)]
     configure_safe_stdio_log();
-
-    #[cfg(target_os = "linux")]
-    configure_hardware_vulkan_icd();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.
@@ -689,6 +719,32 @@ fn main() {
     });
 
     drop(_tokio_guard);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn lavapipe_selects_only_native_or_unqualified_manifest() {
+    let dir = std::env::temp_dir().join(format!(
+        "zalux-lvp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let missing = dir.join("missing");
+    let dirs = [missing.to_str().unwrap(), dir.to_str().unwrap()];
+    let native = dir.join(format!("lvp_icd.{}.json", std::env::consts::ARCH));
+    let generic = dir.join("lvp_icd.json");
+    std::fs::write(dir.join("lvp_icd.other.json"), "{}").unwrap();
+    std::fs::write(dir.join("intel_icd.json"), "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), None);
+    std::fs::write(&generic, "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), Some(generic));
+    std::fs::write(&native, "{}").unwrap();
+    assert_eq!(lavapipe_icd(&dirs), Some(native));
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[cfg(all(test, unix))]
