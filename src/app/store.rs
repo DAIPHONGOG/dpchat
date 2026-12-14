@@ -34,6 +34,9 @@ pub struct AppStore {
     pub qr_busy: bool,
     pub qr_name: String,
     pub qr_avatar: String,
+    /// Số lần UI tự động lấy lại mã QR liên tiếp do `expired` (#79).
+    /// Reset khi có tiến trình thật (scanned/confirmed) hoặc người dùng bấm thủ công.
+    pub qr_auto_retries: u8,
 
     // --- Hội thoại & Tin nhắn ---
     pub threads: Vec<api::Thread>,
@@ -305,6 +308,7 @@ impl AppStore {
             qr_busy: false,
             qr_name: String::new(),
             qr_avatar: String::new(),
+            qr_auto_retries: 0,
             threads: Vec::new(),
             active: None,
             messages: Vec::new(),

@@ -844,20 +844,18 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                     .into();
                 }
             }
-            "scanned" => {
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Đã quét, xác nhận trên điện thoại",
-                    "Scanned — confirm on your phone",
-                )
-                .into();
-            }
-            "confirmed" => {
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Đã xác nhận, đang đăng nhập…",
-                    "Confirmed, logging in…",
-                )
+            "scanned" | "confirmed" => {
+                // Có tiến trình thật từ người dùng -> xoá bộ đếm tự lấy lại mã (#79).
+                s.qr_auto_retries = 0;
+                s.qr_msg = if state == "scanned" {
+                    i18n::t(
+                        lang,
+                        "Đã quét, xác nhận trên điện thoại",
+                        "Scanned — confirm on your phone",
+                    )
+                } else {
+                    i18n::t(lang, "Đã xác nhận, đang đăng nhập…", "Confirmed, logging in…")
+                }
                 .into();
             }
             "expired" => {
@@ -865,13 +863,25 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 s.qr_name.clear();
                 s.qr_avatar.clear();
                 s.qr_busy = false;
-                s.qr_msg = i18n::t(
-                    lang,
-                    "Mã QR đã hết hạn, đang lấy mã mới…",
-                    "QR code expired, fetching a new one…",
-                )
-                .into();
-                retry = true;
+                if s.qr_auto_retries < 3 {
+                    s.qr_auto_retries = s.qr_auto_retries.saturating_add(1);
+                    s.qr_msg = i18n::t(
+                        lang,
+                        "Mã QR đã hết hạn, đang lấy mã mới…",
+                        "QR code expired, fetching a new one…",
+                    )
+                    .into();
+                    retry = true;
+                } else {
+                    // Dừng vòng tự động để không "refresh" mãi (#79): trả quyền chủ động về người dùng.
+                    s.qr_err = true;
+                    s.qr_msg = i18n::t(
+                        lang,
+                        "Mã QR liên tục hết hạn. Bấm “Lấy mã mới” để thử lại.",
+                        "The QR code keeps expiring. Press “New code” to retry.",
+                    )
+                    .into();
+                }
             }
             "cancelled" => {
                 s.qr_image = None;

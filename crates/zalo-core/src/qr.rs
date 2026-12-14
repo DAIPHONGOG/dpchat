@@ -885,4 +885,50 @@ mod tests {
         assert_eq!(sanitize_hostname("   "), "Zalux");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
     }
+
+    /// Bug #79: server xoay QR với `error_code -20` kèm QR + URL poll mới
+    /// ("Vui lòng thử lại QR mới.") — phải phân loại là `NewQr` để caller
+    /// xử lý (tạo phiên mới trong suốt), không coi là Expired/Waiting.
+    #[test]
+    fn classify_scan_response_minus_20_with_fresh_qr_is_new_qr() {
+        let resp = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "base64_qr": "IMGDATA",
+                "chk_wait_scan": "https://qr.id.zalo.me/scan2",
+                "chk_wait_cfirm": "https://qr.id.zalo.me/confirm2",
+                "qr_timeout": 180,
+                "qr_retry": 1
+            }
+        });
+        match classify_scan_response(&resp, false) {
+            QrStatus::NewQr { scan_url, confirm_url, .. } => {
+                assert_eq!(scan_url, "https://qr.id.zalo.me/scan2");
+                assert_eq!(confirm_url, "https://qr.id.zalo.me/confirm2");
+            }
+            other => panic!("expected NewQr, got {other:?}"),
+        }
+    }
+
+    /// Bug #79: `18010 Expired QR Code` (phiên đã chết — thường gặp ngay sau xoay)
+    /// phải là `Expired` chứ không phải `Waiting` (giữ người dùng đợi vô vọng).
+    #[test]
+    fn classify_scan_and_confirm_18010_are_expired() {
+        let resp = json!({"error_code": 18010, "error_message": "Expired QR Code", "data": null});
+        assert!(matches!(classify_scan_response(&resp, false), QrStatus::Expired));
+        assert!(matches!(classify_confirm_response(&resp, false), QrStatus::Expired));
+    }
+
+    /// `-20` nhưng KHÔNG kèm QR mới (bất thường) -> không được nhận diện nhầm
+    /// thành NewQr với URL rỗng; phải rơi về Waiting/Expired an toàn.
+    #[test]
+    fn classify_scan_response_minus_20_without_qr_is_not_new_qr() {
+        let resp = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": null
+        });
+        assert!(!matches!(classify_scan_response(&resp, false), QrStatus::NewQr { .. }));
+    }
 }

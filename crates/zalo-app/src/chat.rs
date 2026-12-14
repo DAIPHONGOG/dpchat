@@ -1374,7 +1374,20 @@ impl AppCore {
                 without_quote = true;
                 continue;
             }
+            // Lỗi transport nghi "phiên hết hạn" -> validate & force_logout nếu server xác nhận (#79).
+            if let Err(e) = &result {
+                self.note_session_error_if_auth(e);
+            }
             let inner = result.map_err(|e| e.to_string())?;
+            // Lỗi logic 600 (phiên hết hạn) từ chính response gửi tin -> validate (#79).
+            let inner_ec = inner
+                .get("error_code")
+                .or_else(|| inner.pointer("/data/error_code"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if inner_ec == 600 {
+                self.spawn_session_validate();
+            }
             check_zalo_ec(&inner, "Gửi tin nhắn")?;
             break inner;
         };
