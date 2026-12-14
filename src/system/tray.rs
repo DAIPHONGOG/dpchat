@@ -370,11 +370,11 @@ mod platform {
         }
 
         fn activate(&mut self, _x: i32, _y: i32) {
-            self.emit(json!({ "action": "toggle-main" }));
+            self.emit(json!({ "action": "show-main" }));
         }
 
         fn secondary_activate(&mut self, _x: i32, _y: i32) {
-            self.emit(json!({ "action": "toggle-main" }));
+            self.emit(json!({ "action": "show-main" }));
         }
 
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
@@ -493,7 +493,7 @@ mod platform {
         HWND_MESSAGE, ICONINFO, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
         RegisterClassW, SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
         TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_DESTROY,
-        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
+        WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER, WM_USER, WNDCLASSW,
     };
 
     use super::{
@@ -649,13 +649,8 @@ mod platform {
         match msg {
             WM_TRAYICON => {
                 let ev = (lparam as u32) & 0xffff;
-                // DOWN, UP, DBLCLK, UP chỉ được đổi trạng thái một lần.
-                static DOUBLE_CLICK: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if ev == WM_LBUTTONDOWN || ev == WM_LBUTTONDBLCLK {
-                    DOUBLE_CLICK.store(ev == WM_LBUTTONDBLCLK, ORDERING);
-                } else if ev == WM_LBUTTONUP && !DOUBLE_CLICK.swap(false, ORDERING) {
-                    emit_action(json!({ "action": "toggle-main" }));
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    emit_action(json!({ "action": "show-main" }));
                 } else if ev == WM_RBUTTONUP {
                     show_context_menu(hwnd);
                 }

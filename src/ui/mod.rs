@@ -190,7 +190,6 @@ impl RootShell {
                     cx.notify();
                 }
                 AppEvent::FocusMainWindow
-                | AppEvent::ToggleMainWindow
                 | AppEvent::TrayUnavailable
                 | AppEvent::QuitApp
                 | AppEvent::SyncIncomingCallWindow(_)
