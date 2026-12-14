@@ -327,7 +327,7 @@ fn configure_safe_stdio_log_windows() {
     else {
         return;
     };
-    let handle = file.as_raw_handle() as isize;
+    let handle = file.as_raw_handle();
     // Giữ handle sống suốt tiến trình (không đóng khi `file` bị drop).
     std::mem::forget(file);
     unsafe {
