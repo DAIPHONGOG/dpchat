@@ -58,7 +58,8 @@ fn open_main_window(
     *reopening_main.borrow_mut() = true;
     let (logged_in, me_name) = {
         let s = store.read(cx);
-        (s.logged_in, s.me.name.trim().to_string())
+        let name = if s.app_lock.locked() { "" } else { s.me.name.trim() };
+        (s.logged_in, name.to_string())
     };
     let (w, h, maximized) = if logged_in {
         let (sw, sh, smax) = system::saved_chat_window_size();
@@ -538,6 +539,7 @@ fn main() {
                         // tạo lại surface sạch (giữ nguyên toàn bộ `AppStore`) để Wayland map & focus.
                         #[cfg(target_os = "linux")]
                         {
+                            *reopening_sub.borrow_mut() = true;
                             let logged_in = store.read(cx).logged_in;
                             let _ = h.update(cx, |_, window, _| {
                                 if logged_in {
@@ -550,7 +552,6 @@ fn main() {
                                 }
                                 window.remove_window();
                             });
-                            *reopening_sub.borrow_mut() = true;
                             *main_win_sub.borrow_mut() = None;
                             open_main_window(
                                 store.clone(),
@@ -648,7 +649,7 @@ fn main() {
         app::events::start_event_pump(store.clone(), cx);
         app::events::start_periodic_refresh(store.clone(), cx);
         app::updater_actions::start_background_update_check(store.clone(), cx);
-        app::events::boot_session(store.clone(), cx);
+        ui::app_lock::start(store.clone(), cx);
 
         // Mặc định đóng cửa sổ (nút X) thu gọn xuống khay hệ thống khi `minimize_to_tray` bật và
         // môi trường có tray; thoát hẳn khi người dùng tắt tuỳ chọn đó, bấm Ctrl+Q hoặc chọn "Thoát".
@@ -662,6 +663,9 @@ fn main() {
                 if guard.map(|h| h.window_id() == win_id).unwrap_or(false) {
                     *guard = None;
                     system::SystemManager::set_window_focused(false);
+                    if !*reopening_closed.borrow() {
+                        ui::app_lock::lock(&store_closed, cx);
+                    }
                 }
                 drop(guard);
 

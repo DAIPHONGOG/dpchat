@@ -1161,6 +1161,9 @@ fn handle_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, false);
     }
 
@@ -1441,6 +1444,9 @@ fn handle_group_call_state(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     });
 
     if let Some((cid, caller, video)) = incoming_notif {
+        if store.read(cx).app_lock.locked() {
+            return;
+        }
         system::notification::notify_incoming_call(cid, caller, video, true);
     }
 }
@@ -1594,6 +1600,9 @@ fn handle_post_sync_or_reconnect(
             return;
         }
         load_threads_async(store_s.clone(), cx).await;
+        if store_s.read_with(cx, |s, _| s.app_lock.locked()) {
+            return;
+        }
         let active_tid = store_s.read_with(cx, |s, _| {
             (s.logged_in && s.session_gen == sess_gen)
                 .then(|| s.active.clone())
@@ -1718,7 +1727,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
     if !matches!(kind, "typing" | "typing_stop" | "presence") {
         api::invalidate_thread_msg_cache(&tid);
     }
-    let active = store.read(cx).active.as_deref() == Some(tid.as_str());
+    let active = store.read(cx).active.as_deref() == Some(tid.as_str())
+        && !store.read(cx).app_lock.locked();
 
     match kind {
         "message" => {
@@ -1739,7 +1749,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
-            if !m.mine {
+            if !m.mine && !store.read(cx).app_lock.locked() {
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
@@ -2596,6 +2606,10 @@ pub fn update_thread_from_message(
 
 pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     let action = payload.get("action").and_then(|x| x.as_str()).unwrap_or("");
+    if store.read(cx).app_lock.locked() && action != "quit" {
+        store.update(cx, |_, cx| cx.emit(AppEvent::FocusMainWindow));
+        return;
+    }
     if system::startup_grace_active() && matches!(action, "open-settings" | "open-sync") {
         return;
     }

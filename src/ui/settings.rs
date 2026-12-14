@@ -427,7 +427,7 @@ fn studio_switch(
 fn seg_btn(
     id: impl Into<ElementId>,
     opt_icon: Option<IconKind>,
-    label: &'static str,
+    label: impl IntoElement,
     active: bool,
     pal: Palette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
@@ -3423,10 +3423,68 @@ impl SettingsModalView {
         let st_deliv = self.store.clone();
         let st_seen = self.store.clone();
 
+        let pin_row = {
+            use crate::app::app_lock::{IdleTimer, INTERVALS};
+
+            let lock = &self.store.read(cx).app_lock;
+            let timer = lock.timer;
+            let pin_store = self.store.clone();
+            let timer_store = self.store.clone();
+            let desc = if lock.enabled {
+                t(lang, "Nhấn Ctrl+L để khoá ngay", "Press Ctrl+L to lock now")
+            } else {
+                t(lang, "Nhấn Ctrl+L để tạo PIN 6 số", "Press Ctrl+L to create a 6-digit PIN")
+            };
+            let mut group = div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "app-pin", IconKind::Lock, t(lang, "Khoá ứng dụng", "App lock"),
+                    desc, lock.enabled, lock.busy, false, pal,
+                    move |_, _, cx| super::app_lock::configure(&pin_store, cx),
+                ));
+            if lock.enabled {
+                group = group.child(grouped_toggle_row(
+                    "app-auto-lock", IconKind::Clock, t(lang, "Tự khoá", "Auto-lock"),
+                    t(lang, "Khoá khi không thao tác trong Zalux", "Lock after inactivity in Zalux"),
+                    timer.enabled, lock.busy, true, pal,
+                    move |enabled, _, cx| {
+                        super::app_lock::set_timer(&timer_store, IdleTimer { enabled, ..timer }, cx);
+                    },
+                ));
+                if timer.enabled {
+                    let options = INTERVALS.into_iter().map(|minutes| {
+                        let store = self.store.clone();
+                        seg_btn(
+                            ("pin-idle", minutes as usize),
+                            None,
+                            minutes.to_string(),
+                            timer.minutes == minutes,
+                            pal,
+                            move |_, cx| {
+                                super::app_lock::set_timer(&store, IdleTimer { minutes, ..timer }, cx);
+                            },
+                        )
+                    }).collect();
+                    group = group.child(grouped_seg_row(
+                        IconKind::Clock, t(lang, "Tự khoá sau (phút)", "Auto-lock after (minutes)"),
+                        true, pal, options,
+                    ));
+                }
+            }
+            group
+        };
+
         div()
             .flex()
             .flex_col()
             .gap(px(9.0))
+            .child(pin_row)
             .child(section_title(
                 t(
                     lang,

@@ -1,6 +1,7 @@
 //! Root GPUI Shell và điều phối toàn bộ giao diện Zalux (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
+pub mod app_lock;
 pub mod bubbles;
 pub mod call;
 pub mod call_window;
@@ -204,6 +205,9 @@ impl RootShell {
             if !active {
                 this.cancel_droplet_drag(cx);
             } else if this.store.read(cx).logged_in {
+                if this.store.read(cx).app_lock.locked() {
+                    return;
+                }
                 chat_actions::mark_active_read_now(this.store.clone(), cx);
             }
         }));
@@ -1327,6 +1331,14 @@ impl Render for RootShell {
             theme::sync_gpui_component_theme(&theme_name, Some(window), cx);
         }
 
+        if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
+            if self.last_window_title != "Zalux" {
+                self.last_window_title = "Zalux".to_string();
+                window.set_window_title("Zalux");
+            }
+            return app_lock::render(&self.store, &self.focus_handle, window, cx);
+        }
+
         let title = if logged_in && !me_name.is_empty() {
             format!("Zalux - {me_name}")
         } else {
@@ -1367,6 +1379,7 @@ impl Render for RootShell {
             if needs_csd && !window.is_maximized() {
                 login_root = append_csd_resize_handles(login_root);
             }
+            login_root = app_lock::track(login_root, &self.store, cx);
             login_root.text_style().font_fallbacks = Some(emoji_fallbacks);
             return login_root.into_any_element();
         }
@@ -1453,6 +1466,7 @@ impl Render for RootShell {
             .font_family(theme::current_ui_font_family())
             .bg(pal.bg)
             .text_color(pal.text);
+        root = app_lock::track(root, &self.store, cx);
         root.text_style().font_fallbacks = Some(emoji_fallbacks);
 
         if needs_csd {

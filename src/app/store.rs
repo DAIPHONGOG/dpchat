@@ -22,6 +22,7 @@ pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
 pub struct AppStore {
+    pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
     pub session_gen: u64,
     pub logged_in: bool,
@@ -293,6 +294,7 @@ impl AppStore {
         let sticker_recent = api::recent_stickers();
         let labels = api::cached_labels();
         Self {
+            app_lock: Default::default(),
             session_gen: api::current_session_gen(),
             logged_in: false,
             account: String::new(),
@@ -1414,6 +1416,10 @@ impl AppStore {
     }
 
     pub fn emit_incoming_call_window(&mut self, cx: &mut Context<Self>) {
+        if self.app_lock.locked() {
+            cx.emit(AppEvent::SyncIncomingCallWindow(None));
+            return;
+        }
         let popup = if let Some(c) = self.call_state.as_ref().filter(|c| c.state == "incoming") {
             let quick_replies = if self.shell_settings.quick_reply_enabled {
                 self.shell_settings.quick_replies.clone()
