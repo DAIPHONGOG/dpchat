@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, AsyncApp, Context, Entity};
@@ -136,6 +136,9 @@ pub fn merge_duplicate_message(existing: &mut api::Message, incoming: api::Messa
     winner.starred = winner.starred || other.starred;
     winner.pending = winner.pending && other.pending;
     winner.failed = winner.failed && other.failed;
+    if !winner.pending && !winner.failed {
+        winner.retry_text = None;
+    }
     *existing = winner;
 }
 
@@ -147,7 +150,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
     }
     let mut out: Vec<api::Message> = Vec::with_capacity(list.len());
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut by_cli: HashMap<String, usize> = HashMap::new();
+    let mut by_cli: HashMap<(bool, String), usize> = HashMap::new();
     let mut by_exact: HashMap<(i64, bool, String, String), usize> = HashMap::new();
 
     for m in list.drain(..) {
@@ -157,12 +160,15 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
             .flatten()
             .or_else(|| {
                 (!m.cli_id.is_empty())
-                    .then(|| by_cli.get(&m.cli_id).copied())
+                    .then(|| by_cli.get(&(m.mine, m.cli_id.clone())).copied())
                     .flatten()
             })
             .or_else(|| {
                 by_exact.get(&exact_key).copied().filter(|&idx| {
                     let ex = &out[idx];
+                    if distinct_local_sends(ex, &m) {
+                        return false;
+                    }
                     if m.text.is_empty()
                         && !m.id.is_empty()
                         && !ex.id.is_empty()
@@ -183,7 +189,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
                 by_id.insert(out[idx].id.clone(), idx);
             }
             if !out[idx].cli_id.is_empty() {
-                by_cli.insert(out[idx].cli_id.clone(), idx);
+                by_cli.insert((out[idx].mine, out[idx].cli_id.clone()), idx);
             }
             by_exact.insert(
                 (
@@ -200,7 +206,7 @@ pub fn dedupe_messages(list: &mut Vec<api::Message>) {
                 by_id.insert(m.id.clone(), idx);
             }
             if !m.cli_id.is_empty() {
-                by_cli.insert(m.cli_id.clone(), idx);
+                by_cli.insert((m.mine, m.cli_id.clone()), idx);
             }
             by_exact.insert(exact_key, idx);
             out.push(m);
@@ -1438,6 +1444,11 @@ pub fn apply_loaded_messages(
         list
     };
 
+    // Reconnect có thể nạp lại lịch sử trước khi POST đang chờ kết nối hoàn tất.
+    if !preserve_older {
+        retain_unsent_text(&existing, &mut final_list);
+    }
+
     // Giữ cờ delivered/seen live qua vòng reload.
     let prev: HashMap<String, (bool, bool)> = existing
         .iter()
@@ -1462,6 +1473,28 @@ pub fn apply_loaded_messages(
         cx.emit(AppEvent::ScrollChatBottom);
     }
     cx.notify();
+}
+
+pub fn distinct_local_sends(a: &api::Message, b: &api::Message) -> bool {
+    (a.retry_text.is_some() || b.retry_text.is_some())
+        && !a.cli_id.is_empty()
+        && !b.cli_id.is_empty()
+        && (a.mine != b.mine || a.cli_id != b.cli_id)
+}
+
+fn retain_unsent_text(previous: &[api::Message], loaded: &mut Vec<api::Message>) {
+    for m in previous {
+        if m.mine
+            && m.kind == "webchat"
+            && (m.pending || m.failed)
+            && m.id.starts_with("pending-")
+            && !loaded
+                .iter()
+                .any(|x| x.id == m.id || (x.mine && !m.cli_id.is_empty() && x.cli_id == m.cli_id))
+        {
+            loaded.push(m.clone());
+        }
+    }
 }
 
 fn collect_unresolved_group_sender_uids(s: &mut AppStore, gtid: &str) -> Vec<String> {
@@ -2696,9 +2729,29 @@ pub fn send_text_payload(
             }
         }
 
+        let mentions = if is_group {
+            let members = if s.group_info.id == tid {
+                s.group_info.members.as_slice()
+            } else {
+                &[]
+            };
+            build_group_mentions_json(&text, members)
+        } else {
+            None
+        };
+
+        let pending = Arc::new(api::PendingText {
+            client_id: ts,
+            thread_id: tid.clone(),
+            session_gen: api::current_session_gen(),
+            quote,
+            mentions,
+            styles: rich_styles,
+        });
         s.messages.push(api::Message {
-            id: pending_id.clone(),
-            cli_id: pending_id.clone(),
+            id: pending_id,
+            cli_id: ts.to_string(),
+            retry_text: Some(pending.clone()),
             text: text.clone(),
             ts,
             mine: true,
@@ -2717,81 +2770,72 @@ pub fn send_text_payload(
         sync_thread_preview_in_store(s, &tid, &text, ts);
         cx.notify();
 
-        let is_group_thread = s.threads.iter().any(|t| t.id == tid && t.group);
-        let mentions = if is_group_thread {
-            let members = if s.group_info.id == tid {
-                s.group_info.members.as_slice()
-            } else {
-                &[]
-            };
-            build_group_mentions_json(&text, members)
-        } else {
-            None
-        };
-
-        Some((
-            s.session_gen,
-            tid,
-            text,
-            quote,
-            mentions,
-            rich_styles,
-            pending_id,
-        ))
+        Some((s.session_gen, text, pending))
     });
 
-    let Some((sess_gen, tid, text, quote, mentions, rich_styles, pending_id)) = prepared else {
+    let Some((sess_gen, text, pending)) = prepared else {
         return;
     };
 
-    let stop_tid = tid.clone();
+    let stop_tid = pending.thread_id.clone();
     spawn_bg(async move {
         api::typing_stop(&stop_tid).await;
     });
+    dispatch_text(store, sess_gen, text, pending, cx);
+}
 
+fn begin_retry(m: &mut api::Message, tid: &str, session_gen: u64) -> Option<Arc<api::PendingText>> {
+    let pending = m.retry_text.as_ref()?;
+    if !m.mine
+        || !m.failed
+        || m.pending
+        || pending.thread_id != tid
+        || pending.session_gen != session_gen
+    {
+        return None;
+    }
+    m.pending = true;
+    m.failed = false;
+    Some(pending.clone())
+}
+
+pub fn retry_text(store: Entity<AppStore>, id: &str, cx: &mut App) {
+    let job = store.update(cx, |s, cx| {
+        if !s.logged_in || s.is_active_group_send_locked() {
+            return None;
+        }
+        let tid = s.active.as_deref()?;
+        let m = s.messages.iter_mut().find(|m| m.id == id)?;
+        let pending = begin_retry(m, tid, api::current_session_gen())?;
+        let text = m.text.clone();
+        s.bump_messages_rev();
+        cx.notify();
+        Some((s.session_gen, text, pending))
+    });
+    if let Some((sess_gen, text, pending)) = job {
+        dispatch_text(store, sess_gen, text, pending, cx);
+    }
+}
+
+fn dispatch_text(
+    store: Entity<AppStore>,
+    sess_gen: u64,
+    text: String,
+    pending: Arc<api::PendingText>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
-        let text_bg = text.clone();
-        let (sent_res, quote_fallback_used) = spawn_bg(async move {
-            if rich_styles.is_some() || mentions.is_some() {
-                match api::send_text_full(
-                    &tid_bg,
-                    &text_bg,
-                    quote.clone(),
-                    mentions.clone(),
-                    rich_styles.clone(),
-                )
-                .await
-                {
-                    Ok(ids) => (Ok(ids), false),
-                    Err(_) if quote.is_some() => (
-                        api::send_text_full(&tid_bg, &text_bg, None, mentions, rich_styles).await,
-                        true,
-                    ),
-                    Err(e) => (Err(e), false),
-                }
-            } else {
-                match quote {
-                    Some(q) => match api::send_text_quote(&tid_bg, &text_bg, q).await {
-                        Ok(ids) => (Ok(ids), false),
-                        Err(_) => {
-                            let r = api::send_text(&tid_bg, &text_bg).await;
-                            let fb = r.is_ok();
-                            (r, fb)
-                        }
-                    },
-                    None => (api::send_text(&tid_bg, &text_bg).await, false),
-                }
-            }
-        })
-        .await
-        .unwrap_or_else(|e| (Err(e.to_string()), false));
+        let tid = pending.thread_id.clone();
+        let pending_id = format!("pending-{}", pending.client_id);
+        let sent_res = spawn_bg(async move { api::send_pending_text(&text, &pending).await })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
 
         store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
                 return;
             }
-            if quote_fallback_used {
+            if matches!(sent_res, Ok((_, true))) {
                 let msg = i18n::t(
                     s.lang(),
                     "Không gửi được trích dẫn, đã gửi text",
@@ -2800,11 +2844,22 @@ pub fn send_text_payload(
                 s.show_toast(msg, true, cx);
             }
             match sent_res {
-                Ok((cli, mid)) => {
+                Ok((mid, without_quote)) => {
                     if s.active.as_deref() == Some(tid.as_str()) {
                         if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                            m.id = if mid.is_empty() { cli.clone() } else { mid };
-                            m.cli_id = cli;
+                            m.id = if mid.is_empty() {
+                                m.cli_id.clone()
+                            } else {
+                                mid
+                            };
+                            m.retry_text = None;
+                            if without_quote {
+                                m.quote = None;
+                                if let Ok(Value::Object(mut raw)) = serde_json::from_str(&m.raw) {
+                                    raw.remove("quote");
+                                    m.raw = Value::Object(raw).to_string();
+                                }
+                            }
                             m.pending = false;
                             m.failed = false;
                         }
@@ -2821,10 +2876,16 @@ pub fn send_text_payload(
                 }
                 Err(e) => {
                     if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                            m.pending = false;
-                            m.failed = true;
-                        }
+                        // Lịch sử hoặc WS đã xác nhận thì bỏ qua lỗi HTTP đến muộn.
+                        let Some(m) = s
+                            .messages
+                            .iter_mut()
+                            .find(|m| m.id == pending_id && m.pending)
+                        else {
+                            return;
+                        };
+                        m.pending = false;
+                        m.failed = true;
                         s.bump_messages_rev();
                     }
                     s.show_toast(e, true, cx);
@@ -7212,6 +7273,90 @@ pub(crate) fn build_group_mentions_json(
         None
     } else {
         Some(serde_json::Value::Array(items))
+    }
+}
+
+#[cfg(test)]
+mod pending_text_tests {
+    use super::*;
+
+    fn local(id: i64, failed: bool) -> api::Message {
+        api::Message {
+            id: format!("pending-{id}"),
+            cli_id: id.to_string(),
+            text: "ok".into(),
+            kind: "webchat".into(),
+            mine: true,
+            pending: !failed,
+            failed,
+            retry_text: Some(Arc::new(api::PendingText {
+                client_id: id,
+                thread_id: "g1".into(),
+                session_gen: 7,
+                quote: Some(json!({"msgId": "q"})),
+                mentions: Some(json!([{"uid":"123"}])),
+                styles: Some(json!([{"st":"b"}])),
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reload_keeps_only_local_unsent_text_once() {
+        let before = [local(1, false), local(2, true), local(3, false)];
+        let sent = api::Message {
+            id: "server".into(),
+            cli_id: "1".into(),
+            mine: true,
+            ..Default::default()
+        };
+        let peer = api::Message {
+            id: "peer".into(),
+            cli_id: "2".into(),
+            ..Default::default()
+        };
+        let mut loaded = vec![sent, peer];
+        retain_unsent_text(&before, &mut loaded);
+        retain_unsent_text(&before, &mut loaded);
+        assert_eq!(
+            loaded.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["server", "peer", "pending-2", "pending-3"]
+        );
+    }
+
+    #[test]
+    fn confirmed_echo_replaces_failed_text_but_not_a_second_identical_send() {
+        let echo = api::Message {
+            id: "server".into(),
+            cli_id: "2".into(),
+            kind: "webchat".into(),
+            text: "ok".into(),
+            mine: true,
+            ..Default::default()
+        };
+        let before = [local(1, false), local(2, true)];
+        let mut loaded = vec![echo.clone()];
+        retain_unsent_text(&before, &mut loaded);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[1].id, "pending-1");
+        let mut merged = vec![before[0].clone(), before[1].clone(), echo];
+        dedupe_messages(&mut merged);
+        assert_eq!(merged.len(), 2);
+        assert!(merged[0].pending);
+        assert_eq!(merged[1].id, "server");
+        assert!(!merged[1].failed && !merged[1].pending && merged[1].retry_text.is_none());
+    }
+
+    #[test]
+    fn retry_preserves_payload_once_and_checks_thread_and_session() {
+        let mut failed = local(10, true);
+        let original = failed.retry_text.clone().unwrap();
+        assert!(begin_retry(&mut failed, "g2", 7).is_none());
+        assert!(begin_retry(&mut failed, "g1", 8).is_none());
+        let retry = begin_retry(&mut failed, "g1", 7).unwrap();
+        assert_eq!(retry, original);
+        assert!(failed.pending && !failed.failed);
+        assert!(begin_retry(&mut failed, "g1", 7).is_none());
     }
 }
 

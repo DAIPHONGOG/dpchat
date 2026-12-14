@@ -1318,6 +1318,21 @@ impl AppCore {
         mentions: Option<Value>,
         styles: Option<Value>,
     ) -> Result<Value, String> {
+        self.send_text_with_id(thread_id, text, now_millis(), quote, mentions, styles)
+            .await
+            .map(|(value, _)| value)
+    }
+
+    /// Giữ cùng clientId cho tin tạm, các lần thử và bản lưu trong DB.
+    pub async fn send_text_with_id(
+        &self,
+        thread_id: &str,
+        text: &str,
+        client_id: i64,
+        mut quote: Option<Value>,
+        mentions: Option<Value>,
+        styles: Option<Value>,
+    ) -> Result<(Value, bool), String> {
         let parts = self.session_parts()?;
         let guard = self.session_guard_for_uid(parts.uid.clone());
         let my_uid = parts.uid.clone();
@@ -1329,36 +1344,40 @@ impl AppCore {
         let imei = ctx.imei.clone().unwrap_or_default();
         let is_group = self.is_group(thread_id);
 
-        let client_id = now_millis();
-        let (host_keys, fallback_host, path, mut payload) = build_send_route(
-            is_group,
-            thread_id,
-            text,
-            client_id,
-            &imei,
-            quote.as_ref(),
-            mentions.as_ref(),
-        );
         let text_props_str = styles
             .as_ref()
             .filter(|s| s.as_array().is_some_and(|a| !a.is_empty()))
             .map(|s| json!({ "styles": s, "ver": 0 }).to_string());
-        if let Some(tp) = text_props_str.as_ref() {
-            payload["textProperties"] = Value::String(tp.clone());
-        }
-        let host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
-            .unwrap_or_else(|| fallback_host.to_string());
-        let inner = zalo_core::api::pc_post(
-            &ctx,
-            &secret,
-            &host,
-            path,
-            &payload,
-            Some(&cookies),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-        check_zalo_ec(&inner, "Gửi tin nhắn")?;
+        let mut without_quote = false;
+        let inner = loop {
+            let (host_keys, fallback_host, path, mut payload) = build_send_route(
+                is_group,
+                thread_id,
+                text,
+                client_id,
+                &imei,
+                quote.as_ref(),
+                mentions.as_ref(),
+            );
+            if let Some(tp) = text_props_str.as_ref() {
+                payload["textProperties"] = Value::String(tp.clone());
+            }
+            let host = zalo_core::api::resolve_host(&self.service_map_value(), host_keys)
+                .unwrap_or_else(|| fallback_host.to_string());
+            let result =
+                zalo_core::api::post_text(&ctx, &secret, &host, path, &payload, &cookies, || {
+                    self.check_session_guard(&guard)
+                })
+                .await;
+            if quote.as_ref().is_some_and(|q| !q.is_null()) && quote_rejected(&result) {
+                quote = None;
+                without_quote = true;
+                continue;
+            }
+            let inner = result.map_err(|e| e.to_string())?;
+            check_zalo_ec(&inner, "Gửi tin nhắn")?;
+            break inner;
+        };
 
         // Lưu msgId server trả về (hỗ trợ cả string lẫn number, cả /data/msgId lẫn /msgId) + clientId.
         let sent_msg_id = inner
@@ -1431,7 +1450,10 @@ impl AppCore {
         }
         // Gửi xong thì hết "đang nhập".
         self.clear_typing(thread_id);
-        Ok(json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}))
+        Ok((
+            json!({"ok": true, "msg": inner, "clientId": client_id, "msgId": sent_msg_id}),
+            without_quote,
+        ))
     }
 
     /// Gửi tín hiệu "đang soạn tin" (typing indicator):
@@ -8250,6 +8272,15 @@ fn extract_card_qr_url(resp: &Value, uid: &str) -> Option<String> {
     pick(&parsed, uid).or_else(|| parsed.get("data").and_then(|d| pick(d, uid)))
 }
 
+fn quote_rejected(result: &zalo_core::Result<Value>) -> bool {
+    match result {
+        // pc_decode_envelope dùng -1 khi thiếu error_code. Không gửi lại nếu chưa rõ kết quả.
+        Err(zalo_core::ZaloApiError::Coded { code, .. }) => !matches!(code, -1 | 0),
+        Ok(inner) => check_zalo_ec(inner, "Gửi tin nhắn").is_err(),
+        Err(_) => false,
+    }
+}
+
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -10232,6 +10263,24 @@ mod tests {
     }
 
     #[test]
+    fn quote_fallback_requires_a_server_rejection() {
+        use zalo_core::ZaloApiError;
+        let coded = |code| {
+            Err(ZaloApiError::Coded {
+                code,
+                message: String::new(),
+            })
+        };
+        assert!(quote_rejected(&coded(111)));
+        assert!(quote_rejected(&Ok(json!({"data": {"error_code": 102}}))));
+        assert!(!quote_rejected(&coded(-1)));
+        assert!(!quote_rejected(&Err(ZaloApiError::Message(
+            "timeout".into()
+        ))));
+        assert!(!quote_rejected(&Ok(json!({"msgId": "ok"}))));
+    }
+
+    #[test]
     fn build_send_route_matches_pc_bundle_endpoints_and_payloads() {
         // 1) 1-1 plain text -> /api/message/sms
         let (hk, _, path, p) = build_send_route(false, "111", "chào", 10, "im", None, None);
@@ -10260,6 +10309,7 @@ mod tests {
         // 4) Group quote -> /api/group/quote
         let (_, _, path, p) = build_send_route(true, "999", "trả lời nhóm", 13, "im", Some(&q), None);
         assert_eq!(path, "/api/group/quote");
+        assert_eq!(p["clientId"], 13);
         assert_eq!(p["grid"], "999");
         assert_eq!(p["qmsgId"], 333);
 

@@ -1882,7 +1882,28 @@ pub fn render_message_row(
                         .child(time_str),
                 );
             }
-            if *mine {
+            if *mine && msg.failed && msg.retry_text.is_some() && !select_mode && !is_masked_hidden
+            {
+                let retry_store = store.clone();
+                let id = msg.id.clone();
+                footer = footer.child(
+                    div()
+                        .id(("retry-text", *idx))
+                        .cursor_pointer()
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .bg(hexa(0xf05d67, 0.16))
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.danger)
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            chat_actions::retry_text(retry_store.clone(), &id, cx);
+                        })
+                        .child(t(lang, "Thử lại", "Retry")),
+                );
+            } else if *mine {
                 footer = footer.child(render_tick(&msg, *idx, pal, lang));
             }
 

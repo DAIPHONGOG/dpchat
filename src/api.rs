@@ -317,6 +317,16 @@ pub struct QuoteMeta {
     pub media_type: String,
 }
 
+#[derive(Clone, PartialEq, Debug)]
+pub struct PendingText {
+    pub client_id: i64,
+    pub thread_id: String,
+    pub session_gen: u64,
+    pub quote: Option<Value>,
+    pub mentions: Option<Value>,
+    pub styles: Option<Value>,
+}
+
 #[derive(Clone, PartialEq, Debug, Default)]
 pub struct Message {
     pub id: String,
@@ -345,6 +355,8 @@ pub struct Message {
     pub pending: bool,
     /// Gửi lỗi (giữ bubble để thử lại).
     pub failed: bool,
+    /// Chỉ giữ trong RAM khi chờ gửi hoặc chờ người dùng thử lại.
+    pub retry_text: Option<std::sync::Arc<PendingText>>,
     /// Nội dung rich đã giải mã cho tin OA/ZInstant/webcontent/action-list.
     /// `None` = render text thường. Xem `zalo_app::rich` + `ui::rich::RichCard`.
     pub rich: Option<zalo_app::rich::RichMessage>,
@@ -2170,6 +2182,7 @@ pub fn message_from_row(v: &Value) -> Message {
         mentions,
         pending: false,
         failed: false,
+        retry_text: None,
         rich,
         rtf,
         delivered: bool_of(v, "delivered"),
@@ -2918,6 +2931,27 @@ pub async fn send_text_full(
         .await?;
     invalidate_thread_msg_cache(tid);
     Ok(sent_ids(&v))
+}
+
+pub async fn send_pending_text(
+    text: &str,
+    pending: &PendingText,
+) -> Result<(String, bool), String> {
+    if current_session_gen() != pending.session_gen {
+        return Err("Phiên đăng nhập đã thay đổi".into());
+    }
+    let (v, without_quote) = core()
+        .send_text_with_id(
+            &pending.thread_id,
+            text,
+            pending.client_id,
+            pending.quote.clone(),
+            pending.mentions.clone(),
+            pending.styles.clone(),
+        )
+        .await?;
+    invalidate_thread_msg_cache(&pending.thread_id);
+    Ok((sent_ids(&v).1, without_quote))
 }
 
 pub async fn mark_seen(tid: &str) -> Result<(), String> {

@@ -1817,9 +1817,12 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let is_call_msg = m.kind == "chat.recommended"
                         || m.attachment.as_ref().is_some_and(|a| a.kind == "call");
                     let dup_idx = s.messages.iter().position(|x| {
+                        if crate::app::chat_actions::distinct_local_sends(x, &m) {
+                            return false;
+                        }
                         (!m.id.is_empty() && !x.id.is_empty() && x.id == m.id)
                             || (!m.cli_id.is_empty()
-                                && !x.cli_id.is_empty()
+                                && x.mine == m.mine
                                 && x.cli_id == m.cli_id)
                             || (x.ts == m.ts
                                 && x.kind == m.kind
