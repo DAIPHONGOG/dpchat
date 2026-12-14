@@ -672,17 +672,21 @@ impl AppCore {
     ) -> Result<PathBuf, String> {
         let fk = media_file_key(url);
         // Xoá entry DB + mọi file cache ứng key (cả đường legacy key) để stream lại từ đầu.
-        self.db.delete_local_file_entry(&fk);
         if let Some(existing) = self.db.lookup_local_file(&fk) {
             let _ = std::fs::remove_file(&existing.local_path);
         }
+        self.db.delete_local_file_entry(&fk);
         let thread_seg = sanitize_thread_dir(thread_id);
         let key_seg = short_key_hash(&fk);
         let legacy_key_seg = legacy_short_key_hash(&fk);
         for key in [key_seg, legacy_key_seg] {
             let dir = self.account_files_dir().join(&thread_seg).join(&key);
             if dir.is_dir() {
-                let _ = std::fs::remove_dir_all(&dir);
+                // Nếu xoá thất bại (file bị khoá/không quyền) phải báo lên caller —
+                // không âm thầm để `save_for_thread` trả lại file rác đã cache (#84).
+                if let Err(e) = std::fs::remove_dir_all(&dir) {
+                    return Err(format!("không xoá được cache video cũ: {e}"));
+                }
             }
         }
         self.save_for_thread(thread_id, msg_id, kind, url, file_name)

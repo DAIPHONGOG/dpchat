@@ -7098,7 +7098,14 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 _ => c,
             })
             .collect::<String>();
-        label.split_whitespace().collect::<Vec<_>>().join(" ")
+        // Windows không cho phép thư mục kết thúc bằng `.`/space; ts ở cuối nên
+        // luôn kết thúc bằng số — trim chỉ để phòng tên hội thoại rỗng/rìa.
+        label
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .trim_end_matches(['.', ' '])
+            .to_string()
     };
     store.update(cx, |s, cx| {
         let msg = if s.lang().is_en() {

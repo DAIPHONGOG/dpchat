@@ -158,17 +158,19 @@ fn copy_text_via_clip_tool(text: &str) -> bool {
         else {
             continue;
         };
-        if let Some(mut stdin) = child.stdin.take() {
-            if stdin.write_all(text.as_bytes()).is_err() {
-                let _ = child.kill();
-                continue;
-            }
-            drop(stdin);
-        }
-        if let Ok(status) = child.wait() {
-            if status.success() {
-                return true;
-            }
+        // write + wait trên thread riêng: tool không fork (biến thể/treo) sẽ block
+        // thread clipboard, KHÔNG đóng băng UI thread (pattern copy_image_to_clipboard).
+        let owned = text.to_string();
+        let spawned = std::thread::Builder::new()
+            .name(format!("zalux-clip-{bin}"))
+            .spawn(move || {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(owned.as_bytes());
+                }
+                let _ = child.wait();
+            });
+        if spawned.is_ok() {
+            return true;
         }
     }
     false

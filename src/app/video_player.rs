@@ -655,7 +655,11 @@ fn run_video_decode_loop(
                 if gen_ref.load(Ordering::SeqCst) == my_gen {
                     playing_ref.store(false, Ordering::SeqCst);
                     s.loading = false;
-                    if frame_idx == 0 {
+                    // Ngoại lệ false-positive: tua sát cuối (probe duration > stream thật
+                    // rất phổ biến với container overhead) — ffmpeg -ss sát cuối cho
+                    // EOF 0 frame, đó là "ended" chứ không phải lỗi (#84 audit).
+                    let near_end = duration > 0.0 && start_sec >= duration - 1.0;
+                    if frame_idx == 0 && !near_end {
                         s.error = Some(
                             "Không đọc được nội dung video (tệp lỗi hoặc codec không hỗ trợ). Thử “Tải lại”."
                                 .to_string(),

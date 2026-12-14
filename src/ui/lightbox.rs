@@ -1008,8 +1008,11 @@ impl Render for LightboxView {
                                     let url_dl = url_retry.clone();
                                     let url_play = url_retry.clone();
                                     cx.spawn(async move |cx: &mut AsyncApp| {
+                                        // Hint tên file thực tế — path URL Zalo kiểu `/download?...`
+                                        // không có đuôi, hint rỗng làm sanitize_download_name trả rỗng → retry fail.
+                                        let hint = m::file_name_hint("video", "", &url_dl);
                                         let res = spawn_bg(async move {
-                                            api::redownload_media(&url_dl, "").await
+                                            api::redownload_media(&url_dl, &hint).await
                                         })
                                         .await
                                         .map_err(|e| e.to_string())
@@ -1022,6 +1025,13 @@ impl Render for LightboxView {
                                             }
                                             Ok(_) => {
                                                 let _ = this.update(cx, |lb, cx| {
+                                                    // Guard race: user đã chuyển sang media khác
+                                                    // trong lúc redownload đang chạy → không kéo về video cũ.
+                                                    if !lb.video_url.is_empty()
+                                                        && lb.video_url != url_play
+                                                    {
+                                                        return;
+                                                    }
                                                     lb.video_player.stop();
                                                     lb.start_video_for_url(url_play, cx);
                                                 });
