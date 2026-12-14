@@ -171,11 +171,6 @@ pub fn thread_matches_search_query(th: &api::Thread, q_lower: &str, include_last
     false
 }
 
-/// Xếp hạng kết quả tìm kiếm hội thoại:
-/// - Ưu tiên người nhắn tin cá nhân (1-1) khớp TÊN lên đầu, sau đó nhóm/Cloud khớp tên, OA khớp tên,
-///   cuối cùng mới tới khớp nội dung tin cuối.
-/// - Trong cùng nhóm, ưu tiên người ĐÃ CÓ TIN NHẮN (`last_ts > 0`) trước người "Chưa có tin nhắn",
-///   khớp trọn từ (`quân` trước `quang`), và sắp xếp theo **nhắn tin gần đây nhất trước** (`last_ts` giảm dần).
 fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp::Reverse<i64>) {
     let q_fold = fold_vi_search(q_lower);
     let name_fold = fold_vi_search(&th.name);
@@ -189,7 +184,7 @@ fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp:
                 .any(|w| w == q_fold));
 
     let tier = if name_matches {
-        if is_personal {
+        if !th.oa && !th.cloud {
             0
         } else if !th.oa {
             1
@@ -7197,7 +7192,7 @@ mod tests {
     }
 
     #[test]
-    fn search_ranking_prioritizes_personal_name_matches_over_groups_and_last_msg() {
+    fn search_ranking_orders_personal_and_group_name_matches_by_recent_activity() {
         let group_new = api::Thread {
             id: "g1".into(),
             name: "Cộng Đồng MMO Việt Nam".into(),
@@ -7230,7 +7225,7 @@ mod tests {
         let mut list = vec![&group_last_only, &group_new, &oa_match, &person_old];
         list.sort_by_key(|th| search_thread_rank(th, "nam"));
         let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
-        assert_eq!(ids, vec!["u1", "g1", "oa1", "g2"]);
+        assert_eq!(ids, vec!["g1", "u1", "oa1", "g2"]);
 
         // Cùng khớp cá nhân: người nhắn gần đây nhất đứng trước người chưa có tin nhắn (`last_ts == 0`),
         // và khớp trọn từ (`quân`) đứng trước khớp một phần (`quang`).
