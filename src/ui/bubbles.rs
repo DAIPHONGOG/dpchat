@@ -2039,14 +2039,7 @@ pub fn render_message_row(
             let msg_idx = *idx;
             bubble_box = bubble_box.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
                 cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
-                st_ctx.update(cx, |s, cx| {
-                    s.close_popovers();
-                    s.msg_menu = Some((msg_idx, x, y));
-                    s.menu_more = false;
-                    cx.notify();
-                });
+                open_bubble_menu(&st_ctx, msg_idx, ev, cx);
             });
 
             if !is_masked_hidden {
@@ -2895,7 +2888,7 @@ fn render_bubble_body(
         let photos: Vec<(usize, api::Message)> = {
             let s = store.read(cx);
             run.iter()
-                .filter_map(|&k| s.messages.get(k).map(|m| (k, m.clone())))
+                .filter_map(|&k| s.messages.get(k).cloned().map(|msg| (k, msg)))
                 .collect()
         };
         if photos.len() > 1 {
@@ -3608,6 +3601,17 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
     }
 }
 
+fn open_bubble_menu(store: &Entity<AppStore>, msg_idx: usize, ev: &gpui::MouseDownEvent, cx: &mut App) {
+    let x = f32::from(ev.position.x) as f64;
+    let y = f32::from(ev.position.y) as f64;
+    store.update(cx, |s, cx| {
+        s.close_popovers();
+        s.msg_menu = Some((msg_idx, x, y));
+        s.menu_more = false;
+        cx.notify();
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_photo_album(
     store: &Entity<AppStore>,
@@ -3653,7 +3657,7 @@ fn render_photo_album(
             .items_center()
             .gap(px(GAP));
 
-        for (ci, (pm_idx, pm)) in photos[cursor..end].iter().enumerate() {
+        for (ci, (tile_idx, pm)) in photos[cursor..end].iter().enumerate() {
             let pi = cursor + ci;
             let tile_w = if ci + 1 == actual_cols {
                 (total_w - total_gap - used_w).max(base_w)
@@ -3733,6 +3737,8 @@ fn render_photo_album(
                     .into_any_element()
             };
 
+            let tile_idx = *tile_idx;
+            let menu_store = store.clone();
             let mut tile = div()
                 .id(ElementId::Name(SharedString::from(format!("alb-{seed:x}"))))
                 .relative()
@@ -3744,29 +3750,15 @@ fn render_photo_album(
                 .overflow_hidden()
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                    cx.stop_propagation();
+                    open_bubble_menu(&menu_store, tile_idx, ev, cx);
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
                 })
                 .child(tile_img);
-
-            // Chuột phải từng ảnh → menu ngữ cảnh cho ĐÚNG ảnh được click (bug copy/lưu
-            // cụm ảnh luôn resolve attachment đầu tiên của tin). `pm_idx` là index thật
-            // của tin nhắn riêng per-photo trong `s.messages` nên menu copy/save/
-            // jump-to-original đều nhắm đúng ảnh.
-            let st_ctx = store.clone();
-            let pm_idx = *pm_idx;
-            tile = tile.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-                cx.stop_propagation();
-                let x = f32::from(ev.position.x) as f64;
-                let y = f32::from(ev.position.y) as f64;
-                st_ctx.update(cx, |s, cx| {
-                    s.close_popovers();
-                    s.msg_menu = Some((pm_idx, x, y));
-                    s.menu_more = false;
-                    cx.notify();
-                });
-            });
 
             if is_video {
                 tile = tile.child(

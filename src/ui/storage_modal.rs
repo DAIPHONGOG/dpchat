@@ -74,7 +74,7 @@ impl StorageModalView {
     }
 
     fn reload_summary(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.scanning_deep {
+        if self.loading || (self.scanning_deep && self.summary.is_some()) {
             return;
         }
         self.scan_gen = self.scan_gen.wrapping_add(1);
@@ -620,13 +620,31 @@ impl Render for StorageModalView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(21.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.text)
-                                    .child(if self.loading && self.summary.is_none() {
-                                        t(lang, "Đang quét…", "Scanning…").to_string()
-                                    } else {
-                                        fmt_bytes_nonempty(app_used)
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(21.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text)
+                                            .child(if self.loading && self.summary.is_none() {
+                                                t(lang, "Đang quét…", "Scanning…").to_string()
+                                            } else {
+                                                fmt_bytes_nonempty(app_used)
+                                            }),
+                                    )
+                                    .when(self.scanning_deep && self.summary.is_some(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted)
+                                                .child(t(
+                                                    lang,
+                                                    "Đang quét cache…",
+                                                    "Scanning cache…",
+                                                )),
+                                        )
                                     }),
                             ),
                     )
