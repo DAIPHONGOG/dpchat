@@ -313,7 +313,7 @@ fn configure_safe_stdio_log_windows() {
         return;
     }
 
-    let Some(dir) = zalo_app::default_data_dir() else {
+    let Some(dir) = zalo_app::default_data_dir().ok() else {
         return;
     };
     let _ = std::fs::create_dir_all(&dir);
