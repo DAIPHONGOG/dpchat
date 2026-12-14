@@ -7863,9 +7863,11 @@ fn merge_call_content(old: &str, new: &str) -> String {
         }
     }
 
-    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng, đọc qua `bg_read_conn`).
+    /// Liệt kê toàn bộ tệp cục bộ của tài khoản hiện tại (phục vụ thống kê dung lượng).
+    /// Ưu tiên `try_lock` trên `bg_read_conn` để không bao giờ bị kẹt chờ tác vụ nền nặng
+    /// (vd `backfill_cached_sender_names`), fallback sang `read_conn` (bảng `local_files` nhỏ, < 1ms).
     pub fn list_local_files(&self) -> Vec<LocalFileRow> {
-        self.with_bg_read(|conn| {
+        let query = |conn: &rusqlite::Connection| -> Vec<LocalFileRow> {
             let Ok(mut stmt) = conn.prepare_cached(
                 "SELECT file_key, thread_id, msg_id, kind, file_name, local_path, size_bytes, downloaded_at, last_accessed_at
                  FROM local_files ORDER BY downloaded_at DESC",
@@ -7888,8 +7890,13 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 return Vec::new();
             };
             rows.flatten().collect()
-        })
-        .unwrap_or_default()
+        };
+        if let Ok(bg) = self.bg_read_conn.try_lock() {
+            if let Some(bc) = bg.as_ref() {
+                return query(bc);
+            }
+        }
+        self.with_read(query).unwrap_or_default()
     }
 
     /// Xoá chỉ mục tệp cục bộ theo danh sách hội thoại + phạm vi (`None` = tất cả,

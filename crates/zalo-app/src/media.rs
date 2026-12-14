@@ -1083,7 +1083,13 @@ impl AppCore {
         let legacy_has_files = legacy_dl.is_dir()
             && std::fs::read_dir(&legacy_dl)
                 .ok()
-                .map(|mut rd| rd.any(|e| e.ok().is_some_and(|x| x.path().is_file())))
+                .map(|mut rd| {
+                    rd.any(|e| {
+                        e.ok()
+                            .and_then(|x| x.file_type().ok())
+                            .is_some_and(|ft| ft.is_file())
+                    })
+                })
                 .unwrap_or(false);
         let legacy_name_map: Option<HashMap<String, (String, String)>> = if legacy_has_files {
             let map = self.build_legacy_download_thread_map();
@@ -1185,20 +1191,26 @@ impl AppCore {
         // Quét bổ sung mọi file nằm trong `accounts/<uid>/files/<tid>/` chưa có trong `local_files`.
         if let Ok(rd) = std::fs::read_dir(&files_root) {
             for ent in rd.flatten() {
-                let tdir = ent.path();
-                if !tdir.is_dir() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if !ft.is_dir() {
                     continue;
                 }
+                let tdir = ent.path();
                 let tid = ent.file_name().to_string_lossy().to_string();
                 let folder_hint = tdir.to_string_lossy().to_string();
                 let mut stack = vec![tdir];
                 while let Some(cur) = stack.pop() {
                     if let Ok(sub) = std::fs::read_dir(&cur) {
                         for item in sub.flatten() {
+                            let Ok(ift) = item.file_type() else {
+                                continue;
+                            };
                             let p = item.path();
-                            if p.is_dir() {
+                            if ift.is_dir() {
                                 stack.push(p);
-                            } else if p.is_file() && !tracked_paths.contains(&p) {
+                            } else if ift.is_file() && !tracked_paths.contains(&p) {
                                 let sz = item.metadata().map(|m| m.len()).unwrap_or(0);
                                 let name = item.file_name().to_string_lossy().to_string();
                                 let kind = infer_media_kind(&name, &name);
@@ -1218,8 +1230,10 @@ impl AppCore {
             let legacy_dl_str = legacy_dl.to_string_lossy().to_string();
             if let Ok(rd) = std::fs::read_dir(&legacy_dl) {
                 for ent in rd.flatten() {
-                    let p = ent.path();
-                    if !p.is_file() {
+                    let Ok(ft) = ent.file_type() else {
+                        continue;
+                    };
+                    if !ft.is_file() {
                         continue;
                     }
                     let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
@@ -3152,13 +3166,17 @@ fn dir_usage(dir: &Path, skip_protected: bool) -> (u64, usize) {
     while let Some(cur) = stack.pop() {
         if let Ok(rd) = std::fs::read_dir(&cur) {
             for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.is_file() {
+                // Dùng `file_type()` (0 syscall trên Windows NTFS, đọc thẳng từ `WIN32_FIND_DATAW`)
+                // thay vì gọi `p.is_dir()` + `p.is_file()` + `ent.metadata()` (= 3 syscall/tệp).
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    stack.push(ent.path());
+                } else if ft.is_file() {
                     if skip_protected {
-                        let nm = ent.file_name().to_string_lossy().to_string();
-                        if is_protected_asset(&nm) {
+                        let nm = ent.file_name();
+                        if is_protected_asset(&nm.to_string_lossy()) {
                             continue;
                         }
                     }
