@@ -264,13 +264,13 @@ jobs:
           cp "target/aarch64-apple-darwin/release/zalux-r" "$BIN"
           cp assets/zalux.png dist/Zalux.app/Contents/Resources/zalux.png
 
-          # Build multi-resolution Apple .icns icon from assets/zalux.png
+          # Build multi-resolution Apple .icns icon
           ICONSET="dist/Zalux.iconset"
           mkdir -p "$ICONSET"
           for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
           done
           iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
           rm -rf "$ICONSET"
@@ -398,9 +398,9 @@ jobs:
           ICONSET="dist/Zalux.iconset"
           mkdir -p "$ICONSET"
           for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
             sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
           done
           iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
           rm -rf "$ICONSET"
