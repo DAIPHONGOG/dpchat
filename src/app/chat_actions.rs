@@ -2612,6 +2612,163 @@ fn total_single_image(items: &[PendingAttachment]) -> bool {
     items.len() == 1 && items.first().is_some_and(|x| x.is_image)
 }
 
+/// Giới hạn ký tự (UTF-16 code unit) của một tin nhắn text theo client Zalo
+/// (`2000` — đối chiếu zca-js/openzca; vượt quá server từ chối hoặc payload
+/// textProperties phình to). Tin dài hơn được tách thành chuỗi tin nối tiếp
+/// với `styles[]`/mentions rebase offset, đúng hành vi Zalo gốc (#0099).
+pub(crate) const WIRE_TEXT_LIMIT_UTF16: usize = 2000;
+
+/// Độ dài UTF-16 của một dải byte trong `&str`.
+fn utf16_len_of(s: &str) -> usize {
+    s.chars().map(char::len_utf16).sum()
+}
+
+/// Chuyển chỉ mục UTF-16 sang chỉ mục byte (biên ký tự gần nhất <= idx).
+fn utf16_to_byte_idx(text: &str, utf16_idx: usize) -> usize {
+    let mut u = 0usize;
+    for (bi, ch) in text.char_indices() {
+        if u >= utf16_idx {
+            return bi;
+        }
+        u += ch.len_utf16();
+        if u > utf16_idx {
+            // idx rơi giữa surrogate pair: lùi về biên trước ký tự này.
+            return bi;
+        }
+    }
+    text.len()
+}
+
+/// `true` nếu offset UTF-16 trùng đúng biên ký tự (không nằm giữa cặp surrogate).
+fn utf16_offset_is_boundary(text: &str, cut: usize) -> bool {
+    let mut u = 0usize;
+    for ch in text.chars() {
+        if u == cut {
+            return true;
+        }
+        if u > cut {
+            return false;
+        }
+        u += ch.len_utf16();
+    }
+    u == cut
+}
+
+/// Trích (pos/len hoặc start/len) của mảng span dạng `{pos?, start?, len, ...}`.
+fn span_bounds(v: &serde_json::Value, pos_key: &str) -> Option<(usize, usize)> {
+    let o = v.as_object()?;
+    let start = match (o.get(pos_key), o.get("start")) {
+        (Some(p), _) => p.as_u64()?,
+        (None, Some(s)) => s.as_u64()?,
+        _ => return None,
+    };
+    let len = o.get("len")?.as_u64()?;
+    Some((start as usize, len as usize))
+}
+
+/// Lập kế hoạch cắt: trả về dải (utf16_start, utf16_end) mỗi tin con.
+/// Không cắt giữa surrogate pair; nếu biên cắt xuyên một mention span thì
+/// lùi về đầu span (hoặc vượt qua cuối span nếu span nằm ngay đầu chunk).
+fn plan_wire_chunks(
+    text: &str,
+    mentions: Option<&serde_json::Value>,
+    limit: usize,
+) -> Vec<(usize, usize)> {
+    let total = utf16_len_of(text);
+    if total <= limit {
+        return vec![(0, total)];
+    }
+    let spans: Vec<(usize, usize)> = mentions
+        .and_then(|m| m.as_array())
+        .map(|arr| arr.iter().filter_map(|v| span_bounds(v, "pos")).collect())
+        .unwrap_or_default();
+    let mut cuts: Vec<usize> = vec![0];
+    let mut cur = 0usize;
+    while cur + limit < total {
+        let mut cut = cur + limit;
+        while cut > cur + 1 && !utf16_offset_is_boundary(text, cut) {
+            cut -= 1;
+        }
+        // Không cắt xuyên mention span.
+        if let Some(&(ms, ml)) = spans.iter().find(|&&(s, l)| s < cut && cut < s + l) {
+            if ms > cur + 1 {
+                cut = ms;
+            } else {
+                cut = ms + ml;
+            }
+        }
+        cuts.push(cut);
+        cur = cut;
+    }
+    cuts.push(total);
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Tách `styles` (start/len) sang dải chunk: style cắt ngang biên được clamp
+/// và rebase về offset của từng tin con (định dạng tiếp tục sang tin kế tiếp).
+fn split_spans_start_len(
+    styles: Option<&serde_json::Value>,
+    chunks: &[(usize, usize)],
+) -> Vec<Option<serde_json::Value>> {
+    chunks
+        .iter()
+        .map(|&(cs, ce)| {
+            let arr = styles?.as_array()?;
+            let mut out = Vec::new();
+            for st in arr {
+                let Some((ss, sl)) = span_bounds(st, "start") else { continue };
+                let se = ss + sl;
+                if se <= cs || ss >= ce {
+                    continue;
+                }
+                let mut st2 = st.clone();
+                if let Some(o) = st2.as_object_mut() {
+                    o.insert("start".into(), serde_json::json!(ss.max(cs) - cs));
+                    o.insert("len".into(), serde_json::json!(se.min(ce) - ss.max(cs)));
+                }
+                out.push(st2);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(out))
+            }
+        })
+        .collect()
+}
+
+/// Tách `mentions` (pos/len) tương tự styles.
+fn split_spans_pos_len(
+    mentions: Option<&serde_json::Value>,
+    chunks: &[(usize, usize)],
+) -> Vec<Option<serde_json::Value>> {
+    chunks
+        .iter()
+        .map(|&(cs, ce)| {
+            let arr = mentions?.as_array()?;
+            let mut out = Vec::new();
+            for mn in arr {
+                let Some((ms, ml)) = span_bounds(mn, "pos") else { continue };
+                let me = ms + ml;
+                if me <= cs || ms >= ce {
+                    continue;
+                }
+                let mut mn2 = mn.clone();
+                if let Some(o) = mn2.as_object_mut() {
+                    o.insert("pos".into(), serde_json::json!(ms.max(cs) - cs));
+                    o.insert("len".into(), serde_json::json!(me.min(ce) - ms.max(cs)));
+                }
+                out.push(mn2);
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(serde_json::Value::Array(out))
+            }
+        })
+        .collect()
+}
+
 /// Dấu thời gian ngắn gọn cho tên thư mục cụm tải xuống: `1412-153045` (ngày-giờ).
 fn chrono_like_stamp() -> String {
     let now = std::time::SystemTime::now()
@@ -2732,48 +2889,7 @@ pub fn send_text_payload(
         // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
         // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
         let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
-        let ts = now_ms().max(max_existing_ts.saturating_add(1));
-        let pending_id = format!("pending-{ts}");
-        let opt_quote_meta = quote
-            .as_ref()
-            .and_then(|q| api::parse_quote_meta(&json!({ "quote": q })));
-        let text_props_str = rich_styles
-            .as_ref()
-            .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
-        let opt_raw = match (quote.as_ref(), text_props_str.as_ref()) {
-            (Some(q), Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp,
-                "quote": q
-            })
-            .to_string(),
-            (None, Some(tp)) => json!({
-                "action": "rtf",
-                "title": text,
-                "text": text,
-                "params": tp
-            })
-            .to_string(),
-            (Some(q), None) => json!({ "text": text, "quote": q }).to_string(),
-            (None, None) => String::new(),
-        };
-        let opt_rtf = if opt_raw.is_empty() {
-            None
-        } else {
-            zalo_app::rtf::parse_rtf(&opt_raw)
-        };
-
-        if s.has_newer {
-            s.has_newer = false;
-            if let Some(mut local) = api::history_cached_only(&tid) {
-                dedupe_messages(&mut local);
-                s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
-                s.messages = local;
-            }
-        }
-
+        let base_ts = now_ms().max(max_existing_ts.saturating_add(1));
         let mentions = if is_group {
             let members = if s.group_info.id == tid {
                 s.group_info.members.as_slice()
@@ -2785,48 +2901,122 @@ pub fn send_text_payload(
             None
         };
 
-        let pending = Arc::new(api::PendingText {
-            client_id: ts,
-            thread_id: tid.clone(),
-            session_gen: api::current_session_gen(),
-            quote,
-            mentions,
-            styles: rich_styles,
-        });
-        s.messages.push(api::Message {
-            id: pending_id,
-            cli_id: ts.to_string(),
-            retry_text: Some(pending.clone()),
-            text: text.clone(),
-            ts,
-            mine: true,
-            kind: "webchat".into(),
-            raw: opt_raw,
-            quote: opt_quote_meta,
-            rtf: opt_rtf,
-            pending: true,
-            ..Default::default()
-        });
-        s.messages.sort_by_key(|m| m.ts);
+        // #0099: text dài hơn giới hạn client Zalo (2000 UTF-16) → tách thành chuỗi
+        // tin nối tiếp với styles/mentions rebase offset (quote chỉ đính tin đầu).
+        let wire_chunks = plan_wire_chunks(&text, mentions.as_ref(), WIRE_TEXT_LIMIT_UTF16);
+        let chunk_styles = split_spans_start_len(rich_styles.as_ref(), &wire_chunks);
+        let chunk_mentions = split_spans_pos_len(mentions.as_ref(), &wire_chunks);
+        let mut pending_chain: Vec<(String, Arc<api::PendingText>)> =
+            Vec::with_capacity(wire_chunks.len());
+        for (ci, &(cs, ce)) in wire_chunks.iter().enumerate() {
+            let ts = base_ts.saturating_add(ci as i64);
+            let chunk_text = {
+                let b0 = utf16_to_byte_idx(&text, cs);
+                let b1 = utf16_to_byte_idx(&text, ce);
+                text[b0..b1].to_string()
+            };
+            if chunk_text.is_empty() {
+                continue;
+            }
+            let pending_id = format!("pending-{ts}");
+            let chunk_styles_val = chunk_styles.get(ci).cloned().flatten();
+            let chunk_mentions_val = chunk_mentions.get(ci).cloned().flatten();
+            let chunk_quote = if ci == 0 { quote.clone() } else { None };
+            let opt_quote_meta = chunk_quote
+                .as_ref()
+                .and_then(|q| api::parse_quote_meta(&json!({ "quote": q })));
+            let text_props_str = chunk_styles_val
+                .as_ref()
+                .map(|st| json!({ "styles": st, "ver": 0 }).to_string());
+            let opt_raw = match (chunk_quote.as_ref(), text_props_str.as_ref()) {
+                (Some(q), Some(tp)) => json!({
+                    "action": "rtf",
+                    "title": chunk_text,
+                    "text": chunk_text,
+                    "params": tp,
+                    "quote": q
+                })
+                .to_string(),
+                (None, Some(tp)) => json!({
+                    "action": "rtf",
+                    "title": chunk_text,
+                    "text": chunk_text,
+                    "params": tp
+                })
+                .to_string(),
+                (Some(q), None) => json!({ "text": chunk_text, "quote": q }).to_string(),
+                (None, None) => String::new(),
+            };
+            let opt_rtf = if opt_raw.is_empty() {
+                None
+            } else {
+                zalo_app::rtf::parse_rtf(&opt_raw)
+            };
+
+            if ci == 0 {
+                if s.has_newer {
+                    s.has_newer = false;
+                    if let Some(mut local) = api::history_cached_only(&tid) {
+                        dedupe_messages(&mut local);
+                        s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+                        s.messages = local;
+                    }
+                }
+            }
+
+            let pending = Arc::new(api::PendingText {
+                client_id: ts,
+                thread_id: tid.clone(),
+                session_gen: api::current_session_gen(),
+                quote: chunk_quote,
+                mentions: chunk_mentions_val,
+                styles: chunk_styles_val,
+            });
+            s.messages.push(api::Message {
+                id: pending_id,
+                cli_id: ts.to_string(),
+                retry_text: Some(pending.clone()),
+                text: chunk_text.clone(),
+                ts,
+                mine: true,
+                kind: "webchat".into(),
+                raw: opt_raw,
+                quote: opt_quote_meta,
+                rtf: opt_rtf,
+                pending: true,
+                ..Default::default()
+            });
+            pending_chain.push((chunk_text, pending));
+        }
+        if pending_chain.len() > 1 {
+            s.messages.sort_by_key(|m| m.ts);
+        }
         s.bump_messages_rev();
         s.scroll_seq = s.scroll_seq.saturating_add(1);
         s.at_bottom = true;
         cx.emit(AppEvent::ScrollChatBottom);
-        sync_thread_preview_in_store(s, &tid, &text, ts);
+        if let Some((last_text, _)) = pending_chain.last() {
+            sync_thread_preview_in_store(s, &tid, last_text, base_ts);
+        }
         cx.notify();
 
-        Some((s.session_gen, text, pending))
+        Some((s.session_gen, pending_chain))
     });
 
-    let Some((sess_gen, text, pending)) = prepared else {
+    let Some((sess_gen, pending_chain)) = prepared else {
         return;
     };
 
-    let stop_tid = pending.thread_id.clone();
-    spawn_bg(async move {
-        api::typing_stop(&stop_tid).await;
-    });
-    dispatch_text(store, sess_gen, text, pending, cx);
+    let stop_tid = pending_chain
+        .first()
+        .map(|(_, p)| p.thread_id.clone())
+        .unwrap_or_default();
+    if !stop_tid.is_empty() {
+        spawn_bg(async move {
+            api::typing_stop(&stop_tid).await;
+        });
+    }
+    dispatch_text_chain(store, sess_gen, pending_chain, cx);
 }
 
 fn begin_retry(m: &mut api::Message, tid: &str, session_gen: u64) -> Option<Arc<api::PendingText>> {
@@ -2869,77 +3059,101 @@ fn dispatch_text(
     pending: Arc<api::PendingText>,
     cx: &mut App,
 ) {
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid = pending.thread_id.clone();
-        let pending_id = format!("pending-{}", pending.client_id);
-        let sent_res = spawn_bg(async move { api::send_pending_text(&text, &pending).await })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+    dispatch_text_chain(store, sess_gen, vec![(text, pending)], cx);
+}
 
-        store.update(cx, |s, cx| {
-            if !s.logged_in || s.session_gen != sess_gen {
-                return;
-            }
-            if matches!(sent_res, Ok((_, true))) {
-                let msg = i18n::t(
-                    s.lang(),
-                    "Không gửi được trích dẫn, đã gửi text",
-                    "Could not send quote, sent text only",
-                );
-                s.show_toast(msg, true, cx);
-            }
-            match sent_res {
-                Ok((mid, without_quote)) => {
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
-                            m.id = if mid.is_empty() {
-                                m.cli_id.clone()
-                            } else {
-                                mid
-                            };
-                            m.retry_text = None;
-                            if without_quote {
-                                m.quote = None;
-                                if let Ok(Value::Object(mut raw)) = serde_json::from_str(&m.raw) {
-                                    raw.remove("quote");
-                                    m.raw = Value::Object(raw).to_string();
-                                }
-                            }
-                            m.pending = false;
-                            m.failed = false;
-                        }
-                        dedupe_messages(&mut s.messages);
-                        s.bump_messages_rev();
-                        if !s.has_newer {
-                            api::update_thread_msg_cache(&tid, &s.messages);
+/// Gửi tuần tự (đúng thứ tự) một chuỗi tin — dùng cho tin thường và tin dài
+/// tách chunk (#0099): chunk i hoàn thành (hoặc thất bại) mới tới chunk i+1,
+/// tránh server nhận lệch thứ tự do HTTP song song.
+fn dispatch_text_chain(
+    store: Entity<AppStore>,
+    sess_gen: u64,
+    chain: Vec<(String, Arc<api::PendingText>)>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        for (text, pending) in chain {
+            settle_text_send(&store, sess_gen, text, pending, cx).await;
+        }
+    })
+    .detach();
+}
+
+async fn settle_text_send(
+    store: &Entity<AppStore>,
+    sess_gen: u64,
+    text: String,
+    pending: Arc<api::PendingText>,
+    cx: &mut AsyncApp,
+) {
+    let tid = pending.thread_id.clone();
+    let pending_id = format!("pending-{}", pending.client_id);
+    let sent_res = spawn_bg(async move { api::send_pending_text(&text, &pending).await })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+    store.update(cx, |s, cx| {
+        if !s.logged_in || s.session_gen != sess_gen {
+            return;
+        }
+        if matches!(sent_res, Ok((_, true))) {
+            let msg = i18n::t(
+                s.lang(),
+                "Không gửi được trích dẫn, đã gửi text",
+                "Could not send quote, sent text only",
+            );
+            s.show_toast(msg, true, cx);
+        }
+        match sent_res {
+            Ok((mid, without_quote)) => {
+                if s.active.as_deref() == Some(tid.as_str()) {
+                    if let Some(m) = s.messages.iter_mut().find(|m| m.id == pending_id) {
+                        m.id = if mid.is_empty() {
+                            m.cli_id.clone()
                         } else {
-                            api::invalidate_thread_msg_cache(&tid);
+                            mid
+                        };
+                        m.retry_text = None;
+                        if without_quote {
+                            m.quote = None;
+                            if let Ok(Value::Object(mut raw)) = serde_json::from_str(&m.raw) {
+                                raw.remove("quote");
+                                m.raw = Value::Object(raw).to_string();
+                            }
                         }
+                        m.pending = false;
+                        m.failed = false;
+                    }
+                    dedupe_messages(&mut s.messages);
+                    s.bump_messages_rev();
+                    if !s.has_newer {
+                        api::update_thread_msg_cache(&tid, &s.messages);
                     } else {
                         api::invalidate_thread_msg_cache(&tid);
                     }
-                }
-                Err(e) => {
-                    if s.active.as_deref() == Some(tid.as_str()) {
-                        // Lịch sử hoặc WS đã xác nhận thì bỏ qua lỗi HTTP đến muộn.
-                        let Some(m) = s
-                            .messages
-                            .iter_mut()
-                            .find(|m| m.id == pending_id && m.pending)
-                        else {
-                            return;
-                        };
-                        m.pending = false;
-                        m.failed = true;
-                        s.bump_messages_rev();
-                    }
-                    s.show_toast(e, true, cx);
+                } else {
+                    api::invalidate_thread_msg_cache(&tid);
                 }
             }
-            cx.notify();
-        });
-    })
-    .detach();
+            Err(e) => {
+                if s.active.as_deref() == Some(tid.as_str()) {
+                    // Lịch sử hoặc WS đã xác nhận thì bỏ qua lỗi HTTP đến muộn.
+                    let Some(m) = s
+                        .messages
+                        .iter_mut()
+                        .find(|m| m.id == pending_id && m.pending)
+                    else {
+                        return;
+                    };
+                    m.pending = false;
+                    m.failed = true;
+                    s.bump_messages_rev();
+                }
+                s.show_toast(e, true, cx);
+            }
+        }
+        cx.notify();
+    });
 }
 
 pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
@@ -7586,5 +7800,103 @@ mod mention_tests {
         let t2 = store.threads.iter().find(|t| t.id == uid).expect("patched");
         assert_eq!(t2.name, "Tấn Đạt Premium Ai");
         assert_eq!(t2.avatar, "https://example.com/dat.jpg");
+    }
+}
+
+#[cfg(test)]
+mod wire_chunk_tests {
+    use super::*;
+
+    /// Nối các chunk lại phải khớp nguyên văn bản gốc; mỗi chunk là biên ký tự.
+    #[test]
+    fn chunks_reassemble_the_original_text() {
+        let text = "a".repeat(4500);
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        assert!(chunks.len() >= 3);
+        let joined: String = chunks
+            .iter()
+            .map(|&(s, e)| {
+                let b0 = utf16_to_byte_idx(&text, s);
+                let b1 = utf16_to_byte_idx(&text, e);
+                text[b0..b1].to_string()
+            })
+            .collect();
+        assert_eq!(joined, text);
+        for &(s, e) in &chunks {
+            assert!((e - s) <= WIRE_TEXT_LIMIT_UTF16);
+            let b0 = utf16_to_byte_idx(&text, s);
+            assert!(text.is_char_boundary(b0));
+            let b1 = utf16_to_byte_idx(&text, e);
+            assert!(text.is_char_boundary(b1));
+        }
+    }
+
+    /// Không cắt giữa cặp surrogate (emoji 2 UTF-16 unit sát biên cắt).
+    #[test]
+    fn chunks_do_not_split_surrogate_pairs() {
+        // "a"*1999 + emoji (2 unit) + "b"*100 → biên cắt 2000 rơi giữa emoji.
+        let text = format!("{}🦊{}", "a".repeat(1999), "b".repeat(100));
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        let first_end = chunks[0].1;
+        // Biên phải lùi về 1999 (trước emoji) chứ không đứng giữa cặp surrogate.
+        assert_eq!(first_end, 1999);
+        let joined: String = chunks
+            .iter()
+            .map(|&(s, e)| {
+                let b0 = utf16_to_byte_idx(&text, s);
+                let b1 = utf16_to_byte_idx(&text, e);
+                text[b0..b1].to_string()
+            })
+            .collect();
+        assert_eq!(joined, text);
+    }
+
+    /// Mention span không bị cắt làm hai.
+    #[test]
+    fn chunks_do_not_split_mentions() {
+        let text = "x".repeat(1998) + "@Long" + &"y".repeat(50);
+        let mentions = json!([{"uid": "u1", "pos": 1998, "len": 5}]);
+        let chunks = plan_wire_chunks(&text, Some(&mentions), WIRE_TEXT_LIMIT_UTF16);
+        // Biên cắt lùi về 1998 (đầu mention).
+        assert_eq!(chunks[0].1, 1998);
+        let m2 = split_spans_pos_len(Some(&mentions), &chunks);
+        // Mention nằm trọn trong chunk 2, pos rebase về 0.
+        assert_eq!(m2[0], None);
+        assert_eq!(
+            m2[1].as_ref().and_then(|v| v.as_array()).map(|a| a.len()),
+            Some(1)
+        );
+        let o = m2[1].clone().unwrap();
+        assert_eq!(o[0]["pos"], json!(0));
+        assert_eq!(o[0]["len"], json!(5));
+    }
+
+    /// Style cắt ngang biên được clamp + rebase cả 2 phía (định dạng nối tiếp).
+    #[test]
+    fn styles_crossing_boundary_are_clamped_and_rebased() {
+        let text = "a".repeat(1990) + &"b".repeat(100);
+        let styles = json!([{"start": 1985, "len": 30, "st": 1}]);
+        let chunks = plan_wire_chunks(&text, None, WIRE_TEXT_LIMIT_UTF16);
+        let out = split_spans_start_len(Some(&styles), &chunks);
+        let s1 = out[0].as_ref().unwrap();
+        assert_eq!(s1[0]["start"], json!(1985));
+        assert_eq!(s1[0]["len"], json!(15)); // 1985..2000
+        let s2 = out[1].as_ref().unwrap();
+        assert_eq!(s2[0]["start"], json!(0)); // rebase
+        assert_eq!(s2[0]["len"], json!(15)); // 2000..2015
+    }
+
+    /// Text ngắn → đúng 1 chunk; text đúng 2000 → 1 chunk; 2001 → 2 chunk.
+    #[test]
+    fn chunk_count_boundaries() {
+        assert_eq!(plan_wire_chunks(&"a".repeat(100), None, WIRE_TEXT_LIMIT_UTF16).len(), 1);
+        assert_eq!(
+            plan_wire_chunks(&"a".repeat(2000), None, WIRE_TEXT_LIMIT_UTF16).len(),
+            1
+        );
+        assert_eq!(
+            plan_wire_chunks(&"a".repeat(2001), None, WIRE_TEXT_LIMIT_UTF16).len(),
+            2
+        );
     }
 }
