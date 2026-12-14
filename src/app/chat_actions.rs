@@ -2612,6 +2612,38 @@ fn total_single_image(items: &[PendingAttachment]) -> bool {
     items.len() == 1 && items.first().is_some_and(|x| x.is_image)
 }
 
+/// Dấu thời gian ngắn gọn cho tên thư mục cụm tải xuống: `1412-153045` (ngày-giờ).
+fn chrono_like_stamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // Local date qua chrono? Không có chrono — dùng OffsefromUnix: cộng TZ không đáng tin.
+    // Dùng UTC đơn giản: đủ phân biệt các cụm tải trong ngày.
+    let days = now / 86_400;
+    let secs_of_day = now % 86_400;
+    // Công thức ngày từ epoch (số ngày → d/m/y, proleptic Gregorian).
+    let (y, m, d) = civil_from_days(days as i64);
+    let hh = secs_of_day / 3600;
+    let mm = (secs_of_day % 3600) / 60;
+    let ss = secs_of_day % 60;
+    format!("{y:04}{m:02}{d:02}-{hh:02}{mm:02}{ss:02}")
+}
+
+/// Ngày dân dụng từ số ngày kể từ 1970-01-01 (thuật toán Howard Hinnant).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 pub fn send_text_payload(
     store: Entity<AppStore>,
     raw_text: String,
@@ -7046,6 +7078,28 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     }
 
     let total = items.len();
+    // Cụm media → tải vào MỘT thư mục con riêng trong thư mục tải xuống
+    // (`Downloads/Zalux <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy
+    // nguyên cụm một chỗ, không rải từng ảnh giữa các file tải khác.
+    let thread_name = store
+        .read(cx)
+        .threads
+        .iter()
+        .find(|t| t.id == tid)
+        .map(|t| t.name.clone())
+        .unwrap_or_default();
+    let cluster_label = {
+        let ts = chrono_like_stamp();
+        let mut label = format!("Zalux {thread_name} {ts}");
+        label = label
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+                _ => c,
+            })
+            .collect::<String>();
+        label.split_whitespace().collect::<Vec<_>>().join(" ")
+    };
     store.update(cx, |s, cx| {
         let msg = if s.lang().is_en() {
             format!("Downloading {total} items…")
@@ -7056,21 +7110,31 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     });
 
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
         let saved_pairs = spawn_bg(async move {
+            let download_root = crate::system::window_state::effective_download_dir();
+            let dir = match (|| {
+                std::fs::create_dir_all(&download_root).ok()?;
+                std::fs::canonicalize(&download_root).ok()
+            })() {
+                Some(d) => d,
+                None => return Vec::new(),
+            };
+            // Thư mục riêng của cụm: mở Downloads là thấy nguyên cụm một chỗ.
+            let cluster_dir = dir.join(&cluster_label);
+            if let Err(e) = std::fs::create_dir_all(&cluster_dir) {
+                eprintln!("[media] không tạo được thư mục cụm: {e}");
+                return Vec::new();
+            }
             let mut saved: Vec<(String, String)> = Vec::new();
             for (url, name) in items {
-                let path_res = if let Some(local) = api::lookup_saved_file(&name, &url).await {
-                    if !local.is_empty() && Path::new(&local).exists() {
-                        Ok(local)
-                    } else {
-                        api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
+                // Tên không trùng trong thư mục cụm: `ten (1).ext`…
+                let unique = api::next_download_file_name(&cluster_dir, &name);
+                let dest = cluster_dir.join(&unique);
+                match api::export_media_to_path(&tid, &url, &dest).await {
+                    Ok(path) => saved.push((url, path)),
+                    Err(e) => {
+                        eprintln!("[media] lưu cụm vào Downloads thất bại ({name}): {e}");
                     }
-                } else {
-                    api::save_media_for_thread(&tid_bg, "", "", &url, &name).await
-                };
-                if let Ok(path) = path_res {
-                    saved.push((url, path));
                 }
             }
             saved
@@ -7078,13 +7142,14 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         .await
         .unwrap_or_default();
 
-        let reload_info = store.update(cx, |s, cx| {
+        let last_saved = saved_pairs.last().map(|(_, p)| p.clone());
+        store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
-                return false;
+                return;
             }
             let ok = saved_pairs.len();
-            for (u, p) in saved_pairs {
-                s.saved_files.insert(u, p);
+            for (u, p) in &saved_pairs {
+                s.saved_files.insert(u.clone(), p.clone());
             }
             let msg = if ok == 0 {
                 i18n::t(
@@ -7099,10 +7164,16 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
                 format!("Đã tải toàn bộ {ok}/{total} mục")
             };
             s.show_toast(msg, ok < total, cx);
-            ok > 0 && s.show_info
         });
-        if reload_info {
-            cx.update(|cx| load_info_now(store, cx));
+        // Mở thư mục Downloads highlight thư mục cụm — thấy nguyên cụm một chỗ.
+        if let Some(p) = last_saved {
+            let cluster_dir = std::path::Path::new(&p)
+                .parent()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !cluster_dir.is_empty() {
+                crate::app::reveal_in_folder(&cluster_dir);
+            }
         }
     })
     .detach();
