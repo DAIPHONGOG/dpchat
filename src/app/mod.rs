@@ -101,6 +101,16 @@ pub fn clear_all_app_caches() {
 }
 
 pub fn copy_to_clipboard(text: &str) -> bool {
+    // Linux: ưu tiên process độc lập (`wl-copy`/`xclip`/`xsel`) giữ ownership
+    // clipboard vĩnh viễn — arboard drop instance cuối sẽ phá X11 selection server
+    // và chỉ nhờ clipboard manager (GNOME mặc định không có) giữ nội dung, khiến
+    // dán ra ngoài thất bại dù app còn sống. Pattern khớp `copy_image_to_clipboard`.
+    #[cfg(target_os = "linux")]
+    {
+        if copy_text_via_clip_tool(text) {
+            return true;
+        }
+    }
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if cb.set_text(text.to_string()).is_ok() {
             return true;
@@ -108,27 +118,55 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        for (bin, args) in [
-            ("wl-copy", &[][..]),
-            ("xclip", &["-selection", "clipboard"][..]),
-            ("xsel", &["--clipboard", "--input"][..]),
-        ] {
-            if let Ok(mut child) = Command::new(bin)
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let owned = text.to_string();
-                std::thread::spawn(move || {
-                    if let Some(mut stdin) = child.stdin.take() {
-                        let _ = stdin.write_all(owned.as_bytes());
-                    }
-                    let _ = child.wait();
-                });
+        if copy_text_via_clip_tool(text) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Spawn `wl-copy`/`xclip`/`xsel` (Linux) — process độc lập giữ clipboard ngay cả
+/// sau khi Zalux thoát hoặc arboard bị drop. Trả `true` nếu một tool chạy thành công.
+#[cfg(target_os = "linux")]
+fn copy_text_via_clip_tool(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let wayland = std::env::var_os("WAYLAND_DISPLAY")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
+    let tools: &[(&str, &[&str])] = if wayland {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("wl-copy", &[]),
+        ]
+    };
+    for &(bin, args) in tools {
+        let Ok(mut child) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.kill();
+                continue;
+            }
+            drop(stdin);
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
                 return true;
             }
         }

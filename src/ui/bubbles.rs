@@ -2892,10 +2892,10 @@ fn render_bubble_body(
 
     // 5. Cụm ảnh Album (nhiều ảnh liên tiếp hoặc cùng group_layout_id)
     if run.len() > 1 {
-        let photos: Vec<api::Message> = {
+        let photos: Vec<(usize, api::Message)> = {
             let s = store.read(cx);
             run.iter()
-                .filter_map(|&k| s.messages.get(k).cloned())
+                .filter_map(|&k| s.messages.get(k).map(|m| (k, m.clone())))
                 .collect()
         };
         if photos.len() > 1 {
@@ -3611,7 +3611,7 @@ fn album_row_plan(count: usize, first_is_wide: bool) -> Vec<(usize, f32)> {
 #[allow(clippy::too_many_arguments)]
 fn render_photo_album(
     store: &Entity<AppStore>,
-    photos: &[api::Message],
+    photos: &[(usize, api::Message)],
     member_index: &api::GroupMemberIndex,
     msg_idx: usize,
     bubble_max_w: f32,
@@ -3625,7 +3625,7 @@ fn render_photo_album(
     let count = photos.len();
     let first_is_wide = photos
         .first()
-        .and_then(|pm| m::media_dims(&pm.raw))
+        .and_then(|(_, pm)| m::media_dims(&pm.raw))
         .is_some_and(|(dw, dh)| dw > 0 && dh > 0 && (dw as f32) > (dh as f32) * 1.12);
 
     let row_plan = album_row_plan(count, first_is_wide);
@@ -3653,7 +3653,7 @@ fn render_photo_album(
             .items_center()
             .gap(px(GAP));
 
-        for (ci, pm) in photos[cursor..end].iter().enumerate() {
+        for (ci, (pm_idx, pm)) in photos[cursor..end].iter().enumerate() {
             let pi = cursor + ci;
             let tile_w = if ci + 1 == actual_cols {
                 (total_w - total_gap - used_w).max(base_w)
@@ -3749,6 +3749,24 @@ fn render_photo_album(
                     chat_actions::open_media_lightbox(st.clone(), item.clone(), cx);
                 })
                 .child(tile_img);
+
+            // Chuột phải từng ảnh → menu ngữ cảnh cho ĐÚNG ảnh được click (bug copy/lưu
+            // cụm ảnh luôn resolve attachment đầu tiên của tin). `pm_idx` là index thật
+            // của tin nhắn riêng per-photo trong `s.messages` nên menu copy/save/
+            // jump-to-original đều nhắm đúng ảnh.
+            let st_ctx = store.clone();
+            let pm_idx = *pm_idx;
+            tile = tile.on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                cx.stop_propagation();
+                let x = f32::from(ev.position.x) as f64;
+                let y = f32::from(ev.position.y) as f64;
+                st_ctx.update(cx, |s, cx| {
+                    s.close_popovers();
+                    s.msg_menu = Some((pm_idx, x, y));
+                    s.menu_more = false;
+                    cx.notify();
+                });
+            });
 
             if is_video {
                 tile = tile.child(

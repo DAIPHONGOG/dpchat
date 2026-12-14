@@ -151,6 +151,8 @@ pub struct MenuCtx {
     pub hidden: bool,
     pub has_reactions: bool,
     pub media: Option<MediaMenu>,
+    /// Media đã có bản local đã lưu (`saved_files`) — hiện action "Mở trong thư mục".
+    pub has_saved_media: bool,
     pub poll: Option<api::PollInfo>,
 }
 
@@ -186,6 +188,9 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         out.extend(["open", "copylink"]);
         if ctx.media.as_ref().is_some_and(|m| m.savable) {
             out.push("save");
+        }
+        if ctx.has_saved_media {
+            out.push("openfolder");
         }
     }
     if !ctx.oa && ctx.has_ids {
@@ -551,6 +556,15 @@ fn run_msg_action(
                 chat_actions::copy_text(store.clone(), mm.url, cx);
             }
         }
+        // Mở thư mục chứa bản đã lưu (kiểu file card) — chỉ hiện khi `saved_files`
+        // có bản ghi (menu per-photo sau fix #82 follow-up luôn resolve đúng ảnh).
+        "openfolder" => {
+            if let Some(mm) = media {
+                if let Some(path) = store.read(cx).saved_files.get(&mm.url).cloned() {
+                    crate::app::reveal_in_folder(&path);
+                }
+            }
+        }
         "save" => {
             chat_actions::download_msg_media(store.clone(), idx, cx);
         }
@@ -620,6 +634,9 @@ pub fn render_message_menu(
             hidden: m.hidden,
             has_reactions: !m.reactions.is_empty(),
             media: media_menu_of(&m),
+            has_saved_media: media_menu_of(&m)
+                .map(|mm| s.saved_files.get(&mm.url).is_some_and(|p| !p.is_empty()))
+                .unwrap_or(false),
             poll: poll_of_msg(&m),
         };
         (
@@ -817,6 +834,19 @@ pub fn render_message_menu(
                     pal,
                     Some(Box::new(close_more_hover)),
                     move |_, cx| run_msg_action(&st, idx, "save", mx as f64, my as f64, cx),
+                ));
+            }
+            "openfolder" => {
+                panel = panel.child(ctx_row(
+                    "mctx-openfolder",
+                    IconKind::Folder,
+                    t(lang, "Mở trong thư mục", "Show in folder"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    Some(Box::new(close_more_hover)),
+                    move |_, cx| run_msg_action(&st, idx, "openfolder", mx as f64, my as f64, cx),
                 ));
             }
             "pin" => {

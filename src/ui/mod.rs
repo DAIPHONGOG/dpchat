@@ -630,9 +630,12 @@ impl RootShell {
     }
 
     /// Kiểm tra xem sidebar đang mở popover/menu nổi nào cần giữ ngăn kéo hover không tự đóng.
+    /// Bao gồm cả search đang bật (bug UX: drawer hover tự đóng khi pointer rời bounds
+    /// trong lúc gõ/đọc kết quả → input bị tháo khỏi cây, mất focus).
     fn has_sidebar_blocking_popover(&self, cx: &App) -> bool {
         let s = self.store.read(cx);
         s.side_filter_open
+            || s.search_open
             || s.thread_menu.is_some()
             || s.side_ctx.is_some()
             || self.sidebar.read(cx).has_open_popover()

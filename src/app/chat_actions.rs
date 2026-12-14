@@ -2442,6 +2442,12 @@ pub fn send_pending_with_caption(
         return;
     }
     let last_img_idx = items.iter().rposition(|x| x.is_image);
+    // Wire protocol Zalo (zca-js đối chiếu #82): chỉ TẤM ảnh DUY NHẤT mới được
+    // đặt caption vào `desc` của `photo_original/send`. Với album (≥2 ảnh) hoặc
+    // kèm tệp, server render `desc` trên ảnh như trích dẫn/mention của ảnh cuối
+    // và cắt ngắn — caption phải gửi riêng bằng tin nhắn text (nhánh fallback
+    // bên dưới), `desc` để rỗng trên mọi ảnh.
+    let can_be_desc = total_single_image(items.as_slice());
     let groupable_total = items
         .iter()
         .filter(|x| x.is_image && zalo_app::media::is_groupable_image_path(&x.path))
@@ -2475,7 +2481,7 @@ pub fn send_pending_with_caption(
             Vec::with_capacity(items.len());
         let mut img_pos = 0usize;
         for (i, item) in items.into_iter().enumerate() {
-            let cap_attached = !caption_bg.is_empty() && last_img_idx == Some(i);
+            let cap_attached = can_be_desc && !caption_bg.is_empty() && last_img_idx == Some(i);
             let cap = if cap_attached {
                 caption_bg.clone()
             } else {
@@ -2597,6 +2603,13 @@ pub fn send_pending_with_caption(
         }
     })
     .detach();
+}
+
+/// #82: chỉ 1 tấm ảnh duy nhất (không tệp, không album ≥2 ảnh) mới được phép
+/// đặt caption vào `desc` của `photo_original/send`. Còn lại caption phải gửi
+/// riêng bằng tin nhắn text (wire rule của Zalo gốc).
+fn total_single_image(items: &[PendingAttachment]) -> bool {
+    items.len() == 1 && items.first().is_some_and(|x| x.is_image)
 }
 
 pub fn send_text_payload(

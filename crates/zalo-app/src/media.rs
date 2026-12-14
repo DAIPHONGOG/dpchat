@@ -583,7 +583,16 @@ impl AppCore {
 
         let fk = media_file_key(url);
         if let Some(existing) = self.db.lookup_local_file(&fk) {
-            return Ok(PathBuf::from(existing.local_path));
+            // #84: cache lookup phải kiểm tra file còn tồn tại và > 0 byte — file rác
+            // (đứt ngang giữa chừng / HTML lỗi CDN) được cache trước đây sẽ làm video
+            // không phát vĩnh viễn; bỏ entry hỏng để tải lại ngay bên dưới.
+            let valid = std::fs::metadata(&existing.local_path)
+                .map(|md| md.len() > 0)
+                .unwrap_or(false);
+            if valid {
+                return Ok(PathBuf::from(existing.local_path));
+            }
+            self.db.delete_local_file_entry(&fk);
         }
 
         let name = sanitize_download_name(file_name, parsed.path());
@@ -648,6 +657,36 @@ impl AppCore {
     /// Giữ chữ ký cũ tương thích mọi caller: lưu vào kho tài khoản hiện tại (không giới hạn 32MB).
     pub async fn save_original(&self, url: &str, file_name: &str) -> Result<PathBuf, String> {
         self.save_for_thread("", "", "", url, file_name).await
+    }
+
+    /// #84: buộc tải lại media — xoá entry cache (`local_files`) + các file cache
+    /// nội bộ của `file_key` rồi gọi lại `save_for_thread`. Dùng cho nút "Tải lại"
+    /// trên lightbox video khi cache/file rác làm phát thất bại.
+    pub async fn force_redownload_media(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        kind: &str,
+        url: &str,
+        file_name: &str,
+    ) -> Result<PathBuf, String> {
+        let fk = media_file_key(url);
+        // Xoá entry DB + mọi file cache ứng key (cả đường legacy key) để stream lại từ đầu.
+        self.db.delete_local_file_entry(&fk);
+        if let Some(existing) = self.db.lookup_local_file(&fk) {
+            let _ = std::fs::remove_file(&existing.local_path);
+        }
+        let thread_seg = sanitize_thread_dir(thread_id);
+        let key_seg = short_key_hash(&fk);
+        let legacy_key_seg = legacy_short_key_hash(&fk);
+        for key in [key_seg, legacy_key_seg] {
+            let dir = self.account_files_dir().join(&thread_seg).join(&key);
+            if dir.is_dir() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        self.save_for_thread(thread_id, msg_id, kind, url, file_name)
+            .await
     }
 
     /// Xuất (Save As) tệp/media ra đường dẫn do người dùng chọn (ví dụ `~/Downloads/...`):
@@ -1698,7 +1737,17 @@ impl AppCore {
             UploadKind::Image => {
                 let width = plan.width.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
                 let height = plan.height.ok_or_else(|| "không đọc được kích thước ảnh".to_string())?;
-                let desc = caption.trim();
+                // Guard phòng thủ #82: wire rule Zalo chỉ cho phép `desc` trên TẤM ảnh
+                // duy nhất. Album (totalItemInGroup > 1) phải để `desc` rỗng — caption
+                // gửi riêng bằng tin nhắn text.
+                let desc = if photo_group
+                    .map(|g| g.total_item_in_group > 1)
+                    .unwrap_or(false)
+                {
+                    String::new()
+                } else {
+                    caption.trim().to_string()
+                };
                 let mut p = json!({
                     "photoId": up.get("photoId").cloned().unwrap_or(Value::Null),
                     "clientId": now_ms().to_string(),
