@@ -671,24 +671,59 @@ impl AppCore {
         file_name: &str,
     ) -> Result<PathBuf, String> {
         let fk = media_file_key(url);
-        // Xoá entry DB + mọi file cache ứng key (cả đường legacy key) để stream lại từ đầu.
+        let root = self.account_files_dir();
+        let mut cache_dirs: Vec<PathBuf> = Vec::new();
+
         if let Some(existing) = self.db.lookup_local_file(&fk) {
-            let _ = std::fs::remove_file(&existing.local_path);
+            let path = PathBuf::from(&existing.local_path);
+            // Thư mục thực tế đang giữ file là nguồn chuẩn — không phụ thuộc
+            // `thread_id` caller truyền vào (có thể rỗng/khác hội thoại gốc).
+            if let Some(parent) = path.parent() {
+                if parent.starts_with(&root) && parent != root {
+                    cache_dirs.push(parent.to_path_buf());
+                }
+            }
+            // Xoá file trước; lỗi thật (bị khoá/quyền) phải báo lên caller và giữ
+            // nguyên DB entry để lần retry sau còn dọn đúng đường dẫn.
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("không xoá được cache video cũ: {e}")),
+            }
+            // Thư mục key legacy/thread cũ (nếu khác thư mục hiện tại).
+            let mut owners: Vec<&str> = vec![existing.thread_id.as_str(), thread_id];
+            owners.sort_unstable();
+            owners.dedup();
+            for owner in owners {
+                let thread_seg = sanitize_thread_dir(owner);
+                for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                    let dir = root.join(&thread_seg).join(key);
+                    if dir.is_dir() && !cache_dirs.iter().any(|d| d == &dir) {
+                        cache_dirs.push(dir);
+                    }
+                }
+            }
+        } else {
+            // Không có entry DB: vẫn dọn vị trí mà `save_for_thread` sẽ ghi tới.
+            let thread_seg = sanitize_thread_dir(thread_id);
+            for key in [short_key_hash(&fk), legacy_short_key_hash(&fk)] {
+                let dir = root.join(&thread_seg).join(key);
+                if dir.is_dir() {
+                    cache_dirs.push(dir);
+                }
+            }
         }
-        self.db.delete_local_file_entry(&fk);
-        let thread_seg = sanitize_thread_dir(thread_id);
-        let key_seg = short_key_hash(&fk);
-        let legacy_key_seg = legacy_short_key_hash(&fk);
-        for key in [key_seg, legacy_key_seg] {
-            let dir = self.account_files_dir().join(&thread_seg).join(&key);
-            if dir.is_dir() {
-                // Nếu xoá thất bại (file bị khoá/không quyền) phải báo lên caller —
-                // không âm thầm để `save_for_thread` trả lại file rác đã cache (#84).
-                if let Err(e) = std::fs::remove_dir_all(&dir) {
+
+        for dir in cache_dirs {
+            // Nếu xoá thất bại (file bị khoá/không quyền) phải báo lên caller —
+            // không âm thầm để `save_for_thread` trả lại file rác đã cache (#84).
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
                     return Err(format!("không xoá được cache video cũ: {e}"));
                 }
             }
         }
+        self.db.delete_local_file_entry(&fk);
         self.save_for_thread(thread_id, msg_id, kind, url, file_name)
             .await
     }

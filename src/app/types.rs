@@ -867,7 +867,7 @@ pub struct ComposerFmt {
     pub line_lists: std::collections::BTreeMap<usize, u8>,
 }
 
-fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+pub(crate) fn clamp_char_boundary(s: &str, idx: usize) -> usize {
     let mut i = idx.min(s.len());
     while i > 0 && !s.is_char_boundary(i) {
         i -= 1;
@@ -882,7 +882,8 @@ fn strip_visual_list_prefix(line: &str) -> &str {
     let ws_len = line.len() - line.trim_start_matches([' ', '\t']).len();
     let trimmed = &line[ws_len..];
     let marker_len = if trimmed.starts_with("• ") {
-        2
+        // "• " = 3 byte U+2022 + 1 byte space; hard-code 2 sẽ slice giữa ký tự.
+        "• ".len()
     } else {
         let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
         if digits > 0
@@ -1480,7 +1481,9 @@ impl ComposerFmt {
         let start = clamp_char_boundary(text, range.start.min(range.end));
         let end = clamp_char_boundary(text, range.start.max(range.end));
         let (l0, l1) = Self::lines_for_range(text, start..end);
-        let list_mode = if l0 == l1 {
+        // `line_lists` lưu packed `(mode, depth)`; toolbar chỉ so sánh mode thô
+        // (`Some(1)`/`Some(2)`) nên phải unpack trước khi trả (#0108).
+        let packed_list = if l0 == l1 {
             self.line_lists.get(&l0).copied()
         } else {
             let first = self.line_lists.get(&l0).copied();
@@ -1490,6 +1493,7 @@ impl ComposerFmt {
                 None
             }
         };
+        let list_mode = packed_list.map(|v| unpack_line_list(v).0);
 
         if start == end {
             return (self.typing_style(), list_mode);
@@ -1598,44 +1602,53 @@ impl ComposerFmt {
                 old_off += 1;
             }
             let line_start = old_off;
-            let target_mode = if i >= l0 && i <= l1 {
-                if all_on {
-                    self.line_lists.remove(&i);
-                    None
-                } else {
-                    // Giữ depth thụt lề hiện có (Tab) nếu dòng đã trong list.
-                    let depth = self
-                        .line_lists
-                        .get(&i)
-                        .map(|&v| unpack_line_list(v).1)
-                        .unwrap_or(0);
-                    self.line_lists.insert(i, pack_line_list(mode, depth));
-                    Some(mode)
-                }
+            let previous = self.line_lists.get(&i).map(|&v| unpack_line_list(v));
+            let in_range = i >= l0 && i <= l1;
+
+            // (mode, depth) đích của dòng; `None` = dòng thường không marker.
+            // Dòng ngoài range giữ nguyên văn bản — không strip/rebuild marker
+            // (trước đây đọc packed như mode làm mất marker dòng depth > 0).
+            let target: Option<(u8, u8)> = if !in_range {
+                previous
+            } else if all_on {
+                self.line_lists.remove(&i);
+                None
             } else {
-                self.line_lists.get(&i).copied()
+                // Giữ depth thụt lề hiện có (Tab) nếu dòng đã trong list.
+                let depth = previous.map(|(_, d)| d).unwrap_or(0);
+                self.line_lists.insert(i, pack_line_list(mode, depth));
+                Some((mode, depth))
             };
 
-            let target_depth = target_mode.map(|v| unpack_line_list(v).1).unwrap_or(0);
-            // Chỉ strip ws+marker trên dòng list; dòng thường giữ nguyên văn (kể cả ws đầu dòng).
-            let stripped = if target_mode.is_some() {
-                strip_visual_list_prefix(line)
-            } else {
-                line
-            };
-            let stripped_bytes = line.len() - stripped.len();
-
-            if target_mode == Some(2) {
+            // Số thứ tự chạy liên tục qua mọi dòng đang là numbered-list (kể cả
+            // ngoài range) để đổi kiểu list không reset về 1 giữa chừng.
+            if target.map(|(m, _)| m) == Some(2) {
                 num_idx += 1;
             } else {
                 num_idx = 0;
             }
 
+            if !in_range {
+                out.push_str(line);
+                old_off += line.len();
+                continue;
+            }
+
+            // Tắt list vẫn phải strip marker cũ (`previous`): nếu chỉ dựa vào
+            // `target` thì "• " còn nguyên trong draft và bị gửi literal lên wire.
+            let stripped = if previous.is_some() || target.is_some() {
+                strip_visual_list_prefix(line)
+            } else {
+                line
+            };
+            let stripped_bytes = line.len() - stripped.len();
+            let target_depth = target.map(|(_, d)| d).unwrap_or(0);
+
             // Tiền tố trực quan gồm indent (2 space/level) + marker; wire sẽ
             // encode thành `ind_{depth+1}` trong `to_zalo_styles_json`.
-            let marker = match target_mode {
-                Some(1) => "• ".to_string(),
-                Some(2) => format!("{num_idx}. "),
+            let marker = match target {
+                Some((1, _)) => "• ".to_string(),
+                Some((2, _)) => format!("{num_idx}. "),
                 _ => String::new(),
             };
             let new_prefix = format!("{}{}", "  ".repeat(target_depth as usize), marker);
@@ -1670,7 +1683,7 @@ impl ComposerFmt {
         range: std::ops::Range<usize>,
         delta: i8,
     ) -> Option<(String, std::ops::Range<usize>)> {
-        let line_idx = text[..range.start.min(range.end)]
+        let line_idx = text[..clamp_char_boundary(text, range.start.min(range.end))]
             .bytes()
             .filter(|&b| b == b'\n')
             .count();
@@ -1701,7 +1714,8 @@ impl ComposerFmt {
         let ws_len = target_line.len() - target_line.trim_start_matches([' ', '\t']).len();
         let trimmed = &target_line[ws_len..];
         let (orig_marker, orig_marker_len) = if trimmed.starts_with("• ") {
-            ("• ".to_string(), 2usize)
+            // "• " = 4 byte UTF-8 (bullet 3 byte + space); không hard-code 2.
+            ("• ".to_string(), "• ".len())
         } else {
             let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
             if digits > 0
@@ -1933,6 +1947,65 @@ mod composer_fmt_tests {
         assert!(arr.iter().any(|s| s["start"] == 0 && s["len"] == 6 && s["st"] == "lst_1"));
         assert!(arr.iter().any(|s| s["start"] == 7 && s["len"] == 6 && s["st"] == "lst_2"));
         assert!(arr.iter().any(|s| s["start"] == 6 && s["len"] == 7 && s["st"] == "b"));
+    }
+
+    /// #0107: tắt list phải strip marker trực quan (`• `/`N. `) khỏi draft,
+    /// nếu không chữ gửi lên wire sẽ dính literal "• ".
+    #[test]
+    fn toggle_list_roundtrip_restores_clean_text() {
+        let mut fmt = ComposerFmt::default();
+        let text = "Mục A\nMục B";
+        let (on, sel) = fmt.toggle_line_list_in_text(text, 0..0, 1);
+        assert_eq!(on, "• Mục A\nMục B");
+        assert_eq!(sel, 4..4);
+        let (off, _) = fmt.toggle_line_list_in_text(&on, 0..0, 1);
+        assert_eq!(off, text);
+        assert!(fmt.line_lists.is_empty());
+        // compile_for_send không còn marker lẫn indent trực quan để gửi literal.
+        assert_eq!(fmt.compile_for_send(&off).0, text);
+    }
+
+    /// #0107: đổi bullet → numbered giữ nguyên depth thụt lề, dòng ngoài range
+    /// (kể cả depth > 0) không bị mất marker.
+    #[test]
+    fn switching_list_type_keeps_depth_and_out_of_range_markers() {
+        let mut fmt = ComposerFmt::default();
+        let text = "Mục A\nMục B";
+        let (on, _) = fmt.toggle_line_list_in_text(text, 0..text.len(), 1);
+        assert_eq!(on, "• Mục A\n• Mục B");
+        // Tab dòng 0 → depth 1 (2 space trực quan).
+        let (indented, _) = fmt.adjust_line_list_depth_in_text(&on, 0..0, 1).expect("dòng list");
+        assert_eq!(indented, "  • Mục A\n• Mục B");
+        // Đổi dòng 0 sang numbered: giữ 1 cấp thụt lề, dòng 1 ngoài range giữ "• ".
+        let (numbered, _) = fmt.toggle_line_list_in_text(&indented, 0..0, 2);
+        assert_eq!(numbered, "  1. Mục A\n• Mục B");
+        assert_eq!(fmt.line_lists.get(&0).copied(), Some(pack_line_list(2, 1)));
+        assert_eq!(fmt.line_lists.get(&1).copied(), Some(pack_line_list(1, 0)));
+        // Tắt list dòng 0: strip cả indent + marker; dòng 1 vẫn nguyên vẹn.
+        let (off, _) = fmt.toggle_line_list_in_text(&numbered, 0..0, 2);
+        assert_eq!(off, "Mục A\n• Mục B");
+        assert_eq!(fmt.line_lists.get(&1).copied(), Some(pack_line_list(1, 0)));
+    }
+
+    /// #0107: numbered list đánh số liên tục trên nhiều dòng được bôi đen.
+    #[test]
+    fn numbered_list_numbers_consecutive_lines() {
+        let mut fmt = ComposerFmt::default();
+        let (on, _) = fmt.toggle_line_list_in_text("A\nB\nC", 0..5, 2);
+        assert_eq!(on, "1. A\n2. B\n3. C");
+        let (off, _) = fmt.toggle_line_list_in_text(&on, 0..on.len(), 2);
+        assert_eq!(off, "A\nB\nC");
+    }
+
+    /// #0108: toolbar phải nhận mode list đã unpack cho dòng có depth > 0.
+    #[test]
+    fn active_style_reports_unpacked_list_mode_for_indented_lines() {
+        let mut fmt = ComposerFmt::default();
+        let (on, _) = fmt.toggle_line_list_in_text("Mục A", 0..0, 1);
+        let (indented, _) = fmt.adjust_line_list_depth_in_text(&on, 0..0, 2).expect("dòng list");
+        assert_eq!(indented, "    • Mục A");
+        let (_, active) = fmt.active_style_for_range(&indented, 0..0);
+        assert_eq!(active, Some(1));
     }
 }
 

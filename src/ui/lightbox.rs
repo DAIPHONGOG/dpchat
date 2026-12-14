@@ -1007,6 +1007,12 @@ impl Render for LightboxView {
                                     let this = this_lb.clone();
                                     let url_dl = url_retry.clone();
                                     let url_play = url_retry.clone();
+                                    // #0110: dừng pipeline ffmpeg + nhả file cache TRƯỚC khi
+                                    // xoá (Windows khoá file đang phát) và hiện trạng thái tải lại.
+                                    let _ = this.update(cx, |lb, _| {
+                                        lb.video_player.stop();
+                                        lb.video_player.set_loading(true);
+                                    });
                                     cx.spawn(async move |cx: &mut AsyncApp| {
                                         // Hint tên file thực tế — path URL Zalo kiểu `/download?...`
                                         // không có đuôi, hint rỗng làm sanitize_download_name trả rỗng → retry fail.
@@ -1019,17 +1025,23 @@ impl Render for LightboxView {
                                         .and_then(|r| r);
                                         match res {
                                             Err(e) => {
+                                                let _ = this.update(cx, |lb, _| {
+                                                    // Chỉ gắn lỗi lại nếu vẫn đang xem đúng video này;
+                                                    // user đã chuyển media/đóng lightbox thì không phá state mới.
+                                                    if lb.video_url == url_play {
+                                                        lb.video_player.set_error(e.clone());
+                                                    }
+                                                });
                                                 let _ = st.update(cx, |s, cx| {
                                                     s.show_toast(e, true, cx);
                                                 });
                                             }
                                             Ok(_) => {
                                                 let _ = this.update(cx, |lb, cx| {
-                                                    // Guard race: user đã chuyển sang media khác
-                                                    // trong lúc redownload đang chạy → không kéo về video cũ.
-                                                    if !lb.video_url.is_empty()
-                                                        && lb.video_url != url_play
-                                                    {
+                                                    // #0110: lightbox đã đóng (`video_url` rỗng) hoặc
+                                                    // user chuyển sang media khác trong lúc tải →
+                                                    // không phát lại video cũ khi cửa sổ đã ẩn.
+                                                    if lb.video_url != url_play {
                                                         return;
                                                     }
                                                     lb.video_player.stop();

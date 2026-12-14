@@ -1148,7 +1148,8 @@ impl ComposerView {
         let sel = self.draft_input.read(cx).selected_range();
         let is_list_line = {
             let s = self.store.read(cx);
-            let line_idx = s.draft[..sel.start.min(sel.end)]
+            let caret = crate::app::types::clamp_char_boundary(&s.draft, sel.start.min(sel.end));
+            let line_idx = s.draft[..caret]
                 .bytes()
                 .filter(|&b| b == b'\n')
                 .count();

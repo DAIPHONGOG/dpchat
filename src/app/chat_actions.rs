@@ -2579,10 +2579,13 @@ pub fn send_pending_with_caption(
             let text = emoji_shortcode::to_zalo_wire_emoticons(
                 &emoji_shortcode::convert_all_shortcodes(caption.trim()),
             );
-            if !text.is_empty() {
+            // #0111: caption >2000 UTF-16 phải tách chuỗi tin nối tiếp như text
+            // thường (#0099) — gửi nguyên caption một lần sẽ bị server từ chối.
+            let mut caption_sent = 0usize;
+            for chunk in split_wire_text_chunks(&text) {
                 let tid_cap = tid.clone();
                 let res = spawn_bg(async move {
-                    api::send_text(&tid_cap, &text).await
+                    api::send_text(&tid_cap, &chunk).await
                 })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
@@ -2592,10 +2595,17 @@ pub fn send_pending_with_caption(
                             s.show_toast(err, true, cx);
                         }
                     });
-                } else {
-                    sent += 1;
-                    reload_chat_async(store.clone(), tid.clone(), cx).await;
+                    break;
                 }
+                caption_sent += 1;
+                // Người dùng đăng xuất/đổi tài khoản giữa chuỗi → dừng gửi phần còn lại.
+                if !store.read_with(cx, |s, _| s.logged_in && s.session_gen == sess_gen) {
+                    break;
+                }
+            }
+            if caption_sent > 0 {
+                sent += caption_sent;
+                reload_chat_async(store.clone(), tid.clone(), cx).await;
             }
         }
         if sent > 0 {
@@ -2702,6 +2712,19 @@ fn plan_wire_chunks(
     }
     cuts.push(total);
     cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Cắt text thuần (không styles/mentions) thành chuỗi tin con ≤ `WIRE_TEXT_LIMIT_UTF16`
+/// — dùng cho caption album fallback (#0111) và các call site không rebase span.
+fn split_wire_text_chunks(text: &str) -> Vec<String> {
+    plan_wire_chunks(text, None, WIRE_TEXT_LIMIT_UTF16)
+        .into_iter()
+        .filter_map(|(cs, ce)| {
+            let b0 = utf16_to_byte_idx(text, cs);
+            let b1 = utf16_to_byte_idx(text, ce);
+            (b0 < b1).then(|| text[b0..b1].to_string())
+        })
+        .collect()
 }
 
 /// Tách `styles` (start/len) sang dải chunk: style cắt ngang biên được clamp
@@ -2886,6 +2909,17 @@ pub fn send_text_payload(
             q
         });
 
+        // #0109: đang xem cache cũ (`has_newer`) thì nạp cache mới TRƯỚC khi tính
+        // `base_ts` — tin lạc quan phải luôn nằm sau tin mới nhất của cache vừa nạp.
+        if s.has_newer {
+            s.has_newer = false;
+            if let Some(mut local) = api::history_cached_only(&tid) {
+                dedupe_messages(&mut local);
+                s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
+                s.messages = local;
+            }
+        }
+
         // Kẹp `ts` lạc quan luôn >= `max_ts + 1` của danh sách hiện tại để lệch đồng hồ máy tính
         // so với server Zalo KHÔNG BAO GIỜ đẩy tin vừa gửi lên trên tin cũ rồi nhảy thứ tự khi echo về.
         let max_existing_ts = s.messages.iter().map(|m| m.ts).max().unwrap_or(0);
@@ -2953,17 +2987,6 @@ pub fn send_text_payload(
                 zalo_app::rtf::parse_rtf(&opt_raw)
             };
 
-            if ci == 0 {
-                if s.has_newer {
-                    s.has_newer = false;
-                    if let Some(mut local) = api::history_cached_only(&tid) {
-                        dedupe_messages(&mut local);
-                        s.has_older = local.len() >= INITIAL_CHAT_LIMIT;
-                        s.messages = local;
-                    }
-                }
-            }
-
             let pending = Arc::new(api::PendingText {
                 client_id: ts,
                 thread_id: tid.clone(),
@@ -2988,9 +3011,9 @@ pub fn send_text_payload(
             });
             pending_chain.push((chunk_text, pending));
         }
-        if pending_chain.len() > 1 {
-            s.messages.sort_by_key(|m| m.ts);
-        }
+        // Luôn sort: kể cả 1 chunk, cache mới nạp ở trên (`has_newer`) có thể chứa
+        // tin ts lớn hơn `base_ts` cũ → không sort sẽ chèn tin lạc quan vào giữa.
+        s.messages.sort_by_key(|m| m.ts);
         s.bump_messages_rev();
         s.scroll_seq = s.scroll_seq.saturating_add(1);
         s.at_bottom = true;
@@ -7332,14 +7355,18 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let saved_pairs = spawn_bg(async move {
-            let download_root = crate::system::window_state::effective_download_dir();
-            let dir = match (|| {
-                std::fs::create_dir_all(&download_root).ok()?;
-                std::fs::canonicalize(&download_root).ok()
-            })() {
-                Some(d) => d,
-                None => return Vec::new(),
-            };
+            let mut dir = crate::system::window_state::effective_download_dir();
+            // #0112: KHÔNG canonicalize — trên Windows nó trả verbatim `\\?\C:\...`
+            // khiến explorer /select + open::that không mở đúng thư mục cụm (#96).
+            // Chỉ cần tuyệt đối hoá đường dẫn tương đối do người dùng cấu hình.
+            if dir.is_relative() {
+                if let Ok(cwd) = std::env::current_dir() {
+                    dir = cwd.join(dir);
+                }
+            }
+            if std::fs::create_dir_all(&dir).is_err() {
+                return Vec::new();
+            }
             // Thư mục riêng của cụm: mở Downloads là thấy nguyên cụm một chỗ.
             let cluster_dir = dir.join(&cluster_label);
             if let Err(e) = std::fs::create_dir_all(&cluster_dir) {
@@ -7898,5 +7925,20 @@ mod wire_chunk_tests {
             plan_wire_chunks(&"a".repeat(2001), None, WIRE_TEXT_LIMIT_UTF16).len(),
             2
         );
+    }
+
+    /// #0111: caption album fallback (>2000 UTF-16) phải được cắt như text thường
+    /// và nối lại khớp nguyên văn.
+    #[test]
+    fn plain_text_chunks_stay_under_wire_limit() {
+        let caption = "Ưu đãi cuối tuần ".repeat(300);
+        let chunks = split_wire_text_chunks(&caption);
+        assert!(chunks.len() > 1, "caption dài phải tách nhiều tin");
+        assert!(chunks
+            .iter()
+            .all(|c| utf16_len_of(c) <= WIRE_TEXT_LIMIT_UTF16));
+        assert_eq!(chunks.concat(), caption);
+        assert!(split_wire_text_chunks("").is_empty());
+        assert_eq!(split_wire_text_chunks("ngắn"), vec!["ngắn".to_string()]);
     }
 }
