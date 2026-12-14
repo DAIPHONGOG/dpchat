@@ -377,10 +377,16 @@ pub fn extract_folder_zip_with_limits(
             } else {
                 rel
             };
-            if rel_stripped.as_os_str().is_empty() {
+            let mut safe_rel = PathBuf::new();
+            for comp in rel_stripped.components() {
+                if let Component::Normal(seg) = comp {
+                    safe_rel.push(sanitize_path_segment(&seg.to_string_lossy(), "muc"));
+                }
+            }
+            if safe_rel.as_os_str().is_empty() {
                 continue;
             }
-            let out_path = dest_root.join(&rel_stripped);
+            let out_path = dest_root.join(&safe_rel);
             if entry.is_dir() {
                 fs::create_dir_all(&out_path)?;
             } else {

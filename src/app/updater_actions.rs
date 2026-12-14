@@ -228,7 +228,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
                             staged_path,
                         };
                         let msg = if lang.is_en() {
-                            format!("Zalux v{ver} is ready — restart to apply")
+                            format!("DPZalo v{ver} is ready — restart to apply")
                         } else {
                             format!("Đã tải xong v{ver} — bấm Khởi động lại để cập nhật")
                         };

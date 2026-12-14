@@ -28,16 +28,16 @@ use sha2::{Digest, Sha256};
 
 use crate::system::window_state;
 
-pub const GITHUB_REPO: &str = "todo-laterx/zalux-r";
-pub const GITHUB_URL: &str = "https://github.com/todo-laterx/zalux-r";
-pub const RELEASES_URL: &str = "https://github.com/todo-laterx/zalux-r/releases";
-pub const ISSUES_URL: &str = "https://github.com/todo-laterx/zalux-r/issues";
-pub const LATEST_MANIFEST_URL: &str =
-    "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
-pub const LATEST_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
-pub const RELEASES_API_URL: &str =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases?per_page=15";
+pub const UPDATE_HOST: &str = "khanhhuyen.store";
+pub const UPDATE_BASE_PATH: &str = "/dpzalo/";
+pub const UPDATE_BASE_URL: &str = "https://khanhhuyen.store/dpzalo";
+pub const GITHUB_REPO: &str = "khanhhuyen.store/dpzalo";
+pub const GITHUB_URL: &str = "https://khanhhuyen.store/dpzalo";
+pub const RELEASES_URL: &str = "https://khanhhuyen.store/dpzalo";
+pub const ISSUES_URL: &str = "https://khanhhuyen.store/dpzalo";
+pub const LATEST_MANIFEST_URL: &str = "https://khanhhuyen.store/dpzalo/latest.json";
+pub const LATEST_API_URL: &str = "https://khanhhuyen.store/dpzalo/releases.json";
+pub const RELEASES_API_URL: &str = "https://khanhhuyen.store/dpzalo/releases.json";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -386,7 +386,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Chỉ cho phép tải gói cập nhật qua HTTPS từ GitHub Releases hợp lệ của repo Zalux.
+/// Chỉ cho phép tải gói cập nhật qua HTTPS từ máy chủ nội bộ `https://khanhhuyen.store/dpzalo/...`.
 pub fn is_allowed_download_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return false;
@@ -397,17 +397,7 @@ pub fn is_allowed_download_url(raw: &str) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let host_lc = host.to_ascii_lowercase();
-    if host_lc == "github.com" {
-        let prefix = format!("/{GITHUB_REPO}/releases/");
-        return url.path().starts_with(&prefix);
-    }
-    matches!(
-        host_lc.as_str(),
-        "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-    )
+    host.eq_ignore_ascii_case(UPDATE_HOST) && url.path().starts_with(UPDATE_BASE_PATH)
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {
@@ -459,15 +449,17 @@ pub fn parse_manifest(raw_json: &str, platform_key: &str) -> Result<UpdateReleas
         return Err(format!("Phiên bản trong manifest không hợp lệ: {}", manifest.version));
     }
     let release_url = if manifest.release_url.trim().is_empty() {
-        format!("{RELEASES_URL}/tag/v{version}")
-    } else {
+        format!("{RELEASES_URL}/v{version}/")
+    } else if is_allowed_download_url(&manifest.release_url) {
         manifest.release_url.trim().to_string()
+    } else {
+        RELEASES_URL.to_string()
     };
 
     let plat = manifest.platforms.get(platform_key);
     let (asset_url, sha256, signature, size_bytes) = if let Some(p) = plat {
         if !is_allowed_download_url(&p.url) {
-            return Err("Đường dẫn tải gói cập nhật không thuộc GitHub Releases hợp lệ".into());
+            return Err("Đường dẫn tải gói cập nhật không thuộc máy chủ cập nhật hợp lệ".into());
         }
         (
             Some(p.url.trim().to_string()),
@@ -521,28 +513,40 @@ fn compact_release_notes(raw: &str) -> String {
 }
 
 fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("quá nhiều bước chuyển hướng cập nhật")
+        } else if is_allowed_download_url(attempt.url().as_str()) {
+            attempt.follow()
+        } else {
+            attempt.error("chặn chuyển hướng sang tên miền không được phép")
+        }
+    });
     reqwest::Client::builder()
-        .user_agent(format!("zalux-r/{CURRENT_VERSION}"))
+        .user_agent(format!("dpzalo/{CURRENT_VERSION}"))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
+        .redirect(redirect_policy)
         .build()
         .map_err(|e| format!("Không khởi tạo được HTTP client: {e}"))
 }
 
-/// Tải danh sách tối đa 15 bản phát hành gần nhất từ GitHub Releases để hiển thị
+/// Tải lịch sử các bản phát hành từ máy chủ nội bộ (`releases.json`) để hiển thị
 /// Release Notes dạng diff theo phiên bản ngay trong ứng dụng.
 pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
     let client = build_http_client(Duration::from_secs(15))?;
     let resp = client
         .get(RELEASES_API_URL)
-        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await
-        .map_err(|e| format!("Không thể tải lịch sử phiên bản từ GitHub: {e}"))?;
+        .map_err(|e| format!("Không thể tải lịch sử phiên bản từ máy chủ cập nhật: {e}"))?;
 
     if !resp.status().is_success() {
         return Err(format!(
-            "GitHub Releases trả về mã lỗi {}",
+            "Máy chủ cập nhật trả về mã lỗi {}",
             resp.status()
         ));
     }
@@ -550,7 +554,7 @@ pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
     let items: Vec<GithubLatestRelease> = resp
         .json()
         .await
-        .map_err(|e| format!("Lỗi phân tích danh sách GitHub Releases: {e}"))?;
+        .map_err(|e| format!("Lỗi phân tích danh sách phiên bản: {e}"))?;
 
     let mut out: Vec<ReleaseEntry> = items
         .into_iter()
@@ -564,10 +568,10 @@ pub async fn fetch_releases_history() -> Result<Vec<ReleaseEntry>, String> {
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string)
                 .unwrap_or_else(|| r.tag_name.clone());
-            let html_url = if r.html_url.trim().is_empty() {
-                format!("{RELEASES_URL}/tag/{}", r.tag_name)
-            } else {
+            let html_url = if is_allowed_download_url(&r.html_url) {
                 r.html_url
+            } else {
+                format!("{RELEASES_URL}/v{version}/")
             };
             ReleaseEntry {
                 tag: r.tag_name,
@@ -617,9 +621,9 @@ pub fn format_release_date(iso: &str) -> String {
     }
 }
 
-/// Cho phép ghi đè URL manifest bằng `ZALUX_UPDATE_MANIFEST_URL` khi test bản build nội bộ
-/// (chỉ chấp nhận `https://` hoặc `http://127.0.0.1` / `http://localhost`).
+/// Chỉ cho phép ghi đè URL manifest bằng `ZALUX_UPDATE_MANIFEST_URL` ở bản debug khi test nội bộ.
 fn effective_manifest_url() -> String {
+    #[cfg(debug_assertions)]
     if let Ok(custom) = std::env::var("ZALUX_UPDATE_MANIFEST_URL") {
         let u = custom.trim();
         if u.starts_with("https://")
@@ -632,7 +636,7 @@ fn effective_manifest_url() -> String {
     LATEST_MANIFEST_URL.to_string()
 }
 
-/// Kiểm tra phiên bản mới từ `latest.json` (fallback nhẹ sang GitHub Releases API khi 404).
+/// Kiểm tra phiên bản mới từ `latest.json` trên máy chủ cập nhật nội bộ (`khanhhuyen.store/dpzalo`).
 pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     let client = build_http_client(Duration::from_secs(15))?;
     let plat_key = current_platform_key();
@@ -641,6 +645,8 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     let resp = client
         .get(&manifest_url)
         .header(reqwest::header::ACCEPT, "application/json")
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .send()
         .await
         .map_err(|e| format!("Không thể kết nối máy chủ cập nhật: {e}"))?;
@@ -659,45 +665,7 @@ pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     }
 
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // Fallback: kiểm tra release mới nhất qua GitHub API (khi bản phát hành chưa kèm latest.json).
-        let api_resp = client
-            .get(LATEST_API_URL)
-            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
-            .send()
-            .await
-            .map_err(|e| format!("Không thể kiểm tra GitHub Releases: {e}"))?;
-        if api_resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(CheckOutcome::UpToDate);
-        }
-        if !api_resp.status().is_success() {
-            return Err(format!("Máy chủ trả về mã lỗi {}", api_resp.status()));
-        }
-        let gh: GithubLatestRelease = api_resp
-            .json()
-            .await
-            .map_err(|e| format!("Lỗi phân tích dữ liệu GitHub Release: {e}"))?;
-        let version = normalize_version(&gh.tag_name).to_string();
-        if !is_newer_version(CURRENT_VERSION, &version) {
-            return Ok(CheckOutcome::UpToDate);
-        }
-        let release_url = if gh.html_url.trim().is_empty() {
-            format!("{RELEASES_URL}/tag/v{version}")
-        } else {
-            gh.html_url
-        };
-        let gh_body = gh.body.unwrap_or_default();
-        let gh_pub = gh.published_at.unwrap_or_default();
-        return Ok(CheckOutcome::Available(Box::new(UpdateRelease {
-            version,
-            notes: compact_release_notes(&gh_body),
-            pub_date: gh_pub,
-            release_url,
-            asset_url: None,
-            sha256: None,
-            signature: None,
-            size_bytes: None,
-            platform_key: plat_key.to_string(),
-        })));
+        return Ok(CheckOutcome::UpToDate);
     }
 
     Err(format!(
@@ -801,6 +769,15 @@ where
         if let Err(err) = verify_ed25519_signature(&actual_hex, sig, pubkey) {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
+        }
+    } else {
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(
+                "Bản dựng này chưa nhúng khoá công khai Ed25519 (ZALUX_UPDATER_PUBKEY) — từ chối tự cài đặt để đảm bảo an toàn"
+                    .into(),
+            );
         }
     }
 
@@ -909,6 +886,10 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
 
     let _ = fs::remove_file(staged_path);
 
+    // Nhả khoá single-instance TRƯỚC khi mở tiến trình mới để tránh race condition
+    // khiến bản mới thấy tiến trình cũ còn giữ mutex/socket rồi tự thoát ngay lập tức.
+    crate::system::single_instance::release_guard();
+
     std::process::Command::new(target)
         .spawn()
         .map_err(|e| format!("Đã cập nhật xong nhưng không thể tự mở lại ứng dụng: {e}"))?;
@@ -916,11 +897,69 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
     Ok(())
 }
 
-/// Lệnh PowerShell giải nén an toàn qua biến môi trường (tránh lỗi `-Command` nối chuỗi
-/// bỏ qua `$args[0]`/`$args[1]` và tránh lỗi escape đường dẫn có dấu cách / tiếng Việt).
+/// Giới hạn an toàn khi giải nén gói cập nhật `.zip` bằng thuần Rust (chống Zip Bomb & Zip Slip).
+const MAX_UPDATE_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_UPDATE_ENTRIES: usize = 512;
+
+/// Giải nén tệp `.zip` cập nhật thuần Rust bằng crate `zip` (không gọi PowerShell bên ngoài,
+/// kiểm tra `enclosed_name()` chống Zip Slip, bỏ qua symlink và giới hạn tổng dung lượng ghi).
 #[allow(dead_code)]
-const WINDOWS_EXPAND_ARCHIVE_CMD: &str =
-    "Expand-Archive -LiteralPath $env:ZALUX_UPDATE_ZIP -DestinationPath $env:ZALUX_UPDATE_DEST -Force";
+fn extract_zip_safely(zip_path: &Path, extract_dir: &Path) -> Result<(), String> {
+    use std::io::Read as _;
+
+    let file =
+        fs::File::open(zip_path).map_err(|e| format!("Không mở được gói cập nhật .zip: {e}"))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| format!("Gói cập nhật .zip không hợp lệ: {e}"))?;
+    if archive.len() > MAX_UPDATE_ENTRIES {
+        return Err(format!(
+            "Gói cập nhật chứa quá nhiều tệp ({} > {MAX_UPDATE_ENTRIES})",
+            archive.len()
+        ));
+    }
+
+    let mut total_written: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Lỗi đọc mục trong gói cập nhật: {e}"))?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            return Err("Gói cập nhật chứa đường dẫn không an toàn (Zip Slip)".into());
+        };
+        let out_path = extract_dir.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)
+                .map_err(|e| format!("Không tạo được thư mục giải nén: {e}"))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("Không tạo được thư mục cha khi giải nén: {e}"))?;
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .map_err(|e| format!("Không tạo được tệp giải nén: {e}"))?;
+            let mut buf = [0u8; 64 * 1024];
+            loop {
+                let n = entry
+                    .read(&mut buf)
+                    .map_err(|e| format!("Lỗi đọc dữ liệu giải nén: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                total_written = total_written.saturating_add(n as u64);
+                if total_written > MAX_UPDATE_EXTRACT_BYTES {
+                    return Err("Gói cập nhật vượt quá dung lượng giải nén tối đa cho phép".into());
+                }
+                out_file
+                    .write_all(&buf[..n])
+                    .map_err(|e| format!("Lỗi ghi tệp giải nén: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Đồng bộ các tài nguyên đi kèm gói Windows (`bin/ffmpeg.exe`, `bin/ffprobe.exe`,
 /// `bin/FFMPEG-LICENSE.txt`, `zalux.png`, `zalux.ico`) từ thư mục giải nén sang thư mục cài đặt.
@@ -980,27 +1019,12 @@ fn extract_windows_exe_from_zip(
     let _ = fs::remove_dir_all(&extract_dir);
     fs::create_dir_all(&extract_dir).map_err(|e| format!("Không tạo được thư mục giải nén: {e}"))?;
 
-    let mut cmd = std::process::Command::new("powershell");
-    {
-        use std::os::windows::process::CommandExt as _;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let status = cmd
-        .env("ZALUX_UPDATE_ZIP", zip_path)
-        .env("ZALUX_UPDATE_DEST", &extract_dir)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            WINDOWS_EXPAND_ARCHIVE_CMD,
-        ])
-        .status()
-        .map_err(|e| format!("Không chạy được PowerShell giải nén: {e}"))?;
-    if !status.success() {
-        return Err("Giải nén gói cập nhật Windows thất bại".into());
+    if let Err(err) = extract_zip_safely(zip_path, &extract_dir) {
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err(err);
     }
 
-    let candidate = extract_dir.join("zalux-r.exe");
+    let candidate = extract_dir.join("dpzalo.exe");
     let found = if candidate.exists() {
         Some(candidate)
     } else {
@@ -1011,7 +1035,8 @@ fn extract_windows_exe_from_zip(
         })
     };
     let Some(exe) = found else {
-        return Err("Không tìm thấy zalux-r.exe trong gói cập nhật".into());
+        let _ = fs::remove_dir_all(&extract_dir);
+        return Err("Không tìm thấy dpzalo.exe trong gói cập nhật".into());
     };
     fs::copy(&exe, out_exe).map_err(|e| format!("Không thể chép tệp thực thi mới: {e}"))?;
     if let Err(err) = sync_windows_bundle_dir(&extract_dir, parent) {
@@ -1061,11 +1086,13 @@ fn apply_macos_bundle_swap_and_relaunch(
     let _ = fs::remove_dir_all(&extract_dir);
     let _ = fs::remove_file(staged_path);
 
+    crate::system::single_instance::release_guard();
+
     std::process::Command::new("open")
         .arg("-n")
         .arg(bundle_path)
         .spawn()
-        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại Zalux.app: {e}"))?;
+        .map_err(|e| format!("Đã cập nhật xong nhưng không thể mở lại ứng dụng: {e}"))?;
 
     Ok(())
 }
@@ -1101,18 +1128,24 @@ mod tests {
     #[test]
     fn download_url_allowlist_blocks_http_and_untrusted_hosts() {
         assert!(is_allowed_download_url(
-            "https://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+            "https://khanhhuyen.store/dpzalo/v1.0.1/dpzalo-windows-x64.zip"
         ));
         assert!(is_allowed_download_url(
+            "https://khanhhuyen.store/dpzalo/latest.json"
+        ));
+        assert!(!is_allowed_download_url(
+            "http://khanhhuyen.store/dpzalo/v1.0.1/dpzalo-windows-x64.zip"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://khanhhuyen.store/other/dpzalo-windows-x64.zip"
+        ));
+        assert!(!is_allowed_download_url(
+            "https://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
+        ));
+        assert!(!is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/foo"
         ));
-        assert!(!is_allowed_download_url(
-            "http://github.com/todo-laterx/zalux-r/releases/download/v2.0.0/zalux.AppImage"
-        ));
-        assert!(!is_allowed_download_url(
-            "https://github.com/evil-user/zalux-r/releases/download/v2.0.0/zalux.AppImage"
-        ));
-        assert!(!is_allowed_download_url("https://example.com/zalux.AppImage"));
+        assert!(!is_allowed_download_url("https://example.com/dpzalo.zip"));
     }
 
     #[test]
@@ -1136,47 +1169,85 @@ mod tests {
     #[test]
     fn manifest_parses_platform_and_rejects_bad_url() {
         let ok_json = r###"{
-            "version": "v2.1.0",
+            "version": "v1.1.0",
             "notes": "## Highlights\n- Faster sync\n- Better call audio",
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
-                "linux-x86_64-appimage": {
-                    "url": "https://github.com/todo-laterx/zalux-r/releases/download/v2.1.0/Zalux-2.1.0-x86_64.AppImage",
+                "windows-x86_64-zip": {
+                    "url": "https://khanhhuyen.store/dpzalo/v1.1.0/dpzalo-windows-x64.zip",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000
                 }
             }
         }"###;
-        let rel = parse_manifest(ok_json, "linux-x86_64-appimage").unwrap();
-        assert_eq!(rel.version, "2.1.0");
+        let rel = parse_manifest(ok_json, "windows-x86_64-zip").unwrap();
+        assert_eq!(rel.version, "1.1.0");
         assert!(rel.asset_url.is_some());
         assert_eq!(rel.size_bytes, Some(25_000_000));
         assert!(rel.notes.contains("Faster sync"));
 
-        let missing_plat = parse_manifest(ok_json, "windows-x86_64-zip").unwrap();
+        let missing_plat = parse_manifest(ok_json, "linux-x86_64-appimage").unwrap();
         assert!(missing_plat.asset_url.is_none());
         assert_eq!(
             missing_plat.release_url,
-            "https://github.com/todo-laterx/zalux-r/releases/tag/v2.1.0"
+            "https://khanhhuyen.store/dpzalo/v1.1.0/"
         );
 
         let bad_json = r#"{
-            "version": "2.1.0",
+            "version": "1.1.0",
             "platforms": {
-                "linux-x86_64-appimage": {
-                    "url": "https://evil.example/zalux.AppImage"
+                "windows-x86_64-zip": {
+                    "url": "https://evil.example/dpzalo.zip"
                 }
             }
         }"#;
-        assert!(parse_manifest(bad_json, "linux-x86_64-appimage").is_err());
+        assert!(parse_manifest(bad_json, "windows-x86_64-zip").is_err());
     }
 
     #[test]
-    fn windows_expand_command_uses_env_vars_not_broken_powershell_args() {
-        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_ZIP"));
-        assert!(WINDOWS_EXPAND_ARCHIVE_CMD.contains("$env:ZALUX_UPDATE_DEST"));
-        assert!(!WINDOWS_EXPAND_ARCHIVE_CMD.contains("$args"));
+    fn extract_zip_safely_extracts_valid_and_rejects_zip_slip() {
+        let base = std::env::temp_dir().join(format!(
+            "dpzalo-updater-zip-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let good_zip = base.join("good.zip");
+        {
+            let f = fs::File::create(&good_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("dpzalo.exe", opts).unwrap();
+            zw.write_all(b"exe-bytes").unwrap();
+            zw.start_file("bin/ffmpeg.exe", opts).unwrap();
+            zw.write_all(b"ff-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_good = base.join("out-good");
+        fs::create_dir_all(&out_good).unwrap();
+        extract_zip_safely(&good_zip, &out_good).unwrap();
+        assert_eq!(fs::read(out_good.join("dpzalo.exe")).unwrap(), b"exe-bytes");
+        assert_eq!(
+            fs::read(out_good.join("bin/ffmpeg.exe")).unwrap(),
+            b"ff-bytes"
+        );
+
+        let bad_zip = base.join("bad.zip");
+        {
+            let f = fs::File::create(&bad_zip).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("../evil.exe", opts).unwrap();
+            zw.write_all(b"evil").unwrap();
+            zw.finish().unwrap();
+        }
+        let out_bad = base.join("out-bad");
+        fs::create_dir_all(&out_bad).unwrap();
+        assert!(extract_zip_safely(&bad_zip, &out_bad).is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

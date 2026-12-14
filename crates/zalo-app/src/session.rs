@@ -17,7 +17,7 @@ use zalo_core::qr::{self, HttpClient};
 use crate::core::AppCore;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+const KEYRING_SERVICE: &str = "local.dpzalo.vault";
 #[cfg(not(test))]
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";

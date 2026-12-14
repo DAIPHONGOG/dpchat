@@ -501,7 +501,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
 /// Thư mục dữ liệu app — cùng chỗ `api.rs` đặt session của zalo-app
 /// (`default_data_dir`). Không chứa secret ở lớp này.
 pub fn shell_data_dir() -> PathBuf {
-    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("zalux-r"))
+    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("dpzalo"))
 }
 
 pub fn window_state_path(dir: &Path) -> PathBuf {
@@ -622,7 +622,7 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             {
-                let exists = base.join("autostart").join("zalux-r.desktop").is_file();
+                let exists = base.join("autostart").join("dpzalo.desktop").is_file();
                 if st.autostart != exists {
                     st.autostart = exists;
                 }
@@ -659,7 +659,7 @@ pub fn sync_autostart(enabled: bool) {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
     let Some(cfg_dir) = base else { return };
     let dir = cfg_dir.join("autostart");
-    let path = dir.join("zalux-r.desktop");
+    let path = dir.join("dpzalo.desktop");
     if !enabled {
         let _ = fs::remove_file(&path);
         return;
@@ -667,9 +667,9 @@ pub fn sync_autostart(enabled: bool) {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_else(|| "zalux-r".to_string());
+        .unwrap_or_else(|| "dpzalo".to_string());
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=Zalux\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=DPZalo\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
     );
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(&path, content);
@@ -684,7 +684,7 @@ fn query_windows_autostart_enabled() -> Option<bool> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = std::process::Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", RUN_KEY, "/v", "Zalux"])
+        .args(["query", RUN_KEY, "/v", "DPZalo"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -711,9 +711,9 @@ pub fn sync_autostart(enabled: bool) {
             return;
         };
         let quoted = format!("\"{}\"", exe.to_string_lossy());
-        cmd.args(["add", RUN_KEY, "/v", "Zalux", "/t", "REG_SZ", "/d", &quoted, "/f"]);
+        cmd.args(["add", RUN_KEY, "/v", "DPZalo", "/t", "REG_SZ", "/d", &quoted, "/f"]);
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "Zalux", "/f"]);
+        cmd.args(["delete", RUN_KEY, "/v", "DPZalo", "/f"]);
     }
     let _ = cmd.status();
 }
@@ -725,7 +725,7 @@ pub fn sync_autostart(enabled: bool) {
         return;
     };
     let dir = home.join("Library").join("LaunchAgents");
-    let plist_path = dir.join("io.zalux.ZaluxR.plist");
+    let plist_path = dir.join("local.dpzalo.app.plist");
     if !enabled {
         let _ = fs::remove_file(&plist_path);
         return;
@@ -739,7 +739,7 @@ pub fn sync_autostart(enabled: bool) {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-  <key>Label</key><string>io.zalux.ZaluxR</string>\n\
+  <key>Label</key><string>local.dpzalo.app</string>\n\
   <key>ProgramArguments</key>\n\
   <array><string>{exe_escaped}</string></array>\n\
   <key>RunAtLoad</key><true/>\n\

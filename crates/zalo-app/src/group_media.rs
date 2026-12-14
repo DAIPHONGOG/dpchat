@@ -73,8 +73,12 @@ fn g_stats_reset() {
     G_TX_VIDEO.store(0, Ordering::Relaxed);
     G_TX_KEY.store(0, Ordering::Relaxed);
     G_RX_PLI.store(0, Ordering::Relaxed);
-    g_ssrcs().lock().unwrap().clear();
-    g_first_bytes().lock().unwrap().clear();
+    if let Ok(mut g) = g_ssrcs().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = g_first_bytes().lock() {
+        g.clear();
+    }
 }
 
 fn probe_record(_kind: &str, _label: &str, _v: &Value) {}

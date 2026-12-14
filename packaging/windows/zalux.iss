@@ -7,25 +7,25 @@
 #endif
 
 [Setup]
-AppId={{8E94C33A-6D82-4B79-9F45-3B19D4E8A710}
-AppName=Zalux
+AppId={{C4B7E291-8F3A-4D62-A51E-9B0C7E4D3F82}
+AppName=DPZalo
 AppVersion={#MyAppVersion}
-AppVerName=Zalux {#MyAppVersion}
-AppPublisher=Zalux Contributors
-AppPublisherURL=https://github.com/todo-laterx/zalux-r
-AppSupportURL=https://github.com/todo-laterx/zalux-r/issues
-AppUpdatesURL=https://github.com/todo-laterx/zalux-r/releases
-DefaultDirName={autopf}\Zalux
-DefaultGroupName=Zalux
+AppVerName=DPZalo {#MyAppVersion}
+AppPublisher=DPZalo Internal
+AppPublisherURL=https://khanhhuyen.store/dpzalo
+AppSupportURL=https://khanhhuyen.store/dpzalo
+AppUpdatesURL=https://khanhhuyen.store/dpzalo
+DefaultDirName={autopf}\DPZalo
+DefaultGroupName=DPZalo
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\..\dist
-OutputBaseFilename=Zalux-Setup-x64
+OutputBaseFilename=DPZalo-Setup-x64
 SetupIconFile=..\..\assets\zalux.ico
-UninstallDisplayIcon={app}\zalux-r.exe
-UninstallDisplayName=Zalux
+UninstallDisplayIcon={app}\dpzalo.exe
+UninstallDisplayName=DPZalo
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
@@ -38,20 +38,20 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
-Source: "..\..\target\release\zalux-r.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\target\release\dpzalo.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zalux.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\assets\zalux.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\..\dist\zalux-r-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\..\dist\zalux-r-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
-Source: "..\..\dist\zalux-r-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\dist\dpzalo-windows-x64\bin\ffmpeg.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\dpzalo-windows-x64\bin\ffprobe.exe"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "..\..\dist\dpzalo-windows-x64\bin\FFMPEG-LICENSE.txt"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Icons]
-Name: "{autoprograms}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "me.zalux.desktop"
-Name: "{autodesktop}\Zalux"; Filename: "{app}\zalux-r.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "me.zalux.desktop"; Tasks: desktopicon
+Name: "{autoprograms}\DPZalo"; Filename: "{app}\dpzalo.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "local.dpzalo.desktop"
+Name: "{autodesktop}\DPZalo"; Filename: "{app}\dpzalo.exe"; IconFilename: "{app}\zalux.ico"; AppUserModelID: "local.dpzalo.desktop"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\AppUserModelId\me.zalux.desktop"; ValueType: string; ValueName: "DisplayName"; ValueData: "Zalux"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\AppUserModelId\me.zalux.desktop"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\zalux.png"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\local.dpzalo.desktop"; ValueType: string; ValueName: "DisplayName"; ValueData: "DPZalo"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\local.dpzalo.desktop"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\zalux.png"; Flags: uninsdeletekey
 
 [Run]
-Filename: "{app}\zalux-r.exe"; Description: "{cm:LaunchProgram,Zalux}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\dpzalo.exe"; Description: "{cm:LaunchProgram,DPZalo}"; Flags: nowait postinstall skipifsilent runasoriginaluser

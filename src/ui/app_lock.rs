@@ -160,9 +160,20 @@ fn native_unlock(store: &Entity<AppStore>, cx: &mut App) {
     let store = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let verified = spawn_bg(async move {
-            let task = tokio::task::spawn_blocking(move || auth.verify());
+            // Chạy trên luồng OS riêng biệt để `RoInitialize(RO_INIT_MULTITHREADED)` trên Windows
+            // không bao giờ đụng `RPC_E_CHANGED_MODE` với các thread COM STA trong Tokio blocking pool.
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if std::thread::Builder::new()
+                .name("dpzalo-native-auth".into())
+                .spawn(move || {
+                    let _ = tx.send(auth.verify());
+                })
+                .is_err()
+            {
+                return false;
+            }
             matches!(
-                tokio::time::timeout(Duration::from_secs(100), task).await,
+                tokio::time::timeout(Duration::from_secs(100), rx).await,
                 Ok(Ok(true))
             )
         })

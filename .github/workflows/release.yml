@@ -1,4 +1,4 @@
-name: Cross-Platform Release
+name: DPZalo Windows Release (NUC Bundle)
 
 on:
   push:
@@ -6,129 +6,45 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
-      build_linux_deb_appimage:
-        description: 'Build Linux (.deb + .AppImage) [1x quota]'
-        type: boolean
-        default: true
-      build_linux_rpm:
-        description: 'Build Linux Fedora (.rpm) [1x quota]'
-        type: boolean
-        default: false
-      build_windows:
-        description: 'Build Windows x64 (Setup.exe + Portable .zip) [2x quota]'
-        type: boolean
-        default: true
-      build_macos_arm64:
-        description: 'Build macOS Apple Silicon (arm64) [10x quota]'
-        type: boolean
-        default: false
-      build_macos_x64:
-        description: 'Build macOS Intel (x64) [10x quota]'
-        type: boolean
-        default: false
-      draft_release_tag:
-        description: 'Optional tag (e.g. v1.0.1-rc1) to create a Draft Release from manual run'
+      release_version:
+        description: 'Version tag (e.g. v1.0.0; defaults to Cargo.toml version)'
+        type: string
+        default: ''
+      release_notes:
+        description: 'Short release notes for latest.json & releases.json'
         type: string
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.draft_release_tag }}
+  group: release-${{ github.ref }}-${{ inputs.release_version }}
   cancel-in-progress: true
 
 env:
   ZALUX_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
+  UPDATE_BASE_URL: https://khanhhuyen.store/dpzalo
 
 jobs:
-  linux-deb-appimage:
-    name: Linux (.deb + .AppImage)
-    if: github.event_name == 'push' || inputs.build_linux_deb_appimage
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          key: linux-deb-appimage
-      - name: Install Linux Vulkan / Wayland / Audio build deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-            libfontconfig1-dev libasound2-dev libopus-dev libdbus-1-dev libssl-dev \
-            cmake pkg-config fuse libfuse2 dpkg-dev
-      - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --bin zalux-r
-      - name: Download appimagetool
-        run: |
-          curl -fsSL -o /tmp/appimagetool \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          chmod +x /tmp/appimagetool
-          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
-      - name: Build .deb and .AppImage
-        run: |
-          chmod +x scripts/package-linux.sh
-          APPIMAGE_EXTRACT_AND_RUN=1 ./scripts/package-linux.sh deb appimage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zalux-linux-deb-appimage
-          path: |
-            dist/*.deb
-            dist/*.AppImage
-
-  linux-rpm:
-    name: Linux (.rpm Fedora)
-    if: github.event_name == 'push' || inputs.build_linux_rpm
-    runs-on: ubuntu-24.04
-    container:
-      image: fedora:42
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Install Fedora build deps + Rust
-        run: |
-          dnf install -y --setopt=install_weak_deps=False \
-            gcc gcc-c++ cmake pkgconf-pkg-config rpm-build git curl \
-            openssl-devel dbus-devel \
-            vulkan-loader-devel wayland-devel libxkbcommon-devel libxkbcommon-x11-devel \
-            libxcb-devel fontconfig-devel alsa-lib-devel opus-devel
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          key: linux-fedora-rpm
-      - name: Build .rpm
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: |
-          chmod +x scripts/package-linux.sh
-          ./scripts/package-linux.sh rpm
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zalux-linux-rpm
-          path: dist/*.rpm
-
   windows:
-    name: Windows (x64 Setup.exe + .zip)
-    if: github.event_name == 'push' || inputs.build_windows
+    name: Build Windows x64 (DPZalo-Setup-x64.exe + dpzalo-windows-x64.zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Enforce Ed25519 updater keys on tag release
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:ZALUX_UPDATER_PUBKEY)) {
+            throw "Thiếu secret UPDATER_PUBLIC_KEY — chạy scripts/gen-updater-keys.py và nạp vào GitHub Secrets trước khi build release."
+          }
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          key: windows-x64
+          key: release-dpzalo-windows-x64
       - name: Ensure Strawberry Perl, NASM, CMake & Inno Setup
         shell: pwsh
         run: |
@@ -149,35 +65,31 @@ jobs:
           if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
             choco install innosetup -y
           }
-          # Strawberry Perl must precede Git's MSYS /usr/bin/perl so openssl-src Configure VC-WIN64A succeeds.
-          # Do NOT add C:\Strawberry\c\bin (contains MinGW gcc/windres/gmake which conflicts with MSVC).
           "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       - name: Configure MSVC x64 Developer Environment
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: x64
-      - name: Exclude build directories from Windows Defender (faster Cargo I/O)
+      - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |
           try {
             Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
           } catch {}
-      - name: Build release binary (with embedded zalux.ico)
+      - name: Build release binary (with embedded icon & Ed25519 pubkey)
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
-          perl -v
-          cmake --version
-          cargo build --release --bin zalux-r
-      - name: Verify Windows release tests pass (reuses release deps)
+          cargo build --release --bin dpzalo
+      - name: Run Windows release unit tests
         shell: pwsh
         env:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
-          cargo test --release --bin zalux-r -- --skip live
+          cargo test --release --bin dpzalo -- --skip live
           cargo test --release -p zalo-media --lib
-      - name: Fetch pinned FFmpeg essentials for Windows (ffmpeg.exe + ffprobe.exe)
+      - name: Fetch pinned FFmpeg essentials for Windows (SHA-256 verified)
         shell: pwsh
         run: |
           $ffmpegUrl = "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip"
@@ -201,331 +113,46 @@ jobs:
             throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
           }
 
-          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
-          Copy-Item $ffmpegExe.FullName dist/zalux-r-windows-x64/bin/ffmpeg.exe -Force
-          Copy-Item $ffprobeExe.FullName dist/zalux-r-windows-x64/bin/ffprobe.exe -Force
+          New-Item -ItemType Directory -Force -Path dist/dpzalo-windows-x64/bin | Out-Null
+          Copy-Item $ffmpegExe.FullName dist/dpzalo-windows-x64/bin/ffmpeg.exe -Force
+          Copy-Item $ffprobeExe.FullName dist/dpzalo-windows-x64/bin/ffprobe.exe -Force
           if ($ffmpegLic) {
-            Copy-Item $ffmpegLic.FullName dist/zalux-r-windows-x64/bin/FFMPEG-LICENSE.txt -Force
+            Copy-Item $ffmpegLic.FullName dist/dpzalo-windows-x64/bin/FFMPEG-LICENSE.txt -Force
           }
-      - name: Package Windows Installer (Zalux-Setup-x64.exe) & Portable (.zip)
+      - name: Package Windows Installer (DPZalo-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
-          New-Item -ItemType Directory -Force -Path dist/zalux-r-windows-x64/bin | Out-Null
-          if (-not (Test-Path "dist/zalux-r-windows-x64/bin/ffmpeg.exe") -or -not (Test-Path "dist/zalux-r-windows-x64/bin/ffprobe.exe")) {
-            throw "Bundled Windows bin/ffmpeg.exe or bin/ffprobe.exe is missing"
-          }
-          Copy-Item target/release/zalux-r.exe dist/zalux-r-windows-x64/zalux-r.exe -Force
-          Copy-Item assets/zalux.ico dist/zalux-r-windows-x64/zalux.ico -Force
-          Copy-Item assets/zalux.png dist/zalux-r-windows-x64/zalux.png -Force
-          Compress-Archive -Path dist/zalux-r-windows-x64/* -DestinationPath dist/zalux-r-windows-x64.zip -Force
+          Copy-Item target/release/dpzalo.exe dist/dpzalo-windows-x64/dpzalo.exe -Force
+          Copy-Item assets/zalux.ico dist/dpzalo-windows-x64/zalux.ico -Force
+          Copy-Item assets/zalux.png dist/dpzalo-windows-x64/zalux.png -Force
+          Compress-Archive -Path dist/dpzalo-windows-x64/* -DestinationPath dist/dpzalo-windows-x64.zip -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\zalux.iss"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zalux-windows-x64
-          path: |
-            dist/Zalux-Setup-x64.exe
-            dist/zalux-r-windows-x64.zip
-
-  macos-arm64:
-    name: macOS (Apple Silicon arm64)
-    if: github.event_name == 'push' || inputs.build_macos_arm64
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: aarch64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          key: macos-arm64
-      - name: Ensure cmake is available (skip unneeded Homebrew source builds)
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          cmake --version
-      - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --target aarch64-apple-darwin --bin zalux-r
-      - name: Assemble self-contained Zalux.app, .app.tar.gz and .dmg
-        run: |
-          set -eo pipefail
-          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          mkdir -p dist/Zalux.app/Contents/{MacOS,Resources,Frameworks}
-          BIN="dist/Zalux.app/Contents/MacOS/zalux-r"
-          cp "target/aarch64-apple-darwin/release/zalux-r" "$BIN"
-          cp assets/zalux.png dist/Zalux.app/Contents/Resources/zalux.png
-
-          # Build multi-resolution Apple .icns icon
-          ICONSET="dist/Zalux.iconset"
-          mkdir -p "$ICONSET"
-          for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-            sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-          done
-          iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
-          rm -rf "$ICONSET"
-
-          # Bundle libopus.dylib so users don't need Homebrew installed on their Mac
-          OPUS_DYLIB=$(otool -L "$BIN" | awk '/libopus.*\.dylib/ {print $1; exit}')
-          if [ -n "$OPUS_DYLIB" ] && [ -f "$OPUS_DYLIB" ]; then
-            OPUS_NAME=$(basename "$OPUS_DYLIB")
-            cp -L "$OPUS_DYLIB" "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            chmod 755 "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            install_name_tool -id "@executable_path/../Frameworks/$OPUS_NAME" "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
-          fi
-
-          # Bundle pinned static FFmpeg 9.1 + ffprobe inside Zalux.app/Contents/MacOS/bin/ with SHA-256 verification (#35, #37)
-          mkdir -p dist/Zalux.app/Contents/MacOS/bin
-          FFMPEG_BASE_ARM64="https://ffmpeg.martin-riedl.de/download/macos/arm64/1795207104_9.1"
-          for pair in \
-            "ffmpeg:1f66e9a690a7f1c9e60b012379f8869c11818d1797f45b21dbb2f2564ba61ae1" \
-            "ffprobe:6ef2df5f575042923a28537ab37adf936f28bf3e7b85de23a1447ed447ec1dbd"; do
-            tool="${pair%%:*}"
-            expected_sha="${pair##*:}"
-            zip_out="$RUNNER_TEMP/${tool}-macos-arm64.zip"
-            curl -fsSL --retry 3 "${FFMPEG_BASE_ARM64}/${tool}.zip" -o "$zip_out"
-            actual_sha=$(shasum -a 256 "$zip_out" | awk '{print $1}')
-            if [ "$actual_sha" != "$expected_sha" ]; then
-              echo "SHA-256 mismatch for ${tool} (arm64): expected=${expected_sha} actual=${actual_sha}" >&2
-              exit 1
-            fi
-            unzip -o "$zip_out" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
-            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
-            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
-          done
-          cat > dist/Zalux.app/Contents/Resources/FFMPEG-LICENSE.txt <<'FFLIC'
-          This bundle includes static FFmpeg 9.1 (ffmpeg, ffprobe) builds from
-          https://ffmpeg.martin-riedl.de/ licensed under GPLv3 (see LICENSE in repository).
-          Source code: https://ffmpeg.org/download.html
-          FFLIC
-
-          cat > dist/Zalux.app/Contents/Info.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>Zalux</string>
-            <key>CFBundleDisplayName</key><string>Zalux</string>
-            <key>CFBundleIdentifier</key><string>io.zalux.ZaluxR</string>
-            <key>CFBundleExecutable</key><string>zalux-r</string>
-            <key>CFBundleIconFile</key><string>Zalux</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>NSMicrophoneUsageDescription</key><string>Zalux uses your microphone for 1-1 and group calls.</string>
-            <key>NSCameraUsageDescription</key><string>Zalux uses your camera for video calls.</string>
-          </dict>
-          </plist>
-          EOF
-
-          # Sign inside-out (mandatory on Apple Silicon after install_name_tool edits; avoids deprecated --deep)
-          for fw in dist/Zalux.app/Contents/Frameworks/*.dylib; do
-            [ -f "$fw" ] && codesign --force --sign - "$fw"
-          done
-          for helper in dist/Zalux.app/Contents/MacOS/bin/*; do
-            [ -f "$helper" ] && codesign --force --sign - "$helper"
-          done
-          codesign --force --sign - "$BIN"
-          codesign --force --sign - dist/Zalux.app
-
-          tar -czf "dist/Zalux-macos-arm64.app.tar.gz" -C dist Zalux.app
-          mkdir -p dist/dmg-root
-          mv dist/Zalux.app dist/dmg-root/Zalux.app
-          ln -s /Applications dist/dmg-root/Applications
-          DMG_SIZE_MB=$(( $(du -sm dist/dmg-root | awk '{print $1}') + 48 ))
-          for attempt in 1 2 3; do
-            if hdiutil create -volname "Zalux" -srcfolder dist/dmg-root -size "${DMG_SIZE_MB}m" -ov -format UDZO "dist/Zalux-macos-arm64.dmg"; then
-              break
-            fi
-            [ "$attempt" -eq 3 ] && exit 1
-            sleep 5
-          done
-          rm -rf dist/dmg-root
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zalux-macos-arm64
-          path: |
-            dist/*.dmg
-            dist/*.app.tar.gz
-
-  macos-x64:
-    name: macOS (Intel x64)
-    if: github.event_name == 'push' || inputs.build_macos_x64
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
-          targets: x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          cache-on-failure: true
-          key: macos-x64
-      - name: Ensure cmake is available (skip unneeded Homebrew source builds)
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
-        run: |
-          if ! command -v cmake >/dev/null 2>&1; then
-            brew install cmake
-          fi
-          cmake --version
-      - name: Build release binary
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
-        run: cargo build --release --target x86_64-apple-darwin --bin zalux-r
-      - name: Assemble self-contained Zalux.app, .app.tar.gz and .dmg
-        run: |
-          set -eo pipefail
-          VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
-          mkdir -p dist/Zalux.app/Contents/{MacOS,Resources,Frameworks}
-          BIN="dist/Zalux.app/Contents/MacOS/zalux-r"
-          cp "target/x86_64-apple-darwin/release/zalux-r" "$BIN"
-          cp assets/zalux.png dist/Zalux.app/Contents/Resources/zalux.png
-
-          ICONSET="dist/Zalux.iconset"
-          mkdir -p "$ICONSET"
-          for sz in 16 32 128 256 512; do
-            sips -z $sz $sz assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-            sz2=$((sz * 2))
-            sips -z $sz2 $sz2 assets/zalux-macos.png --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-          done
-          iconutil -c icns "$ICONSET" -o dist/Zalux.app/Contents/Resources/Zalux.icns
-          rm -rf "$ICONSET"
-
-          OPUS_DYLIB=$(otool -L "$BIN" | awk '/libopus.*\.dylib/ {print $1; exit}')
-          if [ -n "$OPUS_DYLIB" ] && [ -f "$OPUS_DYLIB" ]; then
-            OPUS_NAME=$(basename "$OPUS_DYLIB")
-            cp -L "$OPUS_DYLIB" "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            chmod 755 "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            install_name_tool -id "@executable_path/../Frameworks/$OPUS_NAME" "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
-            install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
-          fi
-
-          # Bundle pinned static FFmpeg 9.1 + ffprobe inside Zalux.app/Contents/MacOS/bin/ with SHA-256 verification (#35, #37)
-          mkdir -p dist/Zalux.app/Contents/MacOS/bin
-          FFMPEG_BASE_X64="https://ffmpeg.martin-riedl.de/download/macos/amd64/1795212433_9.1"
-          for pair in \
-            "ffmpeg:35b3d82cccc2c1d644d49d15f5e57eb913a08ef68f798042c90eecec62c51f1e" \
-            "ffprobe:41ca7b7cba7992e33f1da3f1bf54db8ec103a4d387b1bfac3162062e8b1074ad"; do
-            tool="${pair%%:*}"
-            expected_sha="${pair##*:}"
-            zip_out="$RUNNER_TEMP/${tool}-macos-x64.zip"
-            curl -fsSL --retry 3 "${FFMPEG_BASE_X64}/${tool}.zip" -o "$zip_out"
-            actual_sha=$(shasum -a 256 "$zip_out" | awk '{print $1}')
-            if [ "$actual_sha" != "$expected_sha" ]; then
-              echo "SHA-256 mismatch for ${tool} (x64): expected=${expected_sha} actual=${actual_sha}" >&2
-              exit 1
-            fi
-            unzip -o "$zip_out" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
-            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
-            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
-          done
-          cat > dist/Zalux.app/Contents/Resources/FFMPEG-LICENSE.txt <<'FFLIC'
-          This bundle includes static FFmpeg 9.1 (ffmpeg, ffprobe) builds from
-          https://ffmpeg.martin-riedl.de/ licensed under GPLv3 (see LICENSE in repository).
-          Source code: https://ffmpeg.org/download.html
-          FFLIC
-
-          cat > dist/Zalux.app/Contents/Info.plist <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleName</key><string>Zalux</string>
-            <key>CFBundleDisplayName</key><string>Zalux</string>
-            <key>CFBundleIdentifier</key><string>io.zalux.ZaluxR</string>
-            <key>CFBundleExecutable</key><string>zalux-r</string>
-            <key>CFBundleIconFile</key><string>Zalux</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-            <key>NSHighResolutionCapable</key><true/>
-            <key>NSMicrophoneUsageDescription</key><string>Zalux uses your microphone for 1-1 and group calls.</string>
-            <key>NSCameraUsageDescription</key><string>Zalux uses your camera for video calls.</string>
-          </dict>
-          </plist>
-          EOF
-
-          # Sign inside-out (avoids deprecated --deep)
-          for fw in dist/Zalux.app/Contents/Frameworks/*.dylib; do
-            [ -f "$fw" ] && codesign --force --sign - "$fw"
-          done
-          for helper in dist/Zalux.app/Contents/MacOS/bin/*; do
-            [ -f "$helper" ] && codesign --force --sign - "$helper"
-          done
-          codesign --force --sign - "$BIN"
-          codesign --force --sign - dist/Zalux.app
-
-          tar -czf "dist/Zalux-macos-x64.app.tar.gz" -C dist Zalux.app
-          mkdir -p dist/dmg-root
-          mv dist/Zalux.app dist/dmg-root/Zalux.app
-          ln -s /Applications dist/dmg-root/Applications
-          DMG_SIZE_MB=$(( $(du -sm dist/dmg-root | awk '{print $1}') + 48 ))
-          for attempt in 1 2 3; do
-            if hdiutil create -volname "Zalux" -srcfolder dist/dmg-root -size "${DMG_SIZE_MB}m" -ov -format UDZO "dist/Zalux-macos-x64.dmg"; then
-              break
-            fi
-            [ "$attempt" -eq 3 ] && exit 1
-            sleep 5
-          done
-          rm -rf dist/dmg-root
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: zalux-macos-x64
-          path: |
-            dist/*.dmg
-            dist/*.app.tar.gz
-
-  publish-release:
-    name: Publish GitHub Release + latest.json
-    if: >-
-      always() &&
-      (startsWith(github.ref, 'refs/tags/v') || inputs.draft_release_tag != '') &&
-      !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
-    needs: [linux-deb-appimage, linux-rpm, windows, macos-arm64, macos-x64]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Download built platform artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          path: release-assets
-          merge-multiple: true
-      # Cài dependency ở bước riêng, KHÔNG có secret trong env: mã cài đặt của gói
-      # PyPI không đọc được khoá ký updater. Ghim phiên bản để build tái lập được.
-      - name: Install signing dependency
-        run: python3 -m pip install --break-system-packages "cryptography==51.0.1"
-      - name: Generate latest.json & SHA256SUMS.txt
+      - name: Install signing dependency (isolated from secrets)
+        shell: pwsh
+        run: python -m pip install "cryptography==51.0.1"
+      - name: Generate NUC publish bundle (latest.json + releases.json + SHA256SUMS.txt)
+        shell: pwsh
         env:
           UPDATER_SIGNING_KEY: ${{ secrets.UPDATER_SIGNING_KEY }}
-          DRAFT_TAG: ${{ inputs.draft_release_tag }}
+          INPUT_VER: ${{ inputs.release_version }}
+          INPUT_NOTES: ${{ inputs.release_notes }}
         run: |
-          if [ -n "$DRAFT_TAG" ]; then
-            TAG="$DRAFT_TAG"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
-          python3 scripts/generate-latest-json.py \
-            --version "${TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --assets-dir release-assets
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+          $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VER)) { $env:INPUT_VER.TrimStart('v','V') } elseif ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME.TrimStart('v','V') } else { $versionLine.Matches[0].Groups[1].Value }
+          $tag = "v$ver"
+          New-Item -ItemType Directory -Force -Path "dist/nuc-publish/$tag" | Out-Null
+          Copy-Item "dist/dpzalo-windows-x64.zip" "dist/nuc-publish/$tag/dpzalo-windows-x64.zip" -Force
+          Copy-Item "dist/DPZalo-Setup-x64.exe" "dist/nuc-publish/$tag/DPZalo-Setup-x64.exe" -Force
+          python scripts/generate-latest-json.py `
+            --version "$ver" `
+            --base-url "$env:UPDATE_BASE_URL" `
+            --assets-dir "dist/nuc-publish/$tag" `
+            --out-dir "dist/nuc-publish" `
+            --notes "$env:INPUT_NOTES" `
+            --require-signing-key
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          tag_name: ${{ inputs.draft_release_tag != '' && inputs.draft_release_tag || github.ref_name }}
-          draft: ${{ inputs.draft_release_tag != '' }}
-          generate_release_notes: true
-          files: release-assets/*
+          name: dpzalo-nuc-bundle
+          path: dist/nuc-publish/**

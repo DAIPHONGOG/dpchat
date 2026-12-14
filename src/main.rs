@@ -75,9 +75,9 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("Zalux - {me_name}")
+        format!("DPZalo - {me_name}")
     } else {
-        "Zalux".to_string()
+        "DPZalo".to_string()
     };
 
     let opts = WindowOptions {
@@ -90,7 +90,7 @@ fn open_main_window(
         show: !selftest::is_headless_self_test(),
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("zalux-r".to_string()),
+        app_id: Some("dpzalo".to_string()),
         window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
         window_decorations: Some(WindowDecorations::Server),
         icon,
@@ -290,7 +290,7 @@ fn configure_safe_stdio_log() {
         });
 
     if let Some(mut file) = target_file {
-        let _ = writeln!(file, "\n--- zalux-r start pid={} ---", std::process::id());
+        let _ = writeln!(file, "\n--- dpzalo start pid={} ---", std::process::id());
         let fd = file.as_raw_fd();
         unsafe {
             let _ = dup2(fd, 1);
@@ -414,17 +414,18 @@ fn main() {
     system::note_boot();
 
     // Chống mở trùng nhiều instance (Linux / Windows / macOS):
-    // nếu đã có Zalux đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
-    let Some(_instance_guard) = system::single_instance::acquire_or_activate() else {
+    // nếu đã có DPZalo đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
+    let Some(instance_guard) = system::single_instance::acquire_or_activate() else {
         return;
     };
+    let _instance_guard_scope = system::single_instance::install_guard(instance_guard);
 
     // Khởi tạo Tokio runtime nền & giữ EnterGuard sống xuyên suốt event loop GPUI
     // để bất kỳ mã async/Tokio nào chạm luồng chính cũng không bao giờ panic.
     let _tokio_guard = app::tokio_rt().enter();
     // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
     #[cfg(target_os = "macos")]
-    let _ = notify_rust::set_application("io.zalux.ZaluxR");
+    let _ = notify_rust::set_application("local.dpzalo.app");
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
@@ -495,10 +496,10 @@ fn main() {
                 KeyBinding::new("cmd-w", CloseActiveWindow, None),
             ]);
             cx.set_menus(vec![
-                Menu::new("Zalux").items([
+                Menu::new("DPZalo").items([
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit Zalux", AppQuit),
+                    MenuItem::action("Quit DPZalo", AppQuit),
                 ]),
                 Menu::new("Edit").items([
                     MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),

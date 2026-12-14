@@ -964,8 +964,15 @@ impl Render for StorageModalView {
                             .hover(move |s| s.bg(pal.surface3))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                let _ = std::fs::create_dir_all(&dl_open_path);
-                                crate::app::open_local(&dl_open_path);
+                                let path = dl_open_path.clone();
+                                crate::app::spawn_bg(async move {
+                                    let p = path.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let _ = std::fs::create_dir_all(&p);
+                                    })
+                                    .await;
+                                    crate::app::open_local(&path);
+                                });
                             })
                             .child(icon(IconKind::ExternalLink, 12.0, pal.text2))
                             .child(t(lang, "Mở", "Open")),

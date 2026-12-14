@@ -23,18 +23,18 @@ pub fn get_sign_key(api: &str, params: &BTreeMap<String, String>) -> String {
     format!("{:x}", md5::compute(a.as_bytes()))
 }
 
-fn aes_cbc_encrypt(key_bytes: &[u8], plaintext: &[u8]) -> Vec<u8> {
+fn aes_cbc_encrypt(key_bytes: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     match key_bytes.len() {
-        16 => Encryptor::<Aes128>::new_from_slices(key_bytes, &zero_iv())
-            .expect("key/iv")
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext),
-        24 => Encryptor::<Aes192>::new_from_slices(key_bytes, &zero_iv())
-            .expect("key/iv")
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext),
-        32 => Encryptor::<Aes256>::new_from_slices(key_bytes, &zero_iv())
-            .expect("key/iv")
-            .encrypt_padded_vec_mut::<Pkcs7>(plaintext),
-        n => panic!("unsupported AES key len {n}"),
+        16 => Ok(Encryptor::<Aes128>::new_from_slices(key_bytes, &zero_iv())
+            .map_err(|e| ZaloApiError::Crypto(e.to_string()))?
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext)),
+        24 => Ok(Encryptor::<Aes192>::new_from_slices(key_bytes, &zero_iv())
+            .map_err(|e| ZaloApiError::Crypto(e.to_string()))?
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext)),
+        32 => Ok(Encryptor::<Aes256>::new_from_slices(key_bytes, &zero_iv())
+            .map_err(|e| ZaloApiError::Crypto(e.to_string()))?
+            .encrypt_padded_vec_mut::<Pkcs7>(plaintext)),
+        n => Err(ZaloApiError::Crypto(format!("unsupported AES key len {n}"))),
     }
 }
 
@@ -86,7 +86,7 @@ pub fn random_string() -> String {
 /// Encrypt UTF-8 plaintext with AES-CBC (PKCS#7, zero IV) using a UTF-8 key.
 /// `out`: "hex" | "base64".
 pub fn encode_aes_strkey(key_utf8: &str, message: &str, out: &str, uppercase: bool) -> Result<String> {
-    let ct = aes_cbc_encrypt(key_utf8.as_bytes(), message.as_bytes());
+    let ct = aes_cbc_encrypt(key_utf8.as_bytes(), message.as_bytes())?;
     let s = if out == "hex" {
         hex::encode(ct)
     } else {
@@ -167,7 +167,7 @@ impl ParamsEncryptor {
 
     /// Encrypt request JSON payload with `encryptKey` (UTF-8 key, Base64 output).
     pub fn encrypt_data(&self, json: &str) -> Result<String> {
-        let ct = aes_cbc_encrypt(self.encrypt_key.as_bytes(), json.as_bytes());
+        let ct = aes_cbc_encrypt(self.encrypt_key.as_bytes(), json.as_bytes())?;
         Ok(B64.encode(ct))
     }
 }
@@ -200,7 +200,7 @@ pub fn encode_aes_secret(secret_b64: &str, plaintext: &[u8]) -> Result<String> {
     if key.len() != 16 {
         return Err(ZaloApiError::Crypto(format!("unsupported secretKey len {}", key.len())));
     }
-    Ok(B64.encode(aes_cbc_encrypt(&key, plaintext)))
+    Ok(B64.encode(aes_cbc_encrypt(&key, plaintext)?))
 }
 
 /// Decrypt URL-encoded Base64 ciphertext using a Base64-encoded AES-CBC `secretKey`.
@@ -268,6 +268,8 @@ pub fn client_message_type(msg: &str) -> i32 {
     }
 }
 
+const MAX_EVENT_INFLATE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Decode realtime event payload for `encrypt == 0` (plain JSON) or `encrypt == 1` (Base64 + zlib/gzip).
 pub fn decode_event_plain(encrypt: i32, data: &str) -> Result<serde_json::Value> {
     match encrypt {
@@ -276,11 +278,17 @@ pub fn decode_event_plain(encrypt: i32, data: &str) -> Result<serde_json::Value>
             let raw = B64
                 .decode(data.trim())
                 .map_err(|e| ZaloApiError::Crypto(e.to_string()))?;
-            let mut dec = flate2::read::ZlibDecoder::new(&raw[..]);
-            let mut s = String::new();
             use std::io::Read;
-            dec.read_to_string(&mut s)
+            let dec = flate2::read::ZlibDecoder::new(&raw[..]);
+            let mut buf = Vec::new();
+            let n = dec
+                .take(MAX_EVENT_INFLATE_BYTES + 1)
+                .read_to_end(&mut buf)
                 .map_err(|e| ZaloApiError::Crypto(e.to_string()))?;
+            if (n as u64) > MAX_EVENT_INFLATE_BYTES {
+                return Err(ZaloApiError::Crypto("zlib payload exceeds size limit".into()));
+            }
+            let s = String::from_utf8(buf).map_err(|e| ZaloApiError::Crypto(e.to_string()))?;
             Ok(serde_json::from_str(&s)?)
         }
         _ => Err(ZaloApiError::Crypto(format!(

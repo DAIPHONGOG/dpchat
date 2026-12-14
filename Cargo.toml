@@ -9,13 +9,13 @@ exclude = [
 ]
 
 [package]
-name = "zalux-r"
-version = "1.2.0"
+name = "dpzalo"
+version = "1.0.0"
 edition = "2021"
-description = "Zalux Rush - native desktop client for Zalo"
+description = "DPZalo - native desktop client for Zalo"
 license = "GPL-3.0-only"
-authors = ["Zalux Contributors"]
-repository = "https://github.com/todo-laterx/zalux-r"
+authors = ["DPZalo Internal"]
+repository = "https://khanhhuyen.store/dpzalo"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }

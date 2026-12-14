@@ -408,11 +408,11 @@ fn show(req: &NotificationRequest) {
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
     let mut n = Notification::new();
-    n.appname("Zalux")
+    n.appname("DPZalo")
         .summary(&req.title)
         .body(&req.body)
         .hint(Hint::Category("im.received".to_string()))
-        .hint(Hint::DesktopEntry("zalux-r".to_string()))
+        .hint(Hint::DesktopEntry("dpzalo".to_string()))
         .id(req.dbus_id)
         // Đăng ký cả "default" (click trực tiếp vào body notification) và "open-thread"
         // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Zalux lên trước.
@@ -439,7 +439,7 @@ fn show(req: &NotificationRequest) {
 /// AppUserModelID cố định của Zalux trên Windows (dùng chung cho HKCU registry,
 /// shortcut Start Menu Inno Setup và Windows Toast notifications).
 #[cfg(target_os = "windows")]
-pub const WINDOWS_AUMID: &str = "me.zalux.desktop";
+pub const WINDOWS_AUMID: &str = "local.dpzalo.desktop";
 
 /// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.zalux.desktop`)
 /// với `DisplayName = "Zalux"` + `IconUri` trỏ tới `zalux.png` và gọi
@@ -496,7 +496,7 @@ pub fn ensure_windows_aumid_registered() {
                 );
             }
         };
-        set_sz("DisplayName", "Zalux");
+        set_sz("DisplayName", "DPZalo");
         if let Some(icon_str) = icon_path.to_str() {
             set_sz("IconUri", icon_str);
         }
@@ -521,7 +521,7 @@ fn show(req: &NotificationRequest) {
 
     let mut n = Notification::new();
     n.app_id(WINDOWS_AUMID)
-        .appname("Zalux")
+        .appname("DPZalo")
         .summary(&req.title)
         .body(&req.body);
 
@@ -542,7 +542,7 @@ fn show(req: &NotificationRequest) {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
-        .appname("Zalux")
+        .appname("DPZalo")
         .summary(&req.title)
         .body(&req.body)
         .show();
@@ -596,14 +596,14 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let accept_lbl = crate::i18n::t(lang, "Nghe máy", "Answer");
             let decline_lbl = crate::i18n::t(lang, "Từ chối", "Decline");
             let mut n = Notification::new();
-            n.appname("Zalux")
+            n.appname("DPZalo")
                 .summary(&title)
                 .body(body)
                 .id(INCOMING_CALL_NOTIF_ID)
                 .timeout(Timeout::Never)
                 .hint(Hint::Urgency(Urgency::Critical))
                 .hint(Hint::Category("call.incoming".to_string()))
-                .hint(Hint::DesktopEntry("zalux-r".to_string()))
+                .hint(Hint::DesktopEntry("dpzalo".to_string()))
                 .hint(Hint::Resident(true))
                 .action("accept", accept_lbl)
                 .action("decline", decline_lbl);
@@ -651,7 +651,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let mut n = notify_rust::Notification::new();
             #[cfg(target_os = "windows")]
             n.app_id(WINDOWS_AUMID);
-            n.appname("Zalux")
+            n.appname("DPZalo")
                 .summary(&title)
                 .body(body);
             #[cfg(target_os = "windows")]
@@ -684,7 +684,7 @@ pub fn close_incoming_call_notification() {
             use notify_rust::{Notification, Timeout};
             // Gửi replace nhanh với timeout 1ms để đóng sạch banner Critical trên mọi DE.
             let _ = Notification::new()
-                .appname("Zalux")
+                .appname("DPZalo")
                 .id(INCOMING_CALL_NOTIF_ID)
                 .summary("")
                 .body("")

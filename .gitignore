@@ -5,7 +5,8 @@ crates/*/Cargo.lock
 __pycache__/
 *.pyc
 
-# Local agent memory & machine-local rules (public AGENTS.md & .agents/rules/*.md stay tracked)
+# Local IDE & agent memory
+.vs/
 .projectmem/
 *.local.md
 

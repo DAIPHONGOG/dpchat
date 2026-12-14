@@ -24,10 +24,10 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "me.zalo.lite.unofficial";
+const KEYRING_SERVICE: &str = "local.dpzalo.vault";
 #[cfg(not(test))]
 const MASTER_KEY_USER: &str = "master_key_v1";
-const HKDF_SALT: &[u8] = b"zalux-r-vault-v1";
+const HKDF_SALT: &[u8] = b"dpzalo-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
 
 #[cfg(not(test))]
@@ -398,6 +398,7 @@ pub fn harden_data_dir(data_dir: &Path) {
     }
     for fname in [
         "session.json",
+        "app-lock.json",
         "app.log",
         "app.log.old",
         "call.log",

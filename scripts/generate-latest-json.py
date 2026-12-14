@@ -77,18 +77,30 @@ def match_platform_key(filename: str) -> Optional[str]:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", required=True)
-    parser.add_argument("--repo", default="todo-laterx/zalux-r")
+    parser.add_argument(
+        "--base-url",
+        default="https://khanhhuyen.store/dpzalo",
+        help="Base HTTPS URL hosting updates (e.g. https://khanhhuyen.store/dpzalo)",
+    )
     parser.add_argument("--assets-dir", required=True)
+    parser.add_argument("--out-dir", default="", help="Optional output dir for latest.json/releases.json/SHA256SUMS.txt")
+    parser.add_argument("--existing-releases", default="", help="Optional path to existing releases.json to prepend to")
     parser.add_argument("--notes", default="")
+    parser.add_argument("--require-signing-key", action="store_true")
     args = parser.parse_args()
 
     version = args.version.lstrip("vV")
     tag = f"v{version}"
+    base_url = args.base_url.rstrip("/")
     assets_dir = Path(args.assets_dir)
+    out_dir = Path(args.out_dir) if args.out_dir else assets_dir
     if not assets_dir.is_dir():
         raise SystemExit(f"Assets directory not found: {assets_dir}")
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     signer = load_ed25519_signer(os.environ.get("UPDATER_SIGNING_KEY", ""))
+    if args.require_signing_key and signer is None:
+        raise SystemExit("UPDATER_SIGNING_KEY is required for release signing")
 
     platforms: dict[str, dict] = {}
     checksum_lines: list[str] = []
@@ -96,7 +108,7 @@ def main() -> None:
     for path in sorted(assets_dir.iterdir()):
         if not path.is_file():
             continue
-        if path.name in ("latest.json", "SHA256SUMS.txt"):
+        if path.name in ("latest.json", "releases.json", "SHA256SUMS.txt"):
             continue
         digest = sha256_file(path)
         checksum_lines.append(f"{digest}  {path.name}")
@@ -106,7 +118,7 @@ def main() -> None:
             continue
 
         entry: dict = {
-            "url": f"https://github.com/{args.repo}/releases/download/{tag}/{path.name}",
+            "url": f"{base_url}/{tag}/{path.name}",
             "sha256": digest,
             "size": path.stat().st_size,
         }
@@ -115,26 +127,57 @@ def main() -> None:
             entry["sig"] = base64.b64encode(sig_bytes).decode("ascii")
         platforms[plat_key] = entry
 
+    pub_date = (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    release_url = f"{base_url}/{tag}/"
+
     manifest = {
         "version": version,
         "notes": args.notes.strip(),
-        "pub_date": datetime.datetime.now(datetime.timezone.utc)
-        .replace(microsecond=0)
-        .isoformat()
-        .replace("+00:00", "Z"),
-        "release_url": f"https://github.com/{args.repo}/releases/tag/{tag}",
+        "pub_date": pub_date,
+        "release_url": release_url,
         "platforms": platforms,
     }
 
-    (assets_dir / "latest.json").write_text(
+    (out_dir / "latest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
-    (assets_dir / "SHA256SUMS.txt").write_text(
+    (out_dir / "SHA256SUMS.txt").write_text(
         "\n".join(checksum_lines) + ("\n" if checksum_lines else ""),
         encoding="utf-8",
     )
-    print(f"Generated latest.json for {tag} with platforms: {sorted(platforms.keys())}")
+
+    releases: list[dict] = []
+    existing_path = Path(args.existing_releases) if args.existing_releases else (out_dir / "releases.json")
+    if existing_path.is_file():
+        try:
+            loaded = json.loads(existing_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                releases = [r for r in loaded if isinstance(r, dict) and r.get("tag_name") != tag]
+        except Exception:
+            releases = []
+    releases.insert(
+        0,
+        {
+            "tag_name": tag,
+            "name": f"DPZalo {tag}",
+            "body": args.notes.strip(),
+            "published_at": pub_date,
+            "html_url": release_url,
+            "draft": False,
+            "prerelease": "-" in version,
+        },
+    )
+    (out_dir / "releases.json").write_text(
+        json.dumps(releases[:15], indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    print(f"Generated latest.json + releases.json for {tag} with platforms: {sorted(platforms.keys())}")
 
 
 if __name__ == "__main__":

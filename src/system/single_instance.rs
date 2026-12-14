@@ -7,7 +7,42 @@
 //!
 //! Có thể tắt khi test/debug nhiều bản song song bằng `ZALUX_ALLOW_MULTI_INSTANCE=1`.
 
+use std::sync::{Mutex, OnceLock};
+#[cfg(target_os = "windows")]
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
 use tracing::{debug, info};
+
+static ACTIVE_GUARD: OnceLock<Mutex<Option<InstanceGuard>>> = OnceLock::new();
+
+fn active_guard_slot() -> &'static Mutex<Option<InstanceGuard>> {
+    ACTIVE_GUARD.get_or_init(|| Mutex::new(None))
+}
+
+/// Lưu `InstanceGuard` vào slot toàn cục để `updater` có thể giải phóng chủ động trước khi relaunch.
+pub struct InstanceGuardScope;
+
+impl Drop for InstanceGuardScope {
+    fn drop(&mut self) {
+        release_guard();
+    }
+}
+
+pub fn install_guard(guard: InstanceGuard) -> InstanceGuardScope {
+    if let Ok(mut slot) = active_guard_slot().lock() {
+        *slot = Some(guard);
+    }
+    InstanceGuardScope
+}
+
+/// Giải phóng ngay khoá single-instance (dùng trước khi tự cập nhật mở tiến trình mới).
+pub fn release_guard() {
+    let guard = active_guard_slot().lock().ok().and_then(|mut s| s.take());
+    drop(guard);
+}
 
 /// Giữ tài nguyên khoá single-instance sống xuyên suốt vòng đời tiến trình chính.
 pub struct InstanceGuard {
@@ -17,6 +52,10 @@ pub struct InstanceGuard {
     _mutex_handle: usize,
     #[cfg(target_os = "windows")]
     _event_handle: usize,
+    #[cfg(target_os = "windows")]
+    stop: Option<Arc<AtomicBool>>,
+    #[cfg(target_os = "windows")]
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(unix)]
@@ -32,6 +71,18 @@ impl Drop for InstanceGuard {
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
         use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::SetEvent;
+        if let Some(stop) = self.stop.take() {
+            stop.store(true, Ordering::Release);
+        }
+        if self._event_handle != 0 {
+            unsafe {
+                let _ = SetEvent(self._event_handle as _);
+            }
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
         unsafe {
             if self._event_handle != 0 {
                 let _ = CloseHandle(self._event_handle as _);
@@ -45,7 +96,7 @@ impl Drop for InstanceGuard {
 
 /// Thử chiếm quyền instance duy nhất:
 /// - `Some(guard)`: đây là instance chính — giữ `guard` sống đến khi app thoát.
-/// - `None`: đã có một instance Zalux khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
+/// - `None`: đã có một instance DPZalo khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
 ///   caller nên thoát tiến trình hiện tại với mã 0.
 pub fn acquire_or_activate() -> Option<InstanceGuard> {
     if std::env::var("ZALUX_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
@@ -58,6 +109,10 @@ pub fn acquire_or_activate() -> Option<InstanceGuard> {
             _mutex_handle: 0,
             #[cfg(target_os = "windows")]
             _event_handle: 0,
+            #[cfg(target_os = "windows")]
+            stop: None,
+            #[cfg(target_os = "windows")]
+            worker: None,
         });
     }
 
@@ -80,12 +135,12 @@ fn unix_socket_path() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let p = std::path::PathBuf::from(dir);
         if p.is_dir() {
-            return p.join("zalux-r.sock");
+            return p.join("dpzalo.sock");
         }
     }
     let dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("zalux-r.sock")
+    dir.join("dpzalo.sock")
 }
 
 #[cfg(unix)]
@@ -157,8 +212,8 @@ fn acquire_windows() -> Option<InstanceGuard> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let mutex_name = to_wide("Local\\ZaluxSingleInstanceMutex_v1");
-    let event_name = to_wide("Local\\ZaluxShowMainEvent_v1");
+    let mutex_name = to_wide("Local\\DPZaloSingleInstanceMutex_v1");
+    let event_name = to_wide("Local\\DPZaloShowMainEvent_v1");
 
     let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
     if mutex.is_null() {
@@ -166,6 +221,8 @@ fn acquire_windows() -> Option<InstanceGuard> {
         return Some(InstanceGuard {
             _mutex_handle: 0,
             _event_handle: 0,
+            stop: None,
+            worker: None,
         });
     }
 
@@ -181,27 +238,40 @@ fn acquire_windows() -> Option<InstanceGuard> {
         unsafe {
             let _ = CloseHandle(mutex);
         }
-        info!("[single-instance] Đã kích hoạt cửa sổ Zalux đang chạy sẵn");
+        info!("[single-instance] Đã kích hoạt cửa sổ DPZalo đang chạy sẵn");
         return None;
     }
 
     let event = unsafe { CreateEventW(ptr::null(), 0, 0, event_name.as_ptr()) };
+    let mut stop_arc = None;
+    let mut worker_handle = None;
     if !event.is_null() {
         let ev_raw = event as usize;
-        let _ = std::thread::Builder::new()
-            .name("zalux-single-instance".into())
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("dpzalo-single-instance".into())
             .spawn(move || loop {
                 let r = unsafe { WaitForSingleObject(ev_raw as _, INFINITE) };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
                 if r == WAIT_OBJECT_0 {
                     super::tray::request_show_main();
                 } else {
                     break;
                 }
-            });
+            })
+        {
+            stop_arc = Some(stop);
+            worker_handle = Some(handle);
+        }
     }
 
     Some(InstanceGuard {
         _mutex_handle: mutex as usize,
         _event_handle: event as usize,
+        stop: stop_arc,
+        worker: worker_handle,
     })
 }

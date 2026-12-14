@@ -90,13 +90,21 @@ impl Config {
         fs::create_dir_all(path.parent().ok_or(())?).map_err(|_| ())?;
         let nonce = vault::random_bytes::<8>().map_err(|_| ())?;
         let temp = path.with_extension(format!("{}.tmp", vault::encode_hex(&nonce)));
-        let mut file = fs::File::create_new(&temp).map_err(|_| ())?;
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&temp).map_err(|_| ())?;
         let written = file.write_all(&bytes).and_then(|_| file.sync_all());
         drop(file);
         if written.and_then(|_| fs::rename(&temp, path)).is_err() {
             let _ = fs::remove_file(temp);
             return Err(());
         }
+        vault::set_file_mode_0600(path);
         Ok(())
     }
 }
