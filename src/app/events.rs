@@ -2598,6 +2598,9 @@ pub fn handle_system_event(store: &Entity<AppStore>, payload: Value, cx: &mut Ap
     }
 
     match action {
+        "tray-unavailable" => {
+            store.update(cx, |_, cx| cx.emit(AppEvent::TrayUnavailable));
+        }
         "show-main" | "focus-main-window" => {
             store.update(cx, |_, cx| {
                 cx.emit(AppEvent::FocusMainWindow);

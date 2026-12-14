@@ -96,6 +96,17 @@ pub fn tray_available() -> bool {
     TRAY_ALIVE.load(Ordering::SeqCst)
 }
 
+fn note_tray_unavailable() {
+    if TRAY_ALIVE.swap(false, ORDERING) && !super::is_quitting() {
+        if let Some(tx) = EVENT_TX.get() {
+            let _ = tx.send((
+                "system-event".to_string(),
+                serde_json::json!({ "action": "tray-unavailable" }),
+            ));
+        }
+    }
+}
+
 pub fn badge_label(count: i64) -> String {
     if count <= 0 {
         String::new()
@@ -366,6 +377,15 @@ mod platform {
             self.emit(json!({ "action": "show-main" }));
         }
 
+        fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            super::note_tray_unavailable();
+            true
+        }
+
+        fn watcher_online(&self) {
+            TRAY_ALIVE.store(true, ORDERING);
+        }
+
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::*;
             let settings = window_state::settings();
@@ -437,7 +457,7 @@ mod platform {
                                 .await
                                 .is_none()
                             {
-                                TRAY_ALIVE.store(false, ORDERING);
+                                super::note_tray_unavailable();
                                 break;
                             }
                         }
@@ -735,7 +755,7 @@ mod platform {
                     DispatchMessageW(&msg);
                 }
 
-                TRAY_ALIVE.store(false, ORDERING);
+                super::note_tray_unavailable();
                 Shell_NotifyIconW(NIM_DELETE, &nid);
                 if !current_icon.is_null() {
                     DestroyIcon(current_icon);

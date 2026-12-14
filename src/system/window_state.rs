@@ -110,6 +110,8 @@ pub struct ShellSettings {
     pub notify_when_focused: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
+    /// Chỉ khởi động ẩn khi còn phiên và khay hệ thống khả dụng.
+    pub start_minimized: bool,
     /// Tự khởi động Zalux cùng phiên đăng nhập Linux (XDG autostart).
     pub autostart: bool,
     /// Tự động kiểm tra bản cập nhật mới từ GitHub Releases ở nền.
@@ -203,6 +205,7 @@ impl Default for ShellSettings {
             notify_hide_preview: false,
             notify_when_focused: false,
             minimize_to_tray: true,
+            start_minimized: false,
             autostart: false,
             auto_check_updates: true,
             cap_60fps: false,
@@ -257,6 +260,7 @@ impl ShellSettings {
                 | "notify_hide_preview"
                 | "notify_when_focused"
                 | "minimize_to_tray"
+                | "start_minimized"
                 | "autostart"
                 | "auto_check_updates"
                 | "cap_60fps"
@@ -276,6 +280,7 @@ impl ShellSettings {
                         "notify_hide_preview" => out.notify_hide_preview = b,
                         "notify_when_focused" => out.notify_when_focused = b,
                         "minimize_to_tray" => out.minimize_to_tray = b,
+                        "start_minimized" => out.start_minimized = b,
                         "autostart" => out.autostart = b,
                         "auto_check_updates" => out.auto_check_updates = b,
                         "cap_60fps" => out.cap_60fps = b,
@@ -1022,6 +1027,22 @@ mod tests {
     }
 
     #[test]
+    fn start_minimized_accepts_only_booleans_and_defaults_off() {
+        let old: ShellSettings = serde_json::from_str(r#"{"autostart":true}"#).unwrap();
+        assert!(!old.start_minimized);
+        let enabled = old.merged_with_patch(&serde_json::json!({"start_minimized": true}));
+        assert!(enabled.start_minimized);
+        assert_eq!(
+            enabled.merged_with_patch(&serde_json::json!({"start_minimized": "false"})),
+            enabled
+        );
+        assert_eq!(
+            enabled.merged_with_patch(&serde_json::json!({"start_minimized": false})),
+            old
+        );
+    }
+
+    #[test]
     fn sanitize_file_name_rules() {
         assert_eq!(sanitize_file_name("noti-x.mp3"), "noti-x.mp3");
         assert_eq!(sanitize_file_name("/a/b/ringtone z.ogg"), "ringtone z.ogg");
@@ -1060,6 +1081,7 @@ mod tests {
             notify_hide_preview: true,
             notify_when_focused: true,
             minimize_to_tray: true,
+            start_minimized: true,
             autostart: true,
             auto_check_updates: false,
             cap_60fps: true,
@@ -1099,7 +1121,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 36);
+        assert_eq!(obj.len(), 37);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");
@@ -1123,6 +1145,7 @@ mod tests {
         assert_eq!(v["notify_hide_preview"], true);
         assert_eq!(v["notify_when_focused"], true);
         assert_eq!(v["minimize_to_tray"], true);
+        assert_eq!(v["start_minimized"], true);
         assert_eq!(v["autostart"], true);
         assert_eq!(v["cap_60fps"], true);
         assert_eq!(v["sound"], false);
