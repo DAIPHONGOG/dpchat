@@ -1989,6 +1989,9 @@ pub(crate) fn clear_unread_in_store(store: &mut AppStore, tid: &str) -> bool {
             }
         }
     }
+    if store.unread_mentions.remove(tid) {
+        changed = true;
+    }
     if store.mark_thread_notifs_read(tid) {
         changed = true;
     }

@@ -5836,6 +5836,31 @@ fn render_thread_row(
     if thread.hidden {
         sub_row = sub_row.child(icon(IconKind::EyeOff, 12.0, pal.amber));
     }
+    let has_mention = has_unread && store.read(cx).thread_has_unread_mention(thread);
+    if has_mention {
+        let mention_tip = t(lang, "Bạn được nhắc tên", "You were mentioned");
+        sub_row = sub_row.child(
+            div()
+                .id(ElementId::Name(SharedString::from(format!(
+                    "{id_prefix}-mention-{}",
+                    thread.id
+                ))))
+                .min_w(px(18.0))
+                .h(px(18.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hex(0xffffff))
+                .tooltip(move |window, cx| Tooltip::new(mention_tip).build(window, cx))
+                .child("@"),
+        );
+    }
     if has_unread {
         let unread_label = format_unread_pill(thread.unread);
         let (bg, fg) = if thread.muted {
