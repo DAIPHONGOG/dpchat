@@ -141,6 +141,7 @@ pub(crate) fn snapshot_react_profiles() -> HashMap<String, api::UserMini> {
 
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct MenuCtx {
+    pub album: bool,
     pub mine: bool,
     pub system: bool,
     pub group: bool,
@@ -184,8 +185,13 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     }
     if ctx.media.is_some() {
         out.extend(["open", "copylink"]);
-        if ctx.media.as_ref().is_some_and(|m| m.savable) {
-            out.push("save");
+        if let Some(media) = ctx.media.as_ref().filter(|media| media.savable) {
+            if media.label == PHOTO_LABEL {
+                out.push(SAVE_PHOTO_AS);
+            }
+            if media.label != PHOTO_LABEL || ctx.album {
+                out.push("save");
+            }
         }
     }
     if !ctx.oa && ctx.has_ids {
@@ -252,7 +258,7 @@ pub fn media_menu_of(m: &api::Message) -> Option<MediaMenu> {
     }
     let a = m.attachment.as_ref()?;
     let (url, label, savable) = match a.kind.as_str() {
-        "image" | "gif" => (pick_media_url(a), "ảnh", true),
+        "image" | "gif" => (pick_media_url(a), PHOTO_LABEL, true),
         "video" => (pick_media_url(a), "video", true),
         "file" => (pick_media_url(a), "tệp", true),
         "voice" => (pick_media_url(a), "giọng nói", true),
@@ -290,7 +296,7 @@ fn original_media_url(raw: &str) -> Option<String> {
 }
 
 fn pick_media_url(a: &api::Attachment) -> String {
-    if a.kind == "video" && a.href.starts_with("https://") {
+    if matches!(a.kind.as_str(), "video" | "image" | "gif") && a.href.starts_with("https://") {
         a.href.clone()
     } else if !a.url.is_empty() {
         a.url.clone()
@@ -482,6 +488,9 @@ fn close_msg_menu(store: &Entity<AppStore>, cx: &mut App) {
     });
 }
 
+const PHOTO_LABEL: &str = "ảnh";
+const SAVE_PHOTO_AS: &str = "save-photo-as";
+
 fn run_msg_action(
     store: &Entity<AppStore>,
     idx: usize,
@@ -610,6 +619,7 @@ pub fn render_message_menu(
         let album_len = crate::ui::rows::media_run_for_idx(&s.messages, is_group, idx).len();
         let has_ids = !m.id.is_empty() && !m.cli_id.is_empty();
         let ctx = MenuCtx {
+            album: album_len > 1,
             mine: m.mine,
             system: crate::ui::rows::is_system(&m),
             group: is_group,
@@ -796,6 +806,24 @@ pub fn render_message_menu(
                     Some(Box::new(close_more_hover)),
                     move |_, cx| run_msg_action(&st, idx, "copylink", mx as f64, my as f64, cx),
                 ));
+            }
+            SAVE_PHOTO_AS => {
+                if let Some(photo) = ctx.media.clone() {
+                    panel = panel.child(ctx_row(
+                        SAVE_PHOTO_AS,
+                        IconKind::Download,
+                        t(lang, "Lưu ảnh này thành…", "Save this image as…"),
+                        false,
+                        false,
+                        false,
+                        pal,
+                        Some(Box::new(close_more_hover)),
+                        move |_, cx| {
+                            close_msg_menu(&st, cx);
+                            chat_actions::download_file_save_as(st.clone(), photo.url.clone(), photo.name.clone(), cx);
+                        },
+                    ));
+                }
             }
             "save" => {
                 let save_lbl = if album_len > 1 {
@@ -3388,6 +3416,26 @@ pub fn render_message_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn album_menu_keeps_save_all_and_offers_the_selected_original_photo() {
+        let msg = api::Message {
+            attachment: Some(api::Attachment {
+                kind: "image".into(),
+                url: "https://example.com/thumb.jpg".into(),
+                href: "https://example.com/second.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let media = media_menu_of(&msg).unwrap();
+        assert_eq!(media.url, "https://example.com/second.jpg");
+        let mut ctx = MenuCtx { media: Some(media), ..Default::default() };
+        assert!(menu_items(&ctx).contains(&SAVE_PHOTO_AS));
+        assert!(!menu_items(&ctx).contains(&"save"));
+        ctx.album = true;
+        assert!(menu_items(&ctx).windows(2).any(|pair| pair == [SAVE_PHOTO_AS, "save"]));
+    }
 
     #[test]
     fn quick_bar_expanded_h_accounts_for_all_rows() {

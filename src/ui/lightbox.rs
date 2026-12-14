@@ -782,14 +782,11 @@ impl Render for LightboxView {
             None,
             move |_, cx| {
                 let name = m::file_name_hint(kind_hint, "", &url_dl);
-                chat_actions::open_or_download_file(
-                    st_dl.clone(),
-                    url_dl.clone(),
-                    name,
-                    String::new(),
-                    false,
-                    cx,
-                );
+                if is_video {
+                    chat_actions::open_or_download_file(st_dl.clone(), url_dl.clone(), name, String::new(), false, cx);
+                } else {
+                    chat_actions::download_file_save_as(st_dl.clone(), url_dl.clone(), name, cx);
+                }
             },
         ));
 
