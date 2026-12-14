@@ -522,10 +522,11 @@ impl InfoPanelView {
     }
 
     /// Nạp danh sách bình chọn nhóm từ SQLite hoàn toàn trên luồng nền (`spawn_bg` + `spawn_blocking`)
-    /// và lưu cache theo `(tid, messages_rev)`, tuyệt đối không quét `LIKE '%poll%'` đồng bộ trên luồng UI.
-    fn fetch_polls_if_needed(&mut self, tid: &str, messages_rev: u64, cx: &mut Context<Self>) {
+    /// và chỉ quét lại khi đổi nhóm hoặc có tín hiệu tin nhắn bình chọn mới (`poll_sig`),
+    /// tuyệt đối không quét `LIKE '%poll%'` đồng bộ trên luồng UI hay lặp lại theo tin nhắn thường.
+    fn fetch_polls_if_needed(&mut self, tid: &str, poll_sig: u64, cx: &mut Context<Self>) {
         if tid.is_empty()
-            || (self.cached_polls_tid == tid && self.cached_polls_rev == messages_rev)
+            || (self.cached_polls_tid == tid && self.cached_polls_rev == poll_sig)
         {
             return;
         }
@@ -533,7 +534,7 @@ impl InfoPanelView {
             self.cached_polls.clear();
             self.cached_polls_tid = tid.to_string();
         }
-        self.cached_polls_rev = messages_rev;
+        self.cached_polls_rev = poll_sig;
         let tid_bg = tid.to_string();
         let tid_check = tid.to_string();
         cx.spawn(async move |this, cx| {
@@ -545,7 +546,7 @@ impl InfoPanelView {
             .await
             .unwrap_or_default();
             let _ = this.update(cx, |view, cx| {
-                if view.cached_polls_tid == tid_check && view.cached_polls_rev == messages_rev {
+                if view.cached_polls_tid == tid_check && view.cached_polls_rev == poll_sig {
                     view.cached_polls = list;
                     cx.notify();
                 }
@@ -1548,7 +1549,15 @@ impl Render for InfoPanelView {
                 is_leader,
                 is_admin,
                 current_uid(s),
-                s.messages_rev,
+                {
+                    let mut poll_msgs = 0u64;
+                    for m in &s.messages {
+                        if m.kind.contains("poll") || m.raw.contains("\"poll_id\"") {
+                            poll_msgs = poll_msgs.saturating_add(1);
+                        }
+                    }
+                    (poll_msgs << 16) ^ (s.poll_cache.len() as u64)
+                },
             )
         };
 
@@ -5811,10 +5820,15 @@ pub fn render_group_card(
             );
 
         let vp_m = window.viewport_size();
-        let mem_max_h = (f32::from(vp_m.height) - 130.0).max(200.0);
+        let has_hidden_banner = total > members.len() as i64;
+        // Trừ thêm padding p(14) (+28px) và banner thành viên công khai (~48px) để không cắt đáy trên cửa sổ thấp.
+        let extra_chrome_h = 28.0 + if has_hidden_banner { 48.0 } else { 0.0 };
+        let mem_max_h = (f32::from(vp_m.height) - 130.0 - extra_chrome_h).max(160.0);
         let mem_list_h = ((members.len() as f32) * 52.0 + 4.0).min(mem_max_h);
         let mut mlist = div()
             .id("gc-mem-scroll")
+            .flex_1()
+            .min_h_0()
             .p(px(14.0))
             .flex()
             .flex_col()
