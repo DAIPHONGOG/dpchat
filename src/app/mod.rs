@@ -455,6 +455,14 @@ pub async fn save_file_dialog_native(
     let mut dlg = rfd::AsyncFileDialog::new()
         .set_title(title)
         .set_file_name(suggested_name);
+    #[cfg(target_os = "windows")]
+    if let Some(extension) = Path::new(suggested_name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| !extension.is_empty() && extension.chars().all(char::is_alphanumeric))
+    {
+        dlg = dlg.add_filter(extension, &[extension]);
+    }
     if initial_dir.is_dir() {
         dlg = dlg.set_directory(initial_dir);
     }
