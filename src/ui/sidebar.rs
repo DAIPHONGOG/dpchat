@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -560,6 +560,10 @@ pub struct SidebarView {
     thread_scroll: UniformListScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
+    clear_trash_confirm: bool,
+    clear_trash_gen: u64,
+    clear_trash_closed_at: Option<Instant>,
+    pending_perm_del_key: Option<String>,
     recalled_filter_kind: usize,
     notif_filter: usize,
     search_seq: u64,
@@ -644,6 +648,10 @@ impl SidebarView {
             thread_scroll: UniformListScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
+            clear_trash_confirm: false,
+            clear_trash_gen: 0,
+            clear_trash_closed_at: None,
+            pending_perm_del_key: None,
             recalled_filter_kind: 0,
             notif_filter: 0,
             search_seq: 0,
@@ -1496,7 +1504,7 @@ impl SidebarView {
                             })
                             .border_1()
                             .border_color(if active {
-                                hexa(0x0b7cff, 0.26)
+                                hexa(pal.accent_rgb, 0.26)
                             } else {
                                 gpui::transparent_black()
                             })
@@ -1550,7 +1558,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if prior_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1607,7 +1615,7 @@ impl SidebarView {
                 })
                 .border_1()
                 .border_color(if other_active {
-                    hexa(0x0b7cff, 0.26)
+                    hexa(pal.accent_rgb, 0.26)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1751,7 +1759,7 @@ impl SidebarView {
                 .border_color(if has_active_filter {
                     active_bd
                 } else if filter_open {
-                    hexa(0x0b7cff, 0.28)
+                    hexa(pal.accent_rgb, 0.28)
                 } else {
                     gpui::transparent_black()
                 })
@@ -2611,7 +2619,7 @@ impl SidebarView {
                         .rounded(px(10.0))
                         .bg(pal.accent_soft)
                         .border_1()
-                        .border_color(hexa(0x0b7cff, 0.28))
+                        .border_color(hexa(pal.accent_rgb, 0.28))
                         .flex()
                         .items_center()
                         .gap(px(8.0))
@@ -3255,8 +3263,9 @@ impl SidebarView {
                     cx.stop_propagation();
                     st.update(cx, |s, cx| {
                         s.contacts_tab = idx;
-                        if s.compact_layout {
+                        if s.compact_layout || s.collapsed_drawer_open {
                             s.compact_sidebar_open = false;
+                            s.collapsed_drawer_open = false;
                         }
                         cx.notify();
                     });
@@ -3894,9 +3903,9 @@ impl SidebarView {
             .rounded(px(10.0))
             .bg(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x0b7cff, 0.13)
+                    hexa(pal.accent_rgb, 0.13)
                 } else {
-                    hexa(0x0068ff, 0.08)
+                    hexa(pal.accent_rgb, 0.08)
                 }
             } else {
                 pal.surface
@@ -3904,9 +3913,9 @@ impl SidebarView {
             .border_1()
             .border_color(if is_fresh {
                 if pal.is_dark {
-                    hexa(0x3b9eff, 0.40)
+                    pal.accent_border
                 } else {
-                    hexa(0x0068ff, 0.28)
+                    hexa(pal.accent_rgb, 0.28)
                 }
             } else {
                 pal.line_soft
@@ -4098,7 +4107,11 @@ impl SidebarView {
             .cloned()
             .collect();
         hidden_threads.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
+        let trashed_only_count = trashed_msgs.iter().filter(|x| x.trashed).count();
         let trash_total = trashed_msgs.len() + hidden_threads.len();
+        if trashed_only_count == 0 {
+            self.clear_trash_confirm = false;
+        }
         let cur_sub = self.trash_sub_tab;
         let showing = if cur_sub == 0 {
             &recalled_msgs
@@ -4138,10 +4151,12 @@ impl SidebarView {
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap(px(9.0))
-                            .child(icon(
+                            .child(div().flex_shrink_0().child(icon(
                                 if cur_sub == 0 {
                                     IconKind::History
                                 } else {
@@ -4149,9 +4164,11 @@ impl SidebarView {
                                 },
                                 18.0,
                                 pal.accent_fg,
-                            ))
+                            )))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .flex_col()
                                     .child(
@@ -4159,6 +4176,7 @@ impl SidebarView {
                                             .text_size(px(15.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
+                                            .truncate()
                                             .child(if cur_sub == 0 {
                                                 t(lang, "Tin nhắn thu hồi", "Recalled messages")
                                             } else {
@@ -4169,33 +4187,235 @@ impl SidebarView {
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(pal.muted)
+                                            .truncate()
                                             .child(count_lbl),
                                     ),
                             ),
                     )
                     .child(
                         div()
-                            .id("trash-refresh-btn")
-                            .size(px(30.0))
-                            .rounded(px(8.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pal.surface3))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(t(
-                                    lang,
-                                    "Quét lại tin thu hồi & thùng rác",
-                                    "Rescan recalled & trash",
-                                ))
-                                .build(window, cx)
+                            .gap(px(6.0))
+                            .flex_shrink_0()
+                            .when(cur_sub == 1 && trashed_only_count > 0, |el| {
+                                let open = self.clear_trash_confirm;
+                                let gen = self.clear_trash_gen;
+                                let st_clr = self.store.clone();
+                                let btn = div()
+                                    .id("trash-clear-all")
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(if open {
+                                        hexa(0xf05d67, 0.22)
+                                    } else {
+                                        hexa(0xf05d67, 0.12)
+                                    })
+                                    .border_1()
+                                    .border_color(if open {
+                                        hexa(0xf05d67, 0.45)
+                                    } else {
+                                        hexa(0xf05d67, 0.28)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.5))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(hexa(0xf05d67, 0.22)))
+                                    .when(!open, |b| {
+                                        b.tooltip(move |window, cx| {
+                                            Tooltip::new(t(
+                                                lang,
+                                                "Xoá hẳn toàn bộ tin trong thùng rác",
+                                                "Permanently delete all trash items",
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if this.clear_trash_closed_at.take().is_some_and(|at| {
+                                            at.elapsed() < Duration::from_millis(300)
+                                        }) {
+                                            return;
+                                        }
+                                        this.clear_trash_confirm = !this.clear_trash_confirm;
+                                        if this.clear_trash_confirm {
+                                            this.clear_trash_gen =
+                                                this.clear_trash_gen.wrapping_add(1);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon(IconKind::Trash, 12.0, pal.danger))
+                                    .child(t(lang, "Dọn sạch", "Clear"));
+
+                                let mut wrap = div().relative().flex_shrink_0().child(btn);
+                                if open {
+                                    let popover = div()
+                                        .id("trash-clear-popover")
+                                        .absolute()
+                                        .top(px(34.0))
+                                        .right(px(-36.0))
+                                        .w(px(236.0))
+                                        .p(px(11.0))
+                                        .rounded(px(12.0))
+                                        .bg(pal.glass)
+                                        .border_1()
+                                        .border_color(pal.border_strong)
+                                        .shadow(vec![BoxShadow {
+                                            color: hexa(
+                                                0x000000,
+                                                if pal.is_dark { 0.44 } else { 0.16 },
+                                            ),
+                                            offset: point(px(0.0), px(8.0)),
+                                            blur_radius: px(22.0),
+                                            spread_radius: px(0.0),
+                                            inset: false,
+                                        }])
+                                        .occlude()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(9.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                            if this.clear_trash_confirm {
+                                                this.clear_trash_confirm = false;
+                                                this.clear_trash_closed_at = Some(Instant::now());
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(pal.text)
+                                                        .child(if lang.is_en() {
+                                                            format!(
+                                                                "Delete {trashed_only_count} items permanently?"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Xoá hẳn {trashed_only_count} tin trong thùng rác?"
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(pal.muted)
+                                                        .child(t(
+                                                            lang,
+                                                            "Không thể khôi phục sau khi xoá. Tin nhắn ẩn vẫn được giữ lại.",
+                                                            "Cannot be undone. Hidden messages will be kept.",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-cancel")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.surface2)
+                                                        .border_1()
+                                                        .border_color(pal.border)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(pal.text2)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(pal.surface3))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.clear_trash_confirm = false;
+                                                            cx.notify();
+                                                        }))
+                                                        .child(t(lang, "Huỷ", "Cancel")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("trash-clear-confirm")
+                                                        .px(px(10.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(7.0))
+                                                        .bg(pal.danger)
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(hex(0xffffff))
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.opacity(0.9))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.clear_trash_confirm = false;
+                                                                chat_actions::clear_all_trashed_msgs_now(
+                                                                    st_clr.clone(),
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(t(lang, "Xoá hẳn", "Delete")),
+                                                ),
+                                        )
+                                        .with_animation(
+                                            ("trash-clear-pop", gen),
+                                            Animation::new(Duration::from_millis(160))
+                                                .with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+                                            |el, delta| {
+                                                el.opacity(delta).mt(px((1.0 - delta) * -6.0))
+                                            },
+                                        );
+                                    wrap = wrap.child(gpui::deferred(popover).with_priority(30));
+                                }
+                                el.child(wrap)
                             })
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
-                            })
-                            .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            .child(
+                                div()
+                                    .id("trash-refresh-btn")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(
+                                            lang,
+                                            "Quét lại tin thu hồi & thùng rác",
+                                            "Rescan recalled & trash",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        chat_actions::refresh_hidden_msgs_now(st_ref.clone(), cx);
+                                    })
+                                    .child(icon(IconKind::Refresh, 15.0, pal.text2)),
+                            ),
                     ),
             )
             .child(
@@ -4236,6 +4456,7 @@ impl SidebarView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.trash_sub_tab = 0;
+                                this.clear_trash_confirm = false;
                                 cx.notify();
                             }))
                             .child(icon(
@@ -4505,6 +4726,7 @@ impl SidebarView {
                                     st_open.update(cx, |s, cx| {
                                         s.rail_tab = 0;
                                         s.compact_sidebar_open = false;
+                                        s.collapsed_drawer_open = false;
                                         cx.notify();
                                     });
                                     chat_actions::select_thread(st_open.clone(), tid_open.clone(), cx);
@@ -4589,7 +4811,7 @@ impl SidebarView {
                     })
                     .unwrap_or_else(|| item.thread_id.clone());
                 let snippet: String = if !item.file_title.is_empty() {
-                    format!("[Tệp] {}", item.file_title)
+                    format!("{} {}", t(lang, "[Tệp]", "[File]"), item.file_title)
                 } else if !item.text.trim().is_empty() {
                     item.text.chars().take(110).collect()
                 } else if !item.media_url.is_empty() {
@@ -4695,6 +4917,7 @@ impl SidebarView {
                             st_main.update(cx, |s, cx| {
                                 s.rail_tab = 0;
                                 s.compact_sidebar_open = false;
+                                s.collapsed_drawer_open = false;
                                 if item_jump.hidden {
                                     s.reveal_hidden_msgs = true;
                                 }
@@ -4922,6 +5145,14 @@ impl SidebarView {
                     .child(col_main);
 
                 if cur_sub == 1 {
+                    let st_perm_del = self.store.clone();
+                    let item_perm_del = item.clone();
+                    let mut btn_col = div()
+                        .flex()
+                        .flex_col()
+                        .items_end()
+                        .gap(px(4.0))
+                        .flex_shrink_0();
                     let restore_btn = div()
                         .id(ElementId::Name(SharedString::from(format!(
                             "trash-restore-{cur_sub}-{idx}-{}",
@@ -4961,7 +5192,104 @@ impl SidebarView {
                         })
                         .child(icon(IconKind::RotateCw, 12.0, pal.accent_fg))
                         .child(t(lang, "Khôi phục", "Restore"));
-                    card = card.child(restore_btn);
+                    btn_col = btn_col.child(restore_btn);
+                    if item.trashed {
+                        let del_key = format!(
+                            "{}:{}:{}:{}",
+                            item.thread_id, item.msg_id, item.cli_id, item.ts
+                        );
+                        let is_armed = self.pending_perm_del_key.as_deref() == Some(del_key.as_str());
+                        let del_key_click = del_key.clone();
+                        let view_del = cx.entity().clone();
+                        let view_del_out = cx.entity().clone();
+                        let mut perm_btn = div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "trash-perm-del-{cur_sub}-{idx}-{}",
+                                item.ts
+                            ))))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(7.0))
+                            .bg(if is_armed {
+                                pal.danger
+                            } else {
+                                hexa(0xf05d67, 0.12)
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .font_weight(if is_armed {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_armed { hex(0xffffff) } else { pal.danger })
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                if is_armed {
+                                    s.bg(hexa(0xf05d67, 0.90))
+                                } else {
+                                    s.bg(hexa(0xf05d67, 0.22))
+                                }
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let locked = {
+                                    let s = st_perm_del.read(cx);
+                                    s.threads.iter().any(|th| {
+                                        th.id == item_perm_del.thread_id
+                                            && th.hidden
+                                            && !s.unlocked_hidden.contains(&th.id)
+                                    })
+                                };
+                                if locked {
+                                    return;
+                                }
+                                if !is_armed {
+                                    view_del.update(cx, |this, cx| {
+                                        this.pending_perm_del_key = Some(del_key_click.clone());
+                                        cx.notify();
+                                    });
+                                    return;
+                                }
+                                view_del.update(cx, |this, cx| {
+                                    this.pending_perm_del_key = None;
+                                    cx.notify();
+                                });
+                                chat_actions::permanently_delete_trashed_msg_now(
+                                    st_perm_del.clone(),
+                                    item_perm_del.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(
+                                IconKind::Trash,
+                                11.5,
+                                if is_armed { hex(0xffffff) } else { pal.danger },
+                            ))
+                            .child(if is_armed {
+                                t(lang, "Xác nhận?", "Confirm?")
+                            } else {
+                                t(lang, "Xoá hẳn", "Delete")
+                            });
+                        if is_armed {
+                            let expected_key = del_key;
+                            perm_btn = perm_btn.on_mouse_down_out(move |_, _, cx| {
+                                view_del_out.update(cx, |this, cx| {
+                                    if this.pending_perm_del_key.as_deref()
+                                        == Some(expected_key.as_str())
+                                    {
+                                        this.pending_perm_del_key = None;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        }
+                        btn_col = btn_col.child(perm_btn);
+                    }
+                    card = card.child(btn_col);
                 }
 
                 list = list.child(card);
@@ -5019,6 +5347,26 @@ impl SidebarView {
             .child(list)
             .into_any_element()
     }
+
+    /// Trả về `true` nếu sidebar đang mở popover cục bộ (xác nhận dọn thùng rác / xoá hẳn).
+    pub fn has_open_popover(&self) -> bool {
+        self.clear_trash_confirm || self.pending_perm_del_key.is_some()
+    }
+
+    /// Đóng popover xác nhận cục bộ trong sidebar khi nhấn `Escape`.
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.clear_trash_confirm {
+            self.clear_trash_confirm = false;
+            cx.notify();
+            return true;
+        }
+        if self.pending_perm_del_key.is_some() {
+            self.pending_perm_del_key = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
 }
 
 impl Render for SidebarView {
@@ -5036,6 +5384,11 @@ impl Render for SidebarView {
                 s.compact_layout,
             )
         };
+
+        if rail_tab != 4 {
+            self.clear_trash_confirm = false;
+            self.pending_perm_del_key = None;
+        }
 
         if store_search_open && !self.last_search_open {
             let fh = self.search_input.focus_handle(cx);
@@ -5444,9 +5797,9 @@ fn render_thread_row(
     };
     let row_border = if active {
         if pal.is_dark {
-            hexa(0x3f9bff, 0.28)
+            hexa(pal.accent_rgb, 0.28)
         } else {
-            hexa(0x0068ff, 0.24)
+            hexa(pal.accent_rgb, 0.24)
         }
     } else {
         gpui::transparent_black()

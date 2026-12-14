@@ -1,16 +1,20 @@
 //! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, ElementId, Entity, FontWeight, ImageSource, ObjectFit,
-    Render, SharedString, Subscription, Window, div, img, px, relative,
+    AnyElement, App, AsyncApp, Bounds, Context, ElementId, Entity, FontWeight, ImageSource,
+    MouseButton, ObjectFit, Pixels, Render, SharedString, Subscription, Window, canvas, div, img,
+    linear_color_stop, linear_gradient, px, relative,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::tooltip::Tooltip;
 use serde_json::json;
 
 use crate::app::{AppStore, call_actions, media_cache, open_external, social_actions, updater_actions};
@@ -81,6 +85,7 @@ fn apply_shell_patch(
     let next = SystemManager::update_shell_settings(patch);
     let theme_now = next.theme.clone();
     crate::ui::theme::set_ui_font_pref(&next.font_family);
+    crate::ui::theme::set_primary_color(&next.primary_color);
     store.update(cx, |s, cx| {
         s.shell_settings = next;
         cx.notify();
@@ -107,29 +112,29 @@ fn grouped_toggle_row(
         .id(id)
         .w_full()
         .px(px(12.0))
-        .py(px(10.0))
+        .py(px(7.0))
         .when(with_top_divider, |d| {
             d.border_t_1().border_color(pal.line_soft)
         })
         .flex()
         .items_center()
-        .gap(px(11.0))
+        .gap(px(10.0))
         .when(disabled, |d| d.opacity(0.55))
         .when(!disabled, |d| {
             d.cursor_pointer().hover(move |s| s.bg(pal.surface2))
         })
         .child(
             div()
-                .size(px(30.0))
-                .rounded(px(8.0))
+                .size(px(26.0))
+                .rounded(px(7.5))
                 .bg(pal.accent_soft)
                 .border_1()
-                .border_color(hexa(0x3f9bff, 0.24))
+                .border_color(pal.accent_border)
                 .flex()
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .child(icon(kind, 15.0, pal.accent_fg)),
+                .child(icon(kind, 14.0, pal.accent_fg)),
         )
         .child(
             div()
@@ -374,15 +379,21 @@ fn studio_switch(
         pal.surface3
     };
     let track_border = if checked {
-        hexa(0x7cb9ff, 0.40)
+        pal.accent_border
     } else {
         pal.border_strong
     };
 
+    let knob_bg = if checked {
+        pal.accent_ink
+    } else {
+        hex(0xffffff)
+    };
+
     let mut track = div()
         .id(id)
-        .w(px(42.0))
-        .h(px(24.0))
+        .w(px(40.0))
+        .h(px(22.0))
         .p(px(2.0))
         .rounded_full()
         .bg(track_bg)
@@ -397,9 +408,9 @@ fn studio_switch(
         .when(!disabled, |d| d.cursor_pointer())
         .child(
             div()
-                .size(px(18.0))
+                .size(px(16.0))
                 .rounded_full()
-                .bg(hex(0xffffff))
+                .bg(knob_bg)
                 .shadow_sm(),
         );
 
@@ -434,7 +445,7 @@ fn seg_btn(
                 pal.accent_fg
             },
             if pal.is_dark {
-                hexa(0x3f9bff, 0.36)
+                pal.accent_border
             } else {
                 pal.border_strong
             },
@@ -450,9 +461,9 @@ fn seg_btn(
         .id(id)
         .flex_1()
         .min_w_0()
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(7.0))
+        .h(px(26.0))
+        .px(px(7.0))
+        .rounded(px(6.5))
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -516,7 +527,7 @@ fn grouped_seg_row(
     div()
         .w_full()
         .px(px(12.0))
-        .py(px(7.5))
+        .py(px(5.5))
         .when(with_top_divider, |d| {
             d.border_t_1().border_color(pal.line_soft)
         })
@@ -528,24 +539,24 @@ fn grouped_seg_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(9.0))
                 .min_w_0()
                 .child(
                     div()
-                        .size(px(28.0))
-                        .rounded(px(8.0))
+                        .size(px(26.0))
+                        .rounded(px(7.5))
                         .bg(pal.accent_soft)
                         .border_1()
-                        .border_color(hexa(0x3f9bff, 0.24))
+                        .border_color(pal.accent_border)
                         .flex()
                         .items_center()
                         .justify_center()
                         .flex_shrink_0()
-                        .child(icon(kind, 15.0, pal.accent_fg)),
+                        .child(icon(kind, 14.0, pal.accent_fg)),
                 )
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text)
                         .child(title),
@@ -592,7 +603,7 @@ fn toggle_row(
                 .rounded(px(8.0))
                 .bg(pal.accent_soft)
                 .border_1()
-                .border_color(hexa(0x3f9bff, 0.24))
+                .border_color(hexa(pal.accent_rgb, 0.24))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -667,6 +678,19 @@ pub struct SettingsModalView {
     release_diff_only: bool,
     selected_release_tag: Option<String>,
     font_dropdown_open: bool,
+    font_closed_at: Option<std::time::Instant>,
+    sidebar_config_open: bool,
+    sidebar_preview_unread: bool,
+    primary_hex_open: bool,
+    hex_closed_at: Option<std::time::Instant>,
+    primary_hex_input: Entity<InputState>,
+    picker_h: f32,
+    picker_s: f32,
+    picker_v: f32,
+    picker_drag_sv: bool,
+    picker_drag_hue: bool,
+    sv_bounds: Rc<Cell<Bounds<Pixels>>>,
+    hue_bounds: Rc<Cell<Bounds<Pixels>>>,
     account_display_seen: Option<bool>,
     account_seen_loading: bool,
     account_seen_saving: bool,
@@ -699,12 +723,32 @@ impl SettingsModalView {
                 "Enter quick reply message…",
             ))
         });
+        let primary_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#0b7cff"));
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
-            if !store.read(cx).settings_open && this.playing_file.is_some() {
-                sound::stop_preview();
-                this.playing_file = None;
+            if !store.read(cx).settings_open {
+                if this.playing_file.is_some() {
+                    sound::stop_preview();
+                    this.playing_file = None;
+                }
+                let was_drag = this.picker_drag_sv || this.picker_drag_hue;
+                this.picker_drag_sv = false;
+                this.picker_drag_hue = false;
+                if was_drag {
+                    let rgb = crate::ui::theme::hsv_to_rgb(
+                        this.picker_h,
+                        this.picker_s,
+                        this.picker_v,
+                    );
+                    let norm = format!("#{rgb:06x}");
+                    apply_shell_patch(&store, json!({ "primary_color": norm }), None, cx);
+                }
+                this.editing_qr_idx = None;
+                this.release_preview_open = false;
+                this.font_dropdown_open = false;
+                this.sidebar_config_open = false;
+                this.primary_hex_open = false;
             }
             cx.notify();
         }));
@@ -735,6 +779,15 @@ impl SettingsModalView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &primary_hex_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.commit_primary_hex(window, cx);
+                }
+            },
+        ));
 
         Self {
             store,
@@ -751,6 +804,19 @@ impl SettingsModalView {
             release_diff_only: true,
             selected_release_tag: None,
             font_dropdown_open: false,
+            font_closed_at: None,
+            sidebar_config_open: false,
+            sidebar_preview_unread: true,
+            primary_hex_open: false,
+            hex_closed_at: None,
+            primary_hex_input,
+            picker_h: 212.0,
+            picker_s: 0.96,
+            picker_v: 1.0,
+            picker_drag_sv: false,
+            picker_drag_hue: false,
+            sv_bounds: Rc::new(Cell::new(Bounds::default())),
+            hue_bounds: Rc::new(Cell::new(Bounds::default())),
             account_display_seen: None,
             account_seen_loading: false,
             account_seen_saving: false,
@@ -881,12 +947,55 @@ impl SettingsModalView {
         .detach();
     }
 
+    /// Đóng lớp popup con trên cùng khi nhấn `Escape`; trả về `true` nếu đã tiêu thụ phím.
+    pub fn handle_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.primary_hex_open {
+            let was_drag = self.picker_drag_sv || self.picker_drag_hue;
+            self.picker_drag_sv = false;
+            self.picker_drag_hue = false;
+            self.primary_hex_open = false;
+            if was_drag {
+                let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                let norm = format!("#{rgb:06x}");
+                apply_shell_patch(&self.store, json!({ "primary_color": norm }), None, cx);
+            }
+            cx.notify();
+            return true;
+        }
+        if self.font_dropdown_open {
+            self.font_dropdown_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.sidebar_config_open {
+            self.sidebar_config_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.release_preview_open {
+            self.release_preview_open = false;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         sound::stop_preview();
         self.playing_file = None;
         self.editing_qr_idx = None;
         self.release_preview_open = false;
         self.font_dropdown_open = false;
+        self.sidebar_config_open = false;
+        self.primary_hex_open = false;
+        let was_drag = self.picker_drag_sv || self.picker_drag_hue;
+        self.picker_drag_sv = false;
+        self.picker_drag_hue = false;
+        if was_drag {
+            let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+            let norm = format!("#{rgb:06x}");
+            apply_shell_patch(&self.store, json!({ "primary_color": norm }), None, cx);
+        }
         self.store.update(cx, |s, cx| {
             s.settings_open = false;
             s.settings_target_tab = None;
@@ -903,6 +1012,8 @@ impl SettingsModalView {
             self.editing_qr_idx = None;
         }
         self.font_dropdown_open = false;
+        self.sidebar_config_open = false;
+        self.primary_hex_open = false;
         self.tab = tab;
         if tab == SettingsTab::System {
             updater_actions::load_releases_history(self.store.clone(), false, cx);
@@ -1025,6 +1136,991 @@ impl SettingsModalView {
     fn cancel_edit_quick_reply(&mut self, cx: &mut Context<Self>) {
         self.editing_qr_idx = None;
         cx.notify();
+    }
+
+    fn commit_primary_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.primary_hex_input.read(cx).value().trim().to_string();
+        if let Some(rgb) = crate::ui::theme::parse_hex_rgb(&raw) {
+            let (h, s, v) = crate::ui::theme::rgb_to_hsv(rgb);
+            self.picker_h = h;
+            self.picker_s = s;
+            self.picker_v = v;
+            let norm = format!("#{rgb:06x}");
+            apply_shell_patch(
+                &self.store,
+                json!({ "primary_color": norm }),
+                Some(window),
+                cx,
+            );
+            self.primary_hex_open = false;
+            cx.notify();
+        } else {
+            self.store.update(cx, |s, cx| {
+                let lang = s.lang();
+                s.show_toast(
+                    t(
+                        lang,
+                        "Mã màu không hợp lệ (ví dụ: #0b7cff)",
+                        "Invalid hex color (e.g. #0b7cff)",
+                    ),
+                    true,
+                    cx,
+                );
+            });
+        }
+    }
+
+    /// Cập nhật màu chủ đạo tức thì trong RAM khi kéo trên bảng màu vuông 2D (không ghi đĩa mỗi frame).
+    fn apply_picker_hsv_live(&mut self, persist: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+        let norm = format!("#{rgb:06x}");
+        self.primary_hex_input
+            .update(cx, |inp, cx| inp.set_value(norm.clone(), window, cx));
+        if persist {
+            apply_shell_patch(
+                &self.store,
+                json!({ "primary_color": norm }),
+                Some(window),
+                cx,
+            );
+        } else {
+            crate::ui::theme::set_primary_color(&norm);
+            let theme_now = self.store.update(cx, |s, cx| {
+                s.shell_settings.primary_color = norm;
+                cx.notify();
+                s.shell_settings.theme.clone()
+            });
+            sync_gpui_component_theme(&theme_now, Some(window), cx);
+        }
+        cx.notify();
+    }
+
+    fn update_sv_from_pos(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.sv_bounds.get();
+        let w = f32::from(b.size.width);
+        let h = f32::from(b.size.height);
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let s = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 1.0);
+        let v = (1.0 - (f32::from(pos.y) - f32::from(b.origin.y)) / h).clamp(0.0, 1.0);
+        self.picker_s = s;
+        self.picker_v = v;
+        self.apply_picker_hsv_live(persist, window, cx);
+    }
+
+    fn update_hue_from_pos(
+        &mut self,
+        pos: gpui::Point<Pixels>,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let b = self.hue_bounds.get();
+        let w = f32::from(b.size.width);
+        if w <= 1.0 {
+            return;
+        }
+        let ratio = ((f32::from(pos.x) - f32::from(b.origin.x)) / w).clamp(0.0, 0.9999);
+        self.picker_h = ratio * 360.0;
+        self.apply_picker_hsv_live(persist, window, cx);
+    }
+
+    /// Popup cấu hình chi tiết cho tính năng ẩn thanh danh sách chat (giọt nước slime & bubble tin mới).
+    fn render_sidebar_config_popup(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        modal_h: f32,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view_close_bg = cx.entity().clone();
+        let view_close_hdr = cx.entity().clone();
+        let view_close_done = cx.entity().clone();
+
+        let cur_mode = cfg.sidebar_reveal_mode.as_str();
+        let cur_w = cfg.sidebar_droplet_width.clamp(16, 42);
+        let cur_h = cfg.sidebar_droplet_height.clamp(64, 156);
+        let cur_full = cfg.sidebar_droplet_fullness.clamp(30, 92);
+        let cur_drop_col = cfg.sidebar_droplet_color.as_str();
+        let cur_ttl = cfg.sidebar_bubble_ttl_ms;
+
+        let pill_bg = if pal.is_dark {
+            hexa(0x080c14, 0.55)
+        } else {
+            pal.surface2
+        };
+
+        let st_m_click = self.store.clone();
+        let st_m_hover = self.store.clone();
+        let st_p_std = self.store.clone();
+        let st_p_med = self.store.clone();
+        let st_p_big = self.store.clone();
+        let st_c_red = self.store.clone();
+        let st_c_pri = self.store.clone();
+        let st_t_3 = self.store.clone();
+        let st_t_5 = self.store.clone();
+        let st_t_8 = self.store.clone();
+        let st_reset = self.store.clone();
+
+        let is_preset_std = cur_w == 20 && cur_h == 84 && cur_full == 35;
+        let is_preset_med = cur_w == 26 && cur_h == 96 && cur_full == 64;
+        let is_preset_big = cur_w == 32 && cur_h == 116 && cur_full == 80;
+
+        let stepper_row = |id_prefix: &'static str,
+                           label: &'static str,
+                           val_text: String,
+                           ratio: f32,
+                           can_dec: bool,
+                           can_inc: bool,
+                           on_dec: Box<dyn Fn(&mut Window, &mut App) + 'static>,
+                           on_inc: Box<dyn Fn(&mut Window, &mut App) + 'static>|
+         -> AnyElement {
+            let pct = (ratio.clamp(0.0, 1.0) * 100.0).round();
+            let id_dec = ElementId::Name(SharedString::from(format!("{id_prefix}-dec")));
+            let id_inc = ElementId::Name(SharedString::from(format!("{id_prefix}-inc")));
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(78.0))
+                        .flex_shrink_0()
+                        .text_size(px(12.0))
+                        .text_color(pal.text2)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .h(px(6.0))
+                        .rounded_full()
+                        .bg(pal.surface3)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(pct / 100.0))
+                                .rounded_full()
+                                .bg(pal.accent),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .flex_shrink_0()
+                        .text_right()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .child(val_text),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .id(id_dec)
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if can_dec { pal.text } else { pal.faint })
+                                .when(can_dec, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface3))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_dec(window, cx);
+                                        })
+                                })
+                                .child("−"),
+                        )
+                        .child(
+                            div()
+                                .id(id_inc)
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(if can_inc { pal.text } else { pal.faint })
+                                .when(can_inc, |el| {
+                                    el.cursor_pointer()
+                                        .hover(move |s| s.bg(pal.surface3))
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            on_inc(window, cx);
+                                        })
+                                })
+                                .child("+"),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let st_w_dec = self.store.clone();
+        let st_w_inc = self.store.clone();
+        let st_h_dec = self.store.clone();
+        let st_h_inc = self.store.clone();
+        let st_f_dec = self.store.clone();
+        let st_f_inc = self.store.clone();
+
+        let card = div()
+            .id("sidebar-config-popup-card")
+            .w(px(456.0))
+            .max_w(px(480.0))
+            .max_h(px((modal_h - 24.0).clamp(320.0, 660.0)))
+            .rounded(px(15.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .w_full()
+                    .px(px(15.0))
+                    .py(px(11.0))
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .rounded(px(7.5))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(IconKind::Sliders, 14.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(t(
+                                        lang,
+                                        "Tuỳ chỉnh ẩn danh sách chat",
+                                        "Sidebar collapse settings",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("scfg-close-x")
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                view_close_hdr.update(cx, |this, cx| {
+                                    this.sidebar_config_open = false;
+                                    cx.notify();
+                                });
+                            })
+                            .child(icon(IconKind::Close, 14.0, pal.muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("scfg-body-scroll")
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.5))
+                    // 0. Xem trước 1:1 trực tiếp giọt nước & thẻ bubble mẫu
+                    .child({
+                        let view_prev = cx.entity().clone();
+                        crate::ui::sidebar_edge::render_droplet_preview_stage(
+                            cur_w,
+                            cur_h,
+                            cur_full,
+                            cur_drop_col == "primary",
+                            self.sidebar_preview_unread,
+                            cfg.sidebar_bubble_timer_bar,
+                            lang,
+                            pal,
+                            move |next_unread, _, cx| {
+                                view_prev.update(cx, |this, cx| {
+                                    this.sidebar_preview_unread = next_unread;
+                                    cx.notify();
+                                });
+                            },
+                        )
+                    })
+                    // 1. Chế độ mở lại sidebar
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Kiểu mở lại", "Reveal trigger")),
+                            )
+                            .child(
+                                div()
+                                    .w(px(236.0))
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(seg_btn(
+                                        "scfg-mode-click",
+                                        None,
+                                        t(lang, "Bấm giọt", "Click"),
+                                        cur_mode != "hover",
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_m_click,
+                                                json!({ "sidebar_reveal_mode": "click" }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(seg_btn(
+                                        "scfg-mode-hover",
+                                        None,
+                                        t(lang, "Rê mép trái", "Left-edge hover"),
+                                        cur_mode == "hover",
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_m_hover,
+                                                json!({ "sidebar_reveal_mode": "hover" }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            ),
+                    )
+                    // 2. Kích thước & dáng giọt nước
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(11.0))
+                            .rounded(px(11.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(9.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(t(lang, "Hình dáng giọt nước", "Droplet shape")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("scfg-pre-std")
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if is_preset_std {
+                                                        pal.accent_soft
+                                                    } else {
+                                                        pal.surface2
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_preset_std {
+                                                        pal.accent_border
+                                                    } else {
+                                                        pal.border
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if is_preset_std {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_preset_std {
+                                                        pal.accent_fg
+                                                    } else {
+                                                        pal.text2
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        apply_shell_patch(
+                                                            &st_p_std,
+                                                            json!({
+                                                                "sidebar_droplet_width": 20,
+                                                                "sidebar_droplet_height": 84,
+                                                                "sidebar_droplet_fullness": 35
+                                                            }),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(t(lang, "Chuẩn", "Default")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("scfg-pre-med")
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if is_preset_med {
+                                                        pal.accent_soft
+                                                    } else {
+                                                        pal.surface2
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_preset_med {
+                                                        pal.accent_border
+                                                    } else {
+                                                        pal.border
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if is_preset_med {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_preset_med {
+                                                        pal.accent_fg
+                                                    } else {
+                                                        pal.text2
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        apply_shell_patch(
+                                                            &st_p_med,
+                                                            json!({
+                                                                "sidebar_droplet_width": 26,
+                                                                "sidebar_droplet_height": 96,
+                                                                "sidebar_droplet_fullness": 64
+                                                            }),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(t(lang, "Vừa", "Medium")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("scfg-pre-big")
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(if is_preset_big {
+                                                        pal.accent_soft
+                                                    } else {
+                                                        pal.surface2
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_preset_big {
+                                                        pal.accent_border
+                                                    } else {
+                                                        pal.border
+                                                    })
+                                                    .text_size(px(11.0))
+                                                    .font_weight(if is_preset_big {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_preset_big {
+                                                        pal.accent_fg
+                                                    } else {
+                                                        pal.text2
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, window, cx| {
+                                                        cx.stop_propagation();
+                                                        apply_shell_patch(
+                                                            &st_p_big,
+                                                            json!({
+                                                                "sidebar_droplet_width": 32,
+                                                                "sidebar_droplet_height": 116,
+                                                                "sidebar_droplet_fullness": 80
+                                                            }),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child(t(lang, "Bầu lớn", "Plump")),
+                                            ),
+                                    ),
+                            )
+                            .child(stepper_row(
+                                "scfg-w",
+                                t(lang, "Độ rộng", "Width"),
+                                format!("{cur_w}px"),
+                                (cur_w as f32 - 16.0) / (42.0 - 16.0),
+                                cur_w > 16,
+                                cur_w < 42,
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_w_dec,
+                                        json!({ "sidebar_droplet_width": cur_w.saturating_sub(2).max(16) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_w_inc,
+                                        json!({ "sidebar_droplet_width": (cur_w + 2).min(42) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(stepper_row(
+                                "scfg-h",
+                                t(lang, "Độ cao", "Height"),
+                                format!("{cur_h}px"),
+                                (cur_h as f32 - 64.0) / (156.0 - 64.0),
+                                cur_h > 64,
+                                cur_h < 156,
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_h_dec,
+                                        json!({ "sidebar_droplet_height": cur_h.saturating_sub(4).max(64) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_h_inc,
+                                        json!({ "sidebar_droplet_height": (cur_h + 4).min(156) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(stepper_row(
+                                "scfg-full",
+                                t(lang, "Độ bầu", "Roundness"),
+                                format!("{cur_full}%"),
+                                (cur_full as f32 - 30.0) / (92.0 - 30.0),
+                                cur_full > 30,
+                                cur_full < 92,
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_f_dec,
+                                        json!({ "sidebar_droplet_fullness": cur_full.saturating_sub(5).max(30) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                                Box::new(move |window, cx| {
+                                    apply_shell_patch(
+                                        &st_f_inc,
+                                        json!({ "sidebar_droplet_fullness": (cur_full + 5).min(92) }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
+                    // 3. Màu giọt khi có tin chưa đọc
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Màu giọt chưa đọc", "Unread droplet")),
+                            )
+                            .child(
+                                div()
+                                    .w(px(236.0))
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .id("scfg-col-red")
+                                            .flex_1()
+                                            .h(px(26.0))
+                                            .rounded(px(6.5))
+                                            .bg(if cur_drop_col != "primary" {
+                                                hex(0xe11d48)
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if cur_drop_col != "primary" {
+                                                hex(0xffffff)
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                apply_shell_patch(
+                                                    &st_c_red,
+                                                    json!({ "sidebar_droplet_color": "red" }),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            })
+                                            .child(t(lang, "Đỏ nổi bật", "Vibrant Red")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("scfg-col-primary")
+                                            .flex_1()
+                                            .h(px(26.0))
+                                            .rounded(px(6.5))
+                                            .bg(if cur_drop_col == "primary" {
+                                                pal.accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if cur_drop_col == "primary" {
+                                                pal.accent_ink
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(move |_, window, cx| {
+                                                cx.stop_propagation();
+                                                apply_shell_patch(
+                                                    &st_c_pri,
+                                                    json!({ "sidebar_droplet_color": "primary" }),
+                                                    Some(window),
+                                                    cx,
+                                                );
+                                            })
+                                            .child(t(lang, "Theo Primary", "Primary")),
+                                    ),
+                            ),
+                    )
+                    // 4. Thời gian tự thu bubble tin mới
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Tự thu bubble sau", "Bubble auto-hide")),
+                            )
+                            .child(
+                                div()
+                                    .w(px(236.0))
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(seg_btn(
+                                        "scfg-ttl-3",
+                                        None,
+                                        "3.0s",
+                                        cur_ttl <= 3500,
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_t_3,
+                                                json!({ "sidebar_bubble_ttl_ms": 3000 }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(seg_btn(
+                                        "scfg-ttl-5",
+                                        None,
+                                        "5.0s",
+                                        cur_ttl > 3500 && cur_ttl <= 6500,
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_t_5,
+                                                json!({ "sidebar_bubble_ttl_ms": 5000 }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(seg_btn(
+                                        "scfg-ttl-8",
+                                        None,
+                                        "8.0s",
+                                        cur_ttl > 6500,
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_t_8,
+                                                json!({ "sidebar_bubble_ttl_ms": 8000 }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            ),
+                    )
+                    // 5. Thanh đếm ngược phía dưới bubble (mặc định tắt)
+                    .child({
+                        let st_bar = self.store.clone();
+                        let bar_on = cfg.sidebar_bubble_timer_bar;
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Thanh đếm ngược dưới bubble",
+                                                "Bubble countdown bar",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .child(t(
+                                                lang,
+                                                "Hiện vạch thời gian chạy cạn dưới mép thẻ thông báo",
+                                                "Show remaining time bar along the bottom edge",
+                                            )),
+                                    ),
+                            )
+                            .child(studio_switch(
+                                "scfg-timer-bar-sw",
+                                bar_on,
+                                false,
+                                pal,
+                                move |v, window, cx| {
+                                    apply_shell_patch(
+                                        &st_bar,
+                                        json!({ "sidebar_bubble_timer_bar": v }),
+                                        Some(window),
+                                        cx,
+                                    );
+                                },
+                            ))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.muted)
+                            .child({
+                                #[cfg(target_os = "macos")]
+                                let shortcut = "Cmd+B";
+                                #[cfg(not(target_os = "macos"))]
+                                let shortcut = "Ctrl+B";
+                                if lang.is_en() {
+                                    format!(
+                                        "Tip: Press {shortcut} to toggle; drag the droplet vertically along the left edge to reposition."
+                                    )
+                                } else {
+                                    format!(
+                                        "Mẹo: Dùng {shortcut} để ẩn/mở nhanh; giữ kéo giọt nước lên xuống dọc viền trái để đổi vị trí."
+                                    )
+                                }
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("scfg-reset-default")
+                            .px(px(10.0))
+                            .py(px(5.5))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                apply_shell_patch(
+                                    &st_reset,
+                                    json!({
+                                        "sidebar_reveal_mode": "click",
+                                        "sidebar_droplet_width": 20,
+                                        "sidebar_droplet_height": 84,
+                                        "sidebar_droplet_fullness": 35,
+                                        "sidebar_droplet_color": "red",
+                                        "sidebar_bubble_ttl_ms": 3000,
+                                        "sidebar_bubble_timer_bar": false,
+                                        "sidebar_droplet_y_ratio": 0.46
+                                    }),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .child(t(lang, "Mặc định", "Reset")),
+                    )
+                    .child(
+                        div()
+                            .id("scfg-done-btn")
+                            .px(px(16.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_ink)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent2))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                view_close_done.update(cx, |this, cx| {
+                                    this.sidebar_config_open = false;
+                                    cx.notify();
+                                });
+                            })
+                            .child(t(lang, "Xong", "Done")),
+                    ),
+            );
+
+        div()
+            .id("sidebar-config-overlay")
+            .absolute()
+            .top_0()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(pal.overlay)
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                cx.stop_propagation();
+                view_close_bg.update(cx, |this, cx| {
+                    this.sidebar_config_open = false;
+                    cx.notify();
+                });
+            })
+            .child(card)
+            .into_any_element()
     }
 
     // -----------------------------------------------------------------------
@@ -1226,6 +2322,13 @@ impl SettingsModalView {
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 view_toggle.update(cx, |this, cx| {
+                                    let just_closed = this
+                                        .font_closed_at
+                                        .is_some_and(|t0| t0.elapsed() < Duration::from_millis(180));
+                                    this.font_closed_at = None;
+                                    if just_closed && !this.font_dropdown_open {
+                                        return;
+                                    }
                                     this.font_dropdown_open = !this.font_dropdown_open;
                                     cx.notify();
                                 });
@@ -1276,6 +2379,7 @@ impl SettingsModalView {
                             view_out.update(cx, |this, cx| {
                                 if this.font_dropdown_open {
                                     this.font_dropdown_open = false;
+                                    this.font_closed_at = Some(std::time::Instant::now());
                                     cx.notify();
                                 }
                             });
@@ -1347,7 +2451,7 @@ impl SettingsModalView {
                     .border_t_1()
                     .border_color(pal.line_soft)
                     .px(px(12.0))
-                    .py(px(7.5))
+                    .py(px(5.5))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1356,24 +2460,24 @@ impl SettingsModalView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(10.0))
+                            .gap(px(9.0))
                             .min_w_0()
                             .child(
                                 div()
-                                    .size(px(28.0))
-                                    .rounded(px(8.0))
+                                    .size(px(26.0))
+                                    .rounded(px(7.5))
                                     .bg(pal.accent_soft)
                                     .border_1()
-                                    .border_color(hexa(0x3f9bff, 0.24))
+                                    .border_color(pal.accent_border)
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(icon(IconKind::Sparkles, 15.0, pal.accent_fg)),
+                                    .child(icon(IconKind::Sparkles, 14.0, pal.accent_fg)),
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text)
                                     .child(t(lang, "Phông chữ", "Font")),
@@ -1434,7 +2538,565 @@ impl SettingsModalView {
                         },
                     ),
                 ],
-            ));
+            ))
+            // 5. Màu chủ đạo (Primary) kèm chọn mã màu tuỳ chỉnh
+            .child({
+                let cur_pri_rgb = crate::ui::theme::parse_hex_rgb(&cfg.primary_color)
+                    .unwrap_or(0x0b7cff);
+                let cur_pri_hex = format!("#{cur_pri_rgb:06x}");
+                let mut swatches = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0();
+                for (hex_str, vi_name, en_name) in crate::ui::theme::PRIMARY_PRESETS {
+                    let sw_rgb = crate::ui::theme::parse_hex_rgb(hex_str).unwrap_or(0x0b7cff);
+                    let is_sel = sw_rgb == cur_pri_rgb;
+                    let ink = crate::ui::theme::contrast_ink_for_rgb(sw_rgb);
+                    let st_sw = self.store.clone();
+                    let tip = if lang.is_en() { *en_name } else { *vi_name };
+                    swatches = swatches.child(
+                        div()
+                            .id(SharedString::from(format!("set-pri-{sw_rgb:06x}")))
+                            .size(px(20.0))
+                            .rounded_full()
+                            .bg(hex(sw_rgb))
+                            .border_2()
+                            .border_color(if is_sel {
+                                pal.text
+                            } else {
+                                hexa(0xffffff, if pal.is_dark { 0.14 } else { 0.0 })
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                apply_shell_patch(
+                                    &st_sw,
+                                    json!({ "primary_color": *hex_str }),
+                                    Some(window),
+                                    cx,
+                                );
+                            })
+                            .when(is_sel, |d| d.child(icon(IconKind::Check, 11.0, ink))),
+                    );
+                }
+
+                let hex_open = self.primary_hex_open;
+                let view_hex_btn = cx.entity().clone();
+                let view_hex_out = cx.entity().clone();
+                let view_hex_ok = cx.entity().clone();
+                let cur_hex_init = cur_pri_hex.clone();
+                let mut hex_wrap = div().relative().flex_shrink_0().child(
+                    div()
+                        .id("set-pri-hex-trigger")
+                        .h(px(26.0))
+                        .px(px(7.0))
+                        .rounded(px(7.0))
+                        .bg(if hex_open { pal.surface3 } else { pal.surface2 })
+                        .border_1()
+                        .border_color(if hex_open { pal.accent } else { pal.border })
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(t(lang, "Chọn màu tuỳ chỉnh", "Pick custom color"))
+                                .build(window, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let h_str = cur_hex_init.clone();
+                            view_hex_btn.update(cx, |this, cx| {
+                                let just_closed = this
+                                    .hex_closed_at
+                                    .is_some_and(|t0| t0.elapsed() < Duration::from_millis(180));
+                                this.hex_closed_at = None;
+                                if just_closed && !this.primary_hex_open {
+                                    return;
+                                }
+                                this.primary_hex_open = !this.primary_hex_open;
+                                this.picker_drag_sv = false;
+                                this.picker_drag_hue = false;
+                                if this.primary_hex_open {
+                                    let (hh, ss, vv) = crate::ui::theme::rgb_to_hsv(cur_pri_rgb);
+                                    this.picker_h = hh;
+                                    this.picker_s = ss;
+                                    this.picker_v = vv;
+                                    this.primary_hex_input
+                                        .update(cx, |inp, cx| inp.set_value(h_str, window, cx));
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .child(
+                            div()
+                                .size(px(11.0))
+                                .rounded(px(3.0))
+                                .bg(hex(cur_pri_rgb))
+                                .border_1()
+                                .border_color(pal.border_strong),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text2)
+                                .child(cur_pri_hex),
+                        ),
+                );
+                if hex_open {
+                    let sq_w = 216.0f32;
+                    let sq_h = 144.0f32;
+                    let hue_h = 14.0f32;
+                    let pure_hue_rgb = crate::ui::theme::hsv_to_rgb(self.picker_h, 1.0, 1.0);
+                    let picked_rgb =
+                        crate::ui::theme::hsv_to_rgb(self.picker_h, self.picker_s, self.picker_v);
+                    let picked_ink = crate::ui::theme::contrast_ink_for_rgb(picked_rgb);
+                    let ret_x = (self.picker_s * sq_w - 6.5).clamp(-4.0, sq_w - 9.0);
+                    let ret_y = ((1.0 - self.picker_v) * sq_h - 6.5).clamp(-4.0, sq_h - 9.0);
+                    let hue_x = ((self.picker_h / 360.0) * sq_w - 7.0).clamp(0.0, sq_w - 14.0);
+
+                    let sv_bounds_cap = self.sv_bounds.clone();
+                    let hue_bounds_cap = self.hue_bounds.clone();
+                    let view_sv_down = cx.entity().clone();
+                    let view_hue_down = cx.entity().clone();
+                    let view_pop_move = cx.entity().clone();
+                    let view_pop_up = cx.entity().clone();
+                    let view_pop_up_out = cx.entity().clone();
+
+                    let sv_square = div()
+                        .id("set-pri-sv-square")
+                        .relative()
+                        .w(px(sq_w))
+                        .h(px(sq_h))
+                        .rounded(px(8.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .cursor(gpui::CursorStyle::Crosshair)
+                        .bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(hex(0xffffff), 0.0),
+                            linear_color_stop(hex(pure_hue_rgb), 1.0),
+                        ))
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            view_sv_down.update(cx, |this, cx| {
+                                this.picker_drag_sv = true;
+                                this.picker_drag_hue = false;
+                                this.update_sv_from_pos(pos, false, window, cx);
+                            });
+                        })
+                        // Phủ đen dọc từ trong suốt -> đen tạo không gian HSV 2D chuẩn
+                        .child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .bg(linear_gradient(
+                                    180.0,
+                                    linear_color_stop(hexa(0x000000, 0.0), 0.0),
+                                    linear_color_stop(hex(0x000000), 1.0),
+                                )),
+                        )
+                        // Ghi nhận chính xác toạ độ khung 2D để chọn/kéo đúng pixel
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    sv_bounds_cap.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(sq_w))
+                            .h(px(sq_h)),
+                        )
+                        // Tâm tròn chỉ màu đang chọn
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(ret_x))
+                                .top(px(ret_y))
+                                .size(px(13.0))
+                                .rounded_full()
+                                .bg(hex(picked_rgb))
+                                .border_2()
+                                .border_color(hex(0xffffff))
+                                .shadow_md(),
+                        );
+
+                    let hue_seg = |a: u32, b: u32| {
+                        div().flex_1().h_full().bg(linear_gradient(
+                            90.0,
+                            linear_color_stop(hex(a), 0.0),
+                            linear_color_stop(hex(b), 1.0),
+                        ))
+                    };
+                    let hue_bar = div()
+                        .id("set-pri-hue-bar")
+                        .relative()
+                        .w(px(sq_w))
+                        .h(px(hue_h))
+                        .rounded_full()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let pos = ev.position;
+                            view_hue_down.update(cx, |this, cx| {
+                                this.picker_drag_hue = true;
+                                this.picker_drag_sv = false;
+                                this.update_hue_from_pos(pos, false, window, cx);
+                            });
+                        })
+                        .child(hue_seg(0xff0000, 0xffff00))
+                        .child(hue_seg(0xffff00, 0x00ff00))
+                        .child(hue_seg(0x00ff00, 0x00ffff))
+                        .child(hue_seg(0x00ffff, 0x0000ff))
+                        .child(hue_seg(0x0000ff, 0xff00ff))
+                        .child(hue_seg(0xff00ff, 0xff0000))
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    hue_bounds_cap.set(bounds);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(sq_w))
+                            .h(px(hue_h)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left(px(hue_x))
+                                .top(px(-0.5))
+                                .size(px(14.0))
+                                .rounded_full()
+                                .bg(hex(pure_hue_rgb))
+                                .border_2()
+                                .border_color(hex(0xffffff))
+                                .shadow_sm(),
+                        );
+
+                    let pop = div()
+                        .id("set-pri-hex-popover")
+                        .absolute()
+                        .top(px(30.0))
+                        .right(px(0.0))
+                        .w(px(236.0))
+                        .p(px(10.0))
+                        .rounded(px(12.0))
+                        .bg(pal.glass)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .shadow_lg()
+                        .occlude()
+                        .flex()
+                        .flex_col()
+                        .gap(px(9.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
+                            let pos = ev.position;
+                            view_pop_move.update(cx, |this, cx| {
+                                if this.picker_drag_sv {
+                                    this.update_sv_from_pos(pos, false, window, cx);
+                                } else if this.picker_drag_hue {
+                                    this.update_hue_from_pos(pos, false, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                            view_pop_up.update(cx, |this, cx| {
+                                if this.picker_drag_sv || this.picker_drag_hue {
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    this.apply_picker_hsv_live(true, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                            view_pop_up_out.update(cx, |this, cx| {
+                                if this.picker_drag_sv || this.picker_drag_hue {
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    this.apply_picker_hsv_live(true, window, cx);
+                                }
+                            });
+                        })
+                        .on_mouse_down_out(move |_, window, cx| {
+                            view_hex_out.update(cx, |this, cx| {
+                                if this.primary_hex_open {
+                                    let was_drag = this.picker_drag_sv || this.picker_drag_hue;
+                                    this.picker_drag_sv = false;
+                                    this.picker_drag_hue = false;
+                                    if was_drag {
+                                        this.apply_picker_hsv_live(true, window, cx);
+                                    }
+                                    this.primary_hex_open = false;
+                                    this.hex_closed_at = Some(std::time::Instant::now());
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .child(sv_square)
+                        .child(hue_bar)
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .w(px(28.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.5))
+                                        .bg(hex(picked_rgb))
+                                        .border_1()
+                                        .border_color(pal.border_strong)
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(picked_ink)
+                                        .child("Aa"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(Input::new(&self.primary_hex_input).small()),
+                                )
+                                .child(
+                                    div()
+                                        .id("set-pri-hex-apply")
+                                        .px(px(9.0))
+                                        .h(px(26.0))
+                                        .rounded(px(6.5))
+                                        .bg(pal.accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.accent_ink)
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            view_hex_ok.update(cx, |this, cx| {
+                                                this.commit_primary_hex(window, cx);
+                                            });
+                                        })
+                                        .child(t(lang, "Xong", "Done")),
+                                ),
+                        );
+                    hex_wrap = hex_wrap.child(gpui::deferred(pop).with_priority(74));
+                }
+
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .px(px(12.0))
+                    .py(px(5.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .rounded(px(7.5))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Star, 14.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Màu chủ đạo", "Primary color")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(282.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(swatches)
+                            .child(hex_wrap),
+                    )
+            })
+            // 6. Ẩn danh sách chat: 2 chế độ trên 1 dòng + nút Chi tiết mở popup cấu hình riêng
+            .child({
+                let cur_mode = cfg.sidebar_reveal_mode.as_str();
+                let st_sb_click = self.store.clone();
+                let st_sb_hover = self.store.clone();
+                let view_open_cfg = cx.entity().clone();
+                let pill_bg = if pal.is_dark {
+                    hexa(0x080c14, 0.55)
+                } else {
+                    pal.surface2
+                };
+                div()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .px(px(12.0))
+                    .py(px(5.5))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .size(px(26.0))
+                                    .rounded(px(7.5))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::ChevronLeft, 14.0, pal.accent_fg)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Ẩn danh sách chat", "Sidebar collapse")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(282.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p(px(3.0))
+                                    .rounded(px(9.0))
+                                    .bg(pill_bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(seg_btn(
+                                        "set-sb-click",
+                                        None,
+                                        t(lang, "Bấm", "Click"),
+                                        cur_mode != "hover",
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_sb_click,
+                                                json!({ "sidebar_reveal_mode": "click" }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .child(seg_btn(
+                                        "set-sb-hover",
+                                        None,
+                                        t(lang, "Rê mép", "Hover"),
+                                        cur_mode == "hover",
+                                        pal,
+                                        move |window, cx| {
+                                            apply_shell_patch(
+                                                &st_sb_hover,
+                                                json!({ "sidebar_reveal_mode": "hover" }),
+                                                Some(window),
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("set-sb-detail-btn")
+                                    .h(px(32.0))
+                                    .px(px(9.0))
+                                    .rounded(px(8.5))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .flex_shrink_0()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text2)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3).text_color(pal.text))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(t(
+                                            lang,
+                                            "Tuỳ chỉnh giọt nước & bubble thông báo",
+                                            "Configure droplet & floating bubbles",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        view_open_cfg.update(cx, |this, cx| {
+                                            this.sidebar_config_open = true;
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::Settings, 13.0, pal.accent_fg))
+                                    .child(t(lang, "Chi tiết", "Details")),
+                            ),
+                    )
+            });
 
         let messaging_group = div()
             .w_full()
@@ -1539,7 +3201,7 @@ impl SettingsModalView {
         div()
             .flex()
             .flex_col()
-            .gap(px(6.0))
+            .gap(px(4.5))
             .child(section_title(
                 t(lang, "Giao diện & hiển thị", "Appearance & display"),
                 pal,
@@ -1547,7 +3209,7 @@ impl SettingsModalView {
             .child(appearance_group)
             .child(
                 div()
-                    .mt(px(4.0))
+                    .mt(px(2.0))
                     .child(section_title(
                         t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
                         pal,
@@ -1556,7 +3218,7 @@ impl SettingsModalView {
             .child(messaging_group)
             .child(
                 div()
-                    .mt(px(4.0))
+                    .mt(px(2.0))
                     .child(section_title(
                         t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
                         pal,
@@ -1578,7 +3240,7 @@ impl SettingsModalView {
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(10.0))
+                    .py(px(7.5))
                     .rounded(px(11.0))
                     .bg(pal.surface2)
                     .border_1()
@@ -1625,9 +3287,9 @@ impl SettingsModalView {
                                     .px(px(9.0))
                                     .py(px(5.0))
                                     .rounded(px(7.0))
-                                    .bg(hexa(0x0b7cff, if pal.is_dark { 0.14 } else { 0.08 }))
+                                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.14 } else { 0.08 }))
                                     .border_1()
-                                    .border_color(hexa(0x0b7cff, 0.24))
+                                    .border_color(hexa(pal.accent_rgb, 0.24))
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
@@ -1635,7 +3297,7 @@ impl SettingsModalView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.accent_fg)
                                     .cursor_pointer()
-                                    .hover(move |s| s.bg(hexa(0x0b7cff, if pal.is_dark { 0.22 } else { 0.14 })))
+                                    .hover(move |s| s.bg(hexa(pal.accent_rgb, if pal.is_dark { 0.22 } else { 0.14 })))
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
                                         let st = st_pick.clone();
@@ -1897,9 +3559,9 @@ impl SettingsModalView {
                     .px(px(12.0))
                     .py(px(9.0))
                     .rounded(px(10.0))
-                    .bg(hexa(0x0b7cff, if pal.is_dark { 0.07 } else { 0.06 }))
+                    .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.07 } else { 0.06 }))
                     .border_1()
-                    .border_color(hexa(0x3f9bff, 0.20))
+                    .border_color(hexa(pal.accent_rgb, 0.20))
                     .flex()
                     .items_start()
                     .gap(px(8.0))
@@ -2062,7 +3724,7 @@ impl SettingsModalView {
             });
 
             let (row_bg, row_border) = if is_playing {
-                (pal.accent_soft, hexa(0x3f9bff, 0.45))
+                (pal.accent_soft, hexa(pal.accent_rgb, 0.45))
             } else if is_selected {
                 (
                     hexa(0x22c55e, if pal.is_dark { 0.08 } else { 0.06 }),
@@ -2241,7 +3903,7 @@ impl SettingsModalView {
                             .bg(if sub == 0 { pal.accent_soft } else { pal.surface })
                             .border_1()
                             .border_color(if sub == 0 {
-                                hexa(0x3f9bff, 0.45)
+                                hexa(pal.accent_rgb, 0.45)
                             } else {
                                 pal.border
                             })
@@ -2273,7 +3935,7 @@ impl SettingsModalView {
                             .child(pill_badge(
                                 ring_count.to_string(),
                                 if sub == 0 {
-                                    hexa(0x0b7cff, 0.22)
+                                    hexa(pal.accent_rgb, 0.22)
                                 } else {
                                     pal.surface3
                                 },
@@ -2290,7 +3952,7 @@ impl SettingsModalView {
                             .bg(if sub == 1 { pal.accent_soft } else { pal.surface })
                             .border_1()
                             .border_color(if sub == 1 {
-                                hexa(0x3f9bff, 0.45)
+                                hexa(pal.accent_rgb, 0.45)
                             } else {
                                 pal.border
                             })
@@ -2322,7 +3984,7 @@ impl SettingsModalView {
                             .child(pill_badge(
                                 noti_count.to_string(),
                                 if sub == 1 {
-                                    hexa(0x0b7cff, 0.22)
+                                    hexa(pal.accent_rgb, 0.22)
                                 } else {
                                     pal.surface3
                                 },
@@ -2410,7 +4072,7 @@ impl SettingsModalView {
                             .rounded(px(11.0))
                             .bg(pal.accent_soft)
                             .border_1()
-                            .border_color(hexa(0x3f9bff, 0.55))
+                            .border_color(hexa(pal.accent_rgb, 0.55))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -2848,7 +4510,7 @@ impl SettingsModalView {
                 .rounded(px(9.0))
                 .bg(pal.accent_soft)
                 .border_1()
-                .border_color(hexa(0x3f9bff, 0.30))
+                .border_color(hexa(pal.accent_rgb, 0.30))
                 .text_size(px(12.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pal.accent_fg)
@@ -2990,7 +4652,7 @@ impl SettingsModalView {
             .bg(pal.surface)
             .border_1()
             .border_color(if has_notice || latest_is_newer {
-                hexa(0x3f9bff, if pal.is_dark { 0.42 } else { 0.36 })
+                hexa(pal.accent_rgb, if pal.is_dark { 0.42 } else { 0.36 })
             } else {
                 pal.border
             })
@@ -3150,7 +4812,7 @@ impl SettingsModalView {
                         .rounded(px(7.0))
                         .bg(pal.accent_soft)
                         .border_1()
-                        .border_color(hexa(0x3f9bff, 0.28))
+                        .border_color(hexa(pal.accent_rgb, 0.28))
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.accent_fg)
@@ -3507,7 +5169,7 @@ impl SettingsModalView {
                             })
                             .border_1()
                             .border_color(if self.release_diff_only {
-                                hexa(0x3f9bff, 0.35)
+                                hexa(pal.accent_rgb, 0.35)
                             } else {
                                 pal.border
                             })
@@ -3543,7 +5205,7 @@ impl SettingsModalView {
                             })
                             .border_1()
                             .border_color(if !self.release_diff_only {
-                                hexa(0x3f9bff, 0.35)
+                                hexa(pal.accent_rgb, 0.35)
                             } else {
                                 pal.border
                             })
@@ -3670,7 +5332,7 @@ impl SettingsModalView {
                             .bg(if all_sel { pal.accent_soft } else { pal.surface2 })
                             .border_1()
                             .border_color(if all_sel {
-                                hexa(0x3f9bff, 0.35)
+                                hexa(pal.accent_rgb, 0.35)
                             } else {
                                 pal.border
                             })
@@ -3701,7 +5363,7 @@ impl SettingsModalView {
                                 .bg(if sel { pal.accent_soft } else { pal.surface2 })
                                 .border_1()
                                 .border_color(if sel {
-                                    hexa(0x3f9bff, 0.35)
+                                    hexa(pal.accent_rgb, 0.35)
                                 } else {
                                     pal.border
                                 })
@@ -3741,7 +5403,7 @@ impl SettingsModalView {
                 let card_border = if is_newer {
                     hexa(0x22c55e, 0.38)
                 } else if is_current {
-                    hexa(0x3f9bff, 0.35)
+                    hexa(pal.accent_rgb, 0.35)
                 } else {
                     pal.border
                 };
@@ -4041,7 +5703,7 @@ impl Render for SettingsModalView {
                         pal.surface
                     },
                     if pal.is_dark {
-                        hexa(0x7cb9ff, 0.24)
+                        hexa(pal.accent_rgb, 0.28)
                     } else {
                         pal.border_strong
                     },
@@ -4121,6 +5783,7 @@ impl Render for SettingsModalView {
         }
 
         let card = div()
+            .relative()
             .w(px(580.0))
             .h(px(modal_h))
             .max_h(px(780.0))
@@ -4141,19 +5804,81 @@ impl Render for SettingsModalView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .px(px(16.0))
-                    .pt(px(8.0))
-                    .pb(px(14.0))
+                    .pt(px(6.0))
+                    .pb(px(10.0))
                     .child(body),
-            );
+            )
+            .when(self.sidebar_config_open, |el| {
+                el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))
+            });
 
-        modal_backdrop(
+        let backdrop = modal_backdrop(
             "settings-modal-backdrop",
             pal,
             move |_, cx| {
                 view_close.update(cx, |this, cx| this.close(cx));
             },
             card,
-        )
+        );
+
+        if self.primary_hex_open && (self.picker_drag_sv || self.picker_drag_hue) {
+            let view_dm = cx.entity().clone();
+            let view_du = cx.entity().clone();
+            let view_do = cx.entity().clone();
+            let capture = div()
+                .id("set-pri-drag-capture")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .cursor(gpui::CursorStyle::Crosshair)
+                .on_mouse_move(move |ev: &gpui::MouseMoveEvent, window, cx| {
+                    cx.stop_propagation();
+                    let pos = ev.position;
+                    let left_down = ev.pressed_button == Some(MouseButton::Left);
+                    view_dm.update(cx, |this, cx| {
+                        if !left_down {
+                            if this.picker_drag_sv || this.picker_drag_hue {
+                                this.picker_drag_sv = false;
+                                this.picker_drag_hue = false;
+                                this.apply_picker_hsv_live(true, window, cx);
+                            }
+                            return;
+                        }
+                        if this.picker_drag_sv {
+                            this.update_sv_from_pos(pos, false, window, cx);
+                        } else if this.picker_drag_hue {
+                            this.update_hue_from_pos(pos, false, window, cx);
+                        }
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    view_du.update(cx, |this, cx| {
+                        if this.picker_drag_sv || this.picker_drag_hue {
+                            this.picker_drag_sv = false;
+                            this.picker_drag_hue = false;
+                            this.apply_picker_hsv_live(true, window, cx);
+                        }
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+                    view_do.update(cx, |this, cx| {
+                        if this.picker_drag_sv || this.picker_drag_hue {
+                            this.picker_drag_sv = false;
+                            this.picker_drag_hue = false;
+                            this.apply_picker_hsv_live(true, window, cx);
+                        }
+                    });
+                });
+            div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(gpui::deferred(capture).with_priority(80))
+                .into_any_element()
+        } else {
+            backdrop
+        }
     }
 }
 
@@ -4174,7 +5899,7 @@ fn sync_step_chip(label: &'static str, done: bool, active: bool, pal: Palette) -
             hexa(0x22c55e, 0.35),
         )
     } else if active {
-        (pal.accent_soft, pal.accent_fg, hexa(0x0b7cff, 0.35))
+        (pal.accent_soft, pal.accent_fg, hexa(pal.accent_rgb, 0.35))
     } else {
         (pal.surface2, pal.muted, pal.border)
     };

@@ -404,14 +404,16 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
-        let (initial_theme, initial_font) = {
+        let (initial_theme, initial_font, initial_primary) = {
             let s = store.read(cx);
             (
                 s.shell_settings.theme.clone(),
                 s.shell_settings.font_family.clone(),
+                s.shell_settings.primary_color.clone(),
             )
         };
         ui::theme::set_ui_font_pref(&initial_font);
+        ui::theme::set_primary_color(&initial_primary);
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
 
         // Thanh menu bản địa & phím tắt tiêu chuẩn trên macOS (`Cmd+Q`, `Cmd+,`, `Cmd+W`).

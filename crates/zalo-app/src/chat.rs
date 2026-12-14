@@ -2216,6 +2216,86 @@ impl AppCore {
             .filter_messages_global(mode, own_uid, own_name, limit)
     }
 
+    /// Gửi danh thiếp (`msgType = 6`, `msgInfo = {contactUid, qrCodeUrl}`) của một người bạn vào hội thoại.
+    /// Lấy `qrCodeUrl` qua `POST /api/friend/mget-qr`, rồi gửi bằng `/api/message/forward`
+    /// (1-1) hoặc `/api/group/forward` (nhóm). Chỉ đính kèm `phone` khi người dùng chủ động bật tuỳ
+    /// chọn gửi kèm SĐT (và SĐT đó là thông tin Zalo đã hiển thị cho người gửi).
+    pub async fn send_contact_card(
+        &self,
+        thread_id: &str,
+        contact_uid: &str,
+        phone: Option<&str>,
+    ) -> Result<Value, String> {
+        let thread_id = thread_id.trim();
+        let contact_uid = contact_uid.trim();
+        if thread_id.is_empty() || contact_uid.is_empty() {
+            return Err("thiếu hội thoại nhận hoặc người cần gửi danh thiếp".to_string());
+        }
+        let parts = self.session_parts()?;
+        let mut ctx: Context = parts.ctx;
+        ctx.api_type = PC_API_TYPE;
+        ctx.api_version = PC_API_VERSION;
+        let imei = ctx.imei.clone().unwrap_or_default();
+
+        let friend_host = zalo_core::api::resolve_host(&self.service_map_value(), &["friend"])
+            .unwrap_or_else(|| "https://tt-friend-wpa.chat.zalo.me".to_string());
+        let qr_resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &friend_host,
+            "/api/friend/mget-qr",
+            &json!({ "fids": [contact_uid] }),
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&qr_resp, "Lấy mã QR danh thiếp")?;
+        let qr_url = extract_card_qr_url(&qr_resp, contact_uid)
+            .ok_or_else(|| "Không lấy được mã QR của người này".to_string())?;
+
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
+            .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
+        let msg_info = build_contact_card_msg_info(contact_uid, &qr_url, phone);
+        let client_id = now_millis();
+        let (path, payload) = if self.is_group(thread_id) {
+            (
+                "/api/group/forward",
+                json!({
+                    "grid": thread_id,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "visibility": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        } else {
+            (
+                "/api/message/forward",
+                json!({
+                    "toId": thread_id,
+                    "imei": imei,
+                    "clientId": client_id,
+                    "ttl": 0,
+                    "msgType": 6,
+                    "msgInfo": msg_info,
+                }),
+            )
+        };
+        let resp = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            path,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Gửi danh thiếp")?;
+        Ok(resp)
+    }
+
     /// Chuyển tiếp tin nhắn & Lưu vào Cloud của tôi:
     /// - Text / Sticker / Link đa đích: `POST /api/message/mforward` (12440) / `/api/group/mforward` (12442)
     /// - Ảnh / Video / Tệp / GIF / Voice (hoặc chuyển tiếp đơn): `POST /api/message/forward` (11199) /
@@ -3010,6 +3090,21 @@ impl AppCore {
     ) -> Result<usize, String> {
         self.db
             .set_message_trashed(thread_id, msg_id, cli_msg_id, ts, trashed)
+    }
+
+    pub fn permanently_delete_trashed_message(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        ts: i64,
+    ) -> Result<usize, String> {
+        self.db
+            .permanently_delete_trashed_message(thread_id, msg_id, cli_msg_id, ts)
+    }
+
+    pub fn clear_all_trashed_messages(&self) -> Result<usize, String> {
+        self.db.clear_all_trashed_messages()
     }
 
     pub fn hidden_or_trashed_messages(&self, limit: usize) -> Vec<Value> {
@@ -5936,6 +6031,12 @@ impl AppCore {
                 f.get("sdob").and_then(Value::as_str).unwrap_or(""),
                 f.get("dob").and_then(Value::as_i64),
             );
+            let phone = f
+                .get("phoneNumber")
+                .or_else(|| f.get("phone"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
             user_ops.push(FriendDbEntry {
                 uid: uid.clone(),
                 name: name.clone(),
@@ -5952,6 +6053,7 @@ impl AppCore {
                 "online": online,
                 "gender": f.get("gender").and_then(Value::as_i64).unwrap_or(0),
                 "sdob": sdob,
+                "phone": phone,
             }));
         }
         if !user_ops.is_empty() {
@@ -8098,7 +8200,56 @@ pub(crate) fn object_content_text(o: &serde_json::Map<String, Value>, msg_type: 
     found.unwrap_or_else(|| media_label(msg_type).to_string())
 }
 
+/// Chuẩn hoá số điện thoại đính kèm danh thiếp (tối đa 32 ký tự, chỉ cho phép số và ký tự định dạng SĐT).
+fn sanitize_contact_card_phone(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_control()
+            || !(c.is_ascii_digit() || matches!(c, '+' | '-' | ' ' | '(' | ')' | '.'))
+    }) {
+        return None;
+    }
+    if !trimmed.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Dựng chuỗi JSON `msgInfo` gửi danh thiếp (`msgType = 6`), tuỳ chọn đính kèm `phone`.
+fn build_contact_card_msg_info(contact_uid: &str, qr_url: &str, phone: Option<&str>) -> String {
+    let mut obj = serde_json::Map::new();
+    obj.insert("contactUid".into(), json!(contact_uid));
+    obj.insert("qrCodeUrl".into(), json!(qr_url));
+    if let Some(p) = phone.and_then(sanitize_contact_card_phone) {
+        obj.insert("phone".into(), json!(p));
+    }
+    Value::Object(obj).to_string()
+}
+
 /// Kiểm tra `error_code` từ phản hồi API (khác 0 → trả lỗi rõ ràng kèm thông điệp).
+/// Rút `qrCodeUrl` của `uid` từ phản hồi `mget-qr` (máy chủ có thể bọc trong `data`, kể cả dạng chuỗi JSON).
+fn extract_card_qr_url(resp: &Value, uid: &str) -> Option<String> {
+    fn pick(v: &Value, uid: &str) -> Option<String> {
+        v.get(uid)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+    }
+    if let Some(u) = pick(resp, uid) {
+        return Some(u);
+    }
+    let data = resp.get("data")?;
+    if let Some(u) = pick(data, uid) {
+        return Some(u);
+    }
+    let parsed: Value = serde_json::from_str(data.as_str()?).ok()?;
+    pick(&parsed, uid).or_else(|| parsed.get("data").and_then(|d| pick(d, uid)))
+}
+
 fn check_zalo_ec(resp: &Value, op: &str) -> Result<(), String> {
     let ec = resp
         .get("error_code")
@@ -8183,14 +8334,27 @@ fn build_forward_payload(msg_type: &str, message: &Value) -> (&'static str, i64,
         "share.file" | "1" if !sfield(&["href", "url"]).is_empty() && kind == "share.file" => {
             let title = sfield(&["title", "fileName"]);
             let ext = title.rsplit('.').next().unwrap_or("").to_string();
-            let info = json!({
+            let f_type = pnum("fType").max(1);
+            let mut info = json!({
                 "url": clean_url(&sfield(&["href", "url"])),
                 "fileName": title,
                 "extension": if pstr("fileExt").is_empty() { ext } else { pstr("fileExt") },
                 "checksum": pstr("checksum"),
-                "size": pnum("fileSize").max(pnum("size")),
-                "fType": 1,
+                "size": pnum("fileSize").max(pnum("size")).max(pnum("totalSize")),
+                "fType": f_type,
             });
+            let fdata = match params.get("fdata").or_else(|| message.get("fdata")) {
+                Some(Value::String(s)) => s.trim().to_string(),
+                Some(v @ Value::Object(_)) => v.to_string(),
+                _ => String::new(),
+            };
+            if !fdata.is_empty() {
+                info["fdata"] = json!(fdata);
+            }
+            let file_count = pnum("fileCount");
+            if file_count > 0 {
+                info["fileCount"] = json!(file_count);
+            }
             ("1", 1, info)
         }
         "chat.video.msg" | "5" => {
@@ -12740,5 +12904,72 @@ mod live_debug_tests {
         let parsed = parse_muted_ids(&v, now_sec);
         println!("[get_mute] raw={v}");
         println!("[get_mute] parsed_active_count={} ids={parsed:?}", parsed.len());
+    }
+}
+
+#[cfg(test)]
+mod send_card_tests {
+    use super::{build_contact_card_msg_info, extract_card_qr_url};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn extracts_card_qr_url_from_every_known_response_shape() {
+        let url = "https://zalo.me/g/abc";
+        assert_eq!(
+            extract_card_qr_url(&json!({ "123": url }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": { "123": url } }), "123").as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            extract_card_qr_url(&json!({ "data": "{\"123\":\"https://zalo.me/g/abc\"}" }), "123")
+                .as_deref(),
+            Some(url)
+        );
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "123": "  " } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({ "data": { "999": url } }), "123"), None);
+        assert_eq!(extract_card_qr_url(&json!({}), "123"), None);
+    }
+
+    #[test]
+    fn builds_contact_card_msg_info_with_optional_phone() {
+        let no_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", None)).unwrap();
+        assert_eq!(no_phone["contactUid"], "u1");
+        assert_eq!(no_phone["qrCodeUrl"], "https://qr");
+        assert!(no_phone.get("phone").is_none());
+
+        let blank_phone: Value =
+            serde_json::from_str(&build_contact_card_msg_info("u1", "https://qr", Some("   ")))
+                .unwrap();
+        assert!(blank_phone.get("phone").is_none());
+
+        let with_phone: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(" +84368983631 "),
+        ))
+        .unwrap();
+        assert_eq!(with_phone["phone"], "+84368983631");
+
+        // Từ chối chuỗi chứa ký tự điều khiển hoặc quá dài (>32 ký tự).
+        let bad_ctrl: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some("0909\n123456"),
+        ))
+        .unwrap();
+        assert!(bad_ctrl.get("phone").is_none());
+
+        let too_long = "0".repeat(40);
+        let bad_len: Value = serde_json::from_str(&build_contact_card_msg_info(
+            "u1",
+            "https://qr",
+            Some(&too_long),
+        ))
+        .unwrap();
+        assert!(bad_len.get("phone").is_none());
     }
 }

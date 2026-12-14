@@ -1918,6 +1918,102 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
                 });
+                // Khi Sidebar đang thu gọn (cả desktop thu gọn lẫn màn hẹp): búng bubble tin mới cạnh giọt nước.
+                let start_timer = store.update(cx, |s, cx| {
+                    let effective_collapsed = s.compact_layout || s.desktop_sidebar_collapsed;
+                    if !effective_collapsed || s.collapsed_drawer_open {
+                        return None;
+                    }
+                    let th = s.threads.iter().find(|t| t.id == tid);
+                    if th.is_some_and(|t| t.hidden || t.muted) {
+                        return None;
+                    }
+                    let name = th
+                        .map(|t| t.name.clone())
+                        .filter(|n| !n.trim().is_empty())
+                        .unwrap_or_else(|| m.sender.clone());
+                    let avatar = th.map(|t| t.avatar.clone()).unwrap_or_default();
+                    let prev = api::preview_text(&m);
+                    let ttl = s.shell_settings.sidebar_bubble_ttl_ms;
+                    s.push_or_promote_peek_bubble(tid.clone(), name, avatar, prev, ttl);
+                    cx.notify();
+                    if s.peek_timer_running {
+                        None
+                    } else {
+                        s.peek_timer_running = true;
+                        Some((s.session_gen, ttl))
+                    }
+                });
+                if let Some((sess_gen, ttl_ms)) = start_timer {
+                    let store_exp = store.clone();
+                    cx.spawn(async move |cx: &mut AsyncApp| {
+                        let wait = Duration::from_millis(ttl_ms.clamp(1500, 15000) as u64 + 60);
+                        cx.background_executor().timer(wait).await;
+                        loop {
+                            let next_wait = cx.update(|cx| {
+                                store_exp.update(cx, |s, cx| {
+                                    if !s.logged_in
+                                        || s.session_gen != sess_gen
+                                        || s.collapsed_peek_bubbles.is_empty()
+                                    {
+                                        s.peek_timer_running = false;
+                                        return None;
+                                    }
+                                    if s.peek_hover_paused {
+                                        return Some(Duration::from_millis(500));
+                                    }
+                                    let now = Instant::now();
+                                    let exiting_items = s.mark_due_peek_bubbles_exiting(now);
+                                    if !exiting_items.is_empty() {
+                                        cx.notify();
+                                        cx.spawn(async move |weak, cx| {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(305))
+                                                .await;
+                                            let _ = weak.update(cx, |s, cx| {
+                                                let mut removed = false;
+                                                for (tid, exp_gen) in &exiting_items {
+                                                    if s.dismiss_exiting_peek_bubble(
+                                                        tid, *exp_gen, true,
+                                                    ) {
+                                                        removed = true;
+                                                    }
+                                                }
+                                                if removed {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        })
+                                        .detach();
+                                    }
+                                    let next = s
+                                        .collapsed_peek_bubbles
+                                        .iter()
+                                        .filter(|b| !b.exiting)
+                                        .map(|b| b.expires_at.saturating_duration_since(now))
+                                        .min()
+                                        .map(|d| d.max(Duration::from_millis(120)));
+                                    if next.is_none() {
+                                        if s.collapsed_peek_bubbles.is_empty() {
+                                            s.peek_timer_running = false;
+                                            None
+                                        } else {
+                                            // Còn bubble đang chạy 305ms Join -> chờ ngắn rồi kết thúc gọn
+                                            Some(Duration::from_millis(340))
+                                        }
+                                    } else {
+                                        next
+                                    }
+                                })
+                            });
+                            match next_wait {
+                                Some(d) => cx.background_executor().timer(d).await,
+                                None => break,
+                            }
+                        }
+                    })
+                    .detach();
+                }
             }
 
             // Khi có tin nhắn hệ thống/sự kiện nhóm (vd đổi tên nhóm, đổi ảnh nhóm, bật/tắt khoá gửi tin nhắn),

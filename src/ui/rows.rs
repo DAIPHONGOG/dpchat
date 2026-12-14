@@ -981,6 +981,7 @@ mod tests {
                 title: caption.into(),
                 size: 0,
                 detail: caption.into(),
+                ..Default::default()
             }),
             ..Default::default()
         }
@@ -1089,6 +1090,7 @@ mod tests {
                 title: String::new(),
                 size: 0,
                 detail: String::new(),
+                ..Default::default()
             }),
             ..Default::default()
         };

@@ -145,6 +145,26 @@ pub struct ShellSettings {
     pub account_display_seen: bool,
     /// Ghi nhớ trạng thái thanh định dạng `Aa` và kiểu chữ mặc định khi khởi động lại app.
     pub composer_fmt: ComposerFmtPrefs,
+    /// Màu chủ đạo toàn ứng dụng (`"#0b7cff"` mặc định; chuỗi hex `#rrggbb`).
+    pub primary_color: String,
+    /// Chế độ mở lại thanh danh sách khi đang thu gọn: `"click"` | `"hover"`.
+    pub sidebar_reveal_mode: String,
+    /// Chiều rộng giọt nước thu gọn sidebar (px, mặc định 20).
+    pub sidebar_droplet_width: u16,
+    /// Chiều cao giọt nước thu gọn sidebar (px, mặc định 84).
+    pub sidebar_droplet_height: u16,
+    /// Độ bầu tròn của giọt nước (%, 30..=92, mặc định 35).
+    pub sidebar_droplet_fullness: u8,
+    /// Màu giọt nước khi có tin chưa đọc: `"red"` (Đỏ nổi bật) | `"primary"` (Theo Primary).
+    pub sidebar_droplet_color: String,
+    /// Thời gian tự thu gọn bubble tin nhắn mới (ms, mặc định 3000).
+    pub sidebar_bubble_ttl_ms: u32,
+    /// Hiển thị vạch đếm ngược thời gian phía dưới mỗi bubble tin mới (mặc định `false` = tắt).
+    pub sidebar_bubble_timer_bar: bool,
+    /// Tỉ lệ vị trí dọc của giọt nước khi người dùng kéo lên/xuống (`0.12..=0.88`, mặc định 0.46).
+    pub sidebar_droplet_y_ratio: f32,
+    /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
+    pub sidebar_collapsed: bool,
 }
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
@@ -200,6 +220,16 @@ impl Default for ShellSettings {
             allow_unencrypted_storage: false,
             account_display_seen: true,
             composer_fmt: ComposerFmtPrefs::default(),
+            primary_color: "#0b7cff".into(),
+            sidebar_reveal_mode: "click".into(),
+            sidebar_droplet_width: 20,
+            sidebar_droplet_height: 84,
+            sidebar_droplet_fullness: 35,
+            sidebar_droplet_color: "red".into(),
+            sidebar_bubble_ttl_ms: 3000,
+            sidebar_bubble_timer_bar: false,
+            sidebar_droplet_y_ratio: 0.46,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -236,7 +266,9 @@ impl ShellSettings {
                 | "hide_seen"
                 | "quick_reply_enabled"
                 | "allow_unencrypted_storage"
-                | "account_display_seen" => {
+                | "account_display_seen"
+                | "sidebar_collapsed"
+                | "sidebar_bubble_timer_bar" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -253,6 +285,8 @@ impl ShellSettings {
                         "hide_seen" => out.hide_seen = b,
                         "allow_unencrypted_storage" => out.allow_unencrypted_storage = b,
                         "account_display_seen" => out.account_display_seen = b,
+                        "sidebar_collapsed" => out.sidebar_collapsed = b,
+                        "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -281,6 +315,54 @@ impl ShellSettings {
                     if let Some(s) = v.as_str() {
                         if matches!(s, "system" | "inter" | "be_vietnam_pro") {
                             out.font_family = s.to_string();
+                        }
+                    }
+                }
+                "primary_color" => {
+                    if let Some(s) = v.as_str() {
+                        if let Some(rgb) = crate::ui::theme::parse_hex_rgb(s) {
+                            out.primary_color = format!("#{rgb:06x}");
+                        }
+                    }
+                }
+                "sidebar_reveal_mode" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "click" | "hover") {
+                            out.sidebar_reveal_mode = s.to_string();
+                        }
+                    }
+                }
+                "sidebar_droplet_width" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_width = n.clamp(16, 42) as u16;
+                    }
+                }
+                "sidebar_droplet_height" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_height = n.clamp(64, 156) as u16;
+                    }
+                }
+                "sidebar_droplet_fullness" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_droplet_fullness = n.clamp(30, 92) as u8;
+                    }
+                }
+                "sidebar_droplet_color" => {
+                    if let Some(s) = v.as_str() {
+                        if matches!(s, "red" | "primary") {
+                            out.sidebar_droplet_color = s.to_string();
+                        }
+                    }
+                }
+                "sidebar_bubble_ttl_ms" => {
+                    if let Some(n) = v.as_u64() {
+                        out.sidebar_bubble_ttl_ms = n.clamp(1500, 15000) as u32;
+                    }
+                }
+                "sidebar_droplet_y_ratio" => {
+                    if let Some(f) = v.as_f64() {
+                        if f.is_finite() {
+                            out.sidebar_droplet_y_ratio = (f as f32).clamp(0.12, 0.88);
                         }
                     }
                 }
@@ -452,24 +534,70 @@ pub fn save_window_state(dir: &Path, state: &WindowState) {
     }
 }
 
+impl ShellSettings {
+    /// Chuẩn hoá mọi trường sau khi nạp từ `shell-settings.json` (chống file chỉnh tay/hỏng biên).
+    pub fn sanitized(mut self) -> Self {
+        if !matches!(self.theme.as_str(), "dark" | "light" | "system") {
+            self.theme = "dark".to_string();
+        }
+        if !matches!(self.lang.as_str(), "vi" | "en") {
+            self.lang = "vi".to_string();
+        }
+        if !matches!(self.font_size.as_str(), "sm" | "md" | "lg") {
+            self.font_size = "md".to_string();
+        }
+        if !matches!(self.font_family.as_str(), "system" | "inter" | "be_vietnam_pro") {
+            self.font_family = "system".to_string();
+        }
+        if let Some(rgb) = crate::ui::theme::parse_hex_rgb(&self.primary_color) {
+            self.primary_color = format!("#{rgb:06x}");
+        } else {
+            self.primary_color = "#0b7cff".to_string();
+        }
+        if !matches!(self.sidebar_reveal_mode.as_str(), "click" | "hover") {
+            self.sidebar_reveal_mode = "click".to_string();
+        }
+        self.sidebar_droplet_width = self.sidebar_droplet_width.clamp(16, 42);
+        self.sidebar_droplet_height = self.sidebar_droplet_height.clamp(64, 156);
+        self.sidebar_droplet_fullness = self.sidebar_droplet_fullness.clamp(30, 92);
+        if !matches!(self.sidebar_droplet_color.as_str(), "red" | "primary") {
+            self.sidebar_droplet_color = "red".to_string();
+        }
+        self.sidebar_bubble_ttl_ms = self.sidebar_bubble_ttl_ms.clamp(1500, 15000);
+        if !self.sidebar_droplet_y_ratio.is_finite() {
+            self.sidebar_droplet_y_ratio = 0.46;
+        } else {
+            self.sidebar_droplet_y_ratio = self.sidebar_droplet_y_ratio.clamp(0.12, 0.88);
+        }
+        self.noti_sound = sanitize_file_name(&self.noti_sound);
+        self.ringtone = sanitize_file_name(&self.ringtone);
+        self
+    }
+}
+
 pub fn load_shell_settings(dir: &Path) -> ShellSettings {
     fs::read_to_string(shell_settings_path(dir))
         .ok()
         .and_then(|s| serde_json::from_str::<ShellSettings>(&s).ok())
+        .map(ShellSettings::sanitized)
         .unwrap_or_default()
 }
 
 // API cho UI/settings ở slice sau — chưa có call-site trong binary.
 #[allow(dead_code)]
 pub fn save_shell_settings(dir: &Path, settings: &ShellSettings) {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let path = shell_settings_path(dir);
-    let tmp = format!("{}.tmp", path.display());
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = format!("{}.{}.{}.tmp", path.display(), std::process::id(), seq);
     if fs::create_dir_all(dir).is_err() {
         return;
     }
     if let Ok(json) = serde_json::to_string_pretty(settings) {
         if fs::write(&tmp, json).is_ok() {
-            let _ = fs::rename(&tmp, &path);
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
         }
     }
 }
@@ -630,30 +758,62 @@ fn xml_escape_plist(raw: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-/// Áp patch JSON (`{"notifications": false, ...}`), persist; trả về settings
-/// sau merge.
+struct PersistSettingsJob {
+    settings: ShellSettings,
+    sync_ringtone: bool,
+    sync_autostart: bool,
+}
+
+fn persist_settings_tx() -> &'static std::sync::mpsc::Sender<PersistSettingsJob> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<PersistSettingsJob>> =
+        std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PersistSettingsJob>();
+        let _ = std::thread::Builder::new()
+            .name("zalux-settings-io".to_string())
+            .spawn(move || {
+                while let Ok(mut job) = rx.recv() {
+                    // Coalesce burst liên tiếp (vd bấm nút +/- liên tục) nhưng vẫn giữ mọi cờ sync
+                    while let Ok(next) = rx.try_recv() {
+                        job.sync_ringtone |= next.sync_ringtone;
+                        job.sync_autostart |= next.sync_autostart;
+                        job.settings = next.settings;
+                    }
+                    save_shell_settings(&shell_data_dir(), &job.settings);
+                    if job.sync_ringtone {
+                        crate::system::sound::sync_ringtone_setting(&job.settings.ringtone);
+                    }
+                    if job.sync_autostart {
+                        sync_autostart(job.settings.autostart);
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Áp patch JSON (`{"notifications": false, ...}`) nguyên tử trong RAM và đẩy việc ghi đĩa /
+/// đồng bộ autostart sang luồng nền tuần tự để không bao giờ chặn luồng UI chính.
 pub fn update_settings(patch: &serde_json::Value) -> ShellSettings {
-    let merged = {
-        let current = settings();
-        current.merged_with_patch(patch)
+    let merged = match settings_mutex().lock() {
+        Ok(mut guard) => {
+            let next = guard.merged_with_patch(patch);
+            *guard = next.clone();
+            next
+        }
+        Err(_) => ShellSettings::default().merged_with_patch(patch),
     };
-    save_shell_settings(&shell_data_dir(), &merged);
-    if let Ok(mut s) = settings_mutex().lock() {
-        *s = merged.clone();
-    }
-    // Nhạc chuông thay đổi → đồng bộ sang `za-setup.json`.
-    if patch.get("ringtone").is_some() {
-        crate::system::sound::sync_ringtone_setting(&merged.ringtone);
-    }
     if patch.get("sound").is_some() && !merged.sound {
         crate::system::sound::stop_ringtone_loop();
     }
     if patch.get("lang").is_some() {
         crate::system::tray::request_rebuild_menu();
     }
-    if patch.get("autostart").is_some() {
-        sync_autostart(merged.autostart);
-    }
+    let _ = persist_settings_tx().send(PersistSettingsJob {
+        settings: merged.clone(),
+        sync_ringtone: patch.get("ringtone").is_some(),
+        sync_autostart: patch.get("autostart").is_some(),
+    });
     merged
 }
 
@@ -925,11 +1085,30 @@ mod tests {
                 font_size: Some(18),
                 color: Some("db342e".into()),
             },
+            primary_color: "#eab308".into(),
+            sidebar_reveal_mode: "hover".into(),
+            sidebar_droplet_width: 20,
+            sidebar_droplet_height: 84,
+            sidebar_droplet_fullness: 35,
+            sidebar_droplet_color: "primary".into(),
+            sidebar_bubble_ttl_ms: 3000,
+            sidebar_bubble_timer_bar: false,
+            sidebar_droplet_y_ratio: 0.46,
+            sidebar_collapsed: true,
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 26);
+        assert_eq!(obj.len(), 36);
+        assert_eq!(v["sidebar_bubble_timer_bar"], false);
+        assert_eq!(v["primary_color"], "#eab308");
+        assert_eq!(v["sidebar_reveal_mode"], "hover");
+        assert_eq!(v["sidebar_droplet_width"], 20);
+        assert_eq!(v["sidebar_droplet_height"], 84);
+        assert_eq!(v["sidebar_droplet_fullness"], 35);
+        assert_eq!(v["sidebar_droplet_color"], "primary");
+        assert_eq!(v["sidebar_bubble_ttl_ms"], 3000);
+        assert_eq!(v["sidebar_collapsed"], true);
         assert_eq!(v["composer_fmt"]["open"], true);
         assert_eq!(v["composer_fmt"]["bold"], true);
         assert_eq!(v["composer_fmt"]["color"], "db342e");
@@ -1018,6 +1197,43 @@ mod tests {
         let dir = temp_dir("badtype");
         fs::write(shell_settings_path(&dir), r#"{"notifications": "on"}"#).unwrap();
         assert_eq!(load_shell_settings(&dir), ShellSettings::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_patch_and_sanitized_clamp_overflow_and_corrupted_values() {
+        let base = ShellSettings::default();
+        // Kiểm tra chống tràn narrow cast (`256 as u8 == 0`, `70000 as u16 == 4464`).
+        let patched = base.merged_with_patch(&serde_json::json!({
+            "sidebar_droplet_width": 70000,
+            "sidebar_droplet_height": 999999,
+            "sidebar_droplet_fullness": 256,
+            "sidebar_bubble_ttl_ms": 5_000_000_000u64,
+            "sidebar_droplet_y_ratio": 9.5,
+            "primary_color": "#+12345",
+        }));
+        assert_eq!(patched.sidebar_droplet_width, 42);
+        assert_eq!(patched.sidebar_droplet_height, 156);
+        assert_eq!(patched.sidebar_droplet_fullness, 92);
+        assert_eq!(patched.sidebar_bubble_ttl_ms, 15000);
+        assert!((patched.sidebar_droplet_y_ratio - 0.88).abs() < 1e-5);
+        assert_eq!(patched.primary_color, "#0b7cff");
+
+        // File JSON chỉnh tay có giá trị biên xấu -> load_shell_settings tự chuẩn hoá qua sanitized().
+        let dir = temp_dir("corrupt_bounds");
+        fs::write(
+            shell_settings_path(&dir),
+            r####"{"theme":"bad","sidebar_droplet_width":1,"sidebar_droplet_height":9999,"sidebar_droplet_fullness":200,"sidebar_bubble_ttl_ms":50,"sidebar_droplet_y_ratio":-5.0,"primary_color":"###0b7cff"}"####,
+        )
+        .unwrap();
+        let loaded = load_shell_settings(&dir);
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.sidebar_droplet_width, 16);
+        assert_eq!(loaded.sidebar_droplet_height, 156);
+        assert_eq!(loaded.sidebar_droplet_fullness, 92);
+        assert_eq!(loaded.sidebar_bubble_ttl_ms, 1500);
+        assert!((loaded.sidebar_droplet_y_ratio - 0.12).abs() < 1e-5);
+        assert_eq!(loaded.primary_color, "#0b7cff");
         let _ = fs::remove_dir_all(&dir);
     }
 }
