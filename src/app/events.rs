@@ -2112,7 +2112,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
         }
         "clear_unread" => {
             store.update(cx, |s, cx| {
-                let mut changed = false;
+                let mut changed = s.unread_mentions.remove(&tid);
                 for th in s.threads.iter_mut() {
                     if th.id == tid && th.unread > 0 {
                         th.unread = 0;
@@ -2566,9 +2566,21 @@ pub fn update_thread_from_message(
     let (found, is_latest) = store.update(cx, |s, cx| {
         let mut found = false;
         let mut is_latest = false;
+        let mut is_group_thread = false;
+        let my_uid = if !s.me.uid.is_empty() {
+            s.me.uid.clone()
+        } else {
+            s.my_uid.clone()
+        };
+        let my_name = if !s.me.name.trim().is_empty() {
+            s.me.name.trim().to_string()
+        } else {
+            s.account.trim().to_string()
+        };
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
+                is_group_thread = t.group;
                 if m.mine {
                     t.has_my_msg = true;
                 }
@@ -2596,6 +2608,13 @@ pub fn update_thread_from_message(
                     t.unread += 1;
                 }
             }
+        }
+        if active || (m.mine && is_latest) {
+            s.unread_mentions.remove(tid);
+        } else if !m.mine
+            && crate::app::store::message_mentions_me(m, &my_uid, &my_name, is_group_thread)
+        {
+            s.unread_mentions.insert(tid.to_string());
         }
         if found {
             api::sort_threads(&mut s.threads);
