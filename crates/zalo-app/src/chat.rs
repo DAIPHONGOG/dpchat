@@ -303,6 +303,9 @@ impl AppCore {
         {
             Ok(p) => Ok(p),
             Err(e) => {
+                // Lỗi có thể do phiên hết hạn (`Coded{600}: zpw_sek bị thiếu hoặc không đúng`)
+                // -> validate & force_logout về màn QR thay vì nằm trong shell "không gửi được" (#79).
+                self.note_session_error_if_auth(&e);
                 eprintln!(
                     "[chat] get-last-msgs lỗi ({e}) -> thử lại với threadIdLocalMsgId rỗng"
                 );
@@ -318,6 +321,7 @@ impl AppCore {
                 {
                     Ok(p) => Ok(p),
                     Err(e2) => {
+                        self.note_session_error_if_auth(&e2);
                         eprintln!("[chat] get-last-msgs fallback lỗi: {e2}");
                         Err(e2)
                     }
