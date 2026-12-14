@@ -89,6 +89,8 @@ pub struct ChatPaneView {
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
+    /// Mốc `store.scroll_seq` đã áp dụng xuống cuối sau khi `list_state` splice xong.
+    last_scroll_seq: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -287,6 +289,7 @@ impl ChatPaneView {
             ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
+            last_scroll_seq: 0,
             _subscriptions: subscriptions,
         }
     }
@@ -409,8 +412,11 @@ impl ChatPaneView {
 
         // 1. Trạng thái trống (chưa chọn hội thoại)
         let Some(tid) = active_tid else {
-            let compact_layout = self.store.read(cx).compact_layout;
-            return render_empty_pane(&self.store, compact_layout, lang, pal);
+            let show_open_btn = {
+                let s = self.store.read(cx);
+                s.compact_layout || s.desktop_sidebar_collapsed
+            };
+            return render_empty_pane(&self.store, show_open_btn, lang, pal);
         };
 
         let is_group = active_thread.as_ref().map(|x| x.group).unwrap_or(false);
@@ -452,7 +458,7 @@ impl ChatPaneView {
 
         // 5. Danh sách tin nhắn ảo hoá GPUI (`gpui::list` + `ListAlignment::Bottom` + `FollowMode::Tail`)
         // Dùng cache theo khoá `(tid, len, first_id, last_id, ...)` để cuộn 120Hz+ không chạy lại `build_rows`.
-        let (last_msg_id, messages_rev) = {
+        let (last_msg_id, messages_rev, scroll_seq) = {
             let s = self.store.read(cx);
             let lid = s
                 .messages
@@ -464,7 +470,7 @@ impl ChatPaneView {
                     )
                 })
                 .unwrap_or_default();
-            (lid, s.messages_rev)
+            (lid, s.messages_rev, s.scroll_seq)
         };
         let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
@@ -624,6 +630,12 @@ impl ChatPaneView {
                 self.list_state.set_follow_mode(FollowMode::Tail);
                 self.list_state.scroll_to_end();
             }
+        }
+        if scroll_seq != self.last_scroll_seq {
+            self.last_scroll_seq = scroll_seq;
+            self.is_scrolled_up = false;
+            self.list_state.set_follow_mode(FollowMode::Tail);
+            self.list_state.scroll_to_end();
         }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
@@ -1785,14 +1797,14 @@ impl ChatPaneView {
             let st_n = self.store.clone();
             let is_exp = self.pinned_expanded;
             let pill_bg = if is_exp {
-                hexa(0x0b7cff, if pal.is_dark { 0.26 } else { 0.18 })
+                hexa(pal.accent_rgb, if pal.is_dark { 0.26 } else { 0.18 })
             } else {
                 pal.accent_soft
             };
             let pill_border = if is_exp {
-                hexa(0x3f9bff, 0.45)
+                hexa(pal.accent_rgb, 0.45)
             } else {
-                hexa(0x0b7cff, 0.25)
+                hexa(pal.accent_rgb, 0.25)
             };
             right = right
                 .child(icon_btn(
@@ -1823,7 +1835,7 @@ impl ChatPaneView {
                         .text_color(pal.accent_fg)
                         .whitespace_nowrap()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(hexa(0x0b7cff, 0.26)))
+                        .hover(move |s| s.bg(hexa(pal.accent_rgb, 0.26)))
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.pinned_expanded = !this.pinned_expanded;
@@ -2540,11 +2552,25 @@ fn render_empty_pane(
                     .hover(move |s| s.bg(pal.surface3))
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
-                        st_open.update(cx, |s, cx| {
-                            s.compact_sidebar_open = true;
-                            s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
-                            cx.notify();
+                        let should_uncollapse = st_open.update(cx, |s, cx| {
+                            if s.compact_layout {
+                                s.collapsed_drawer_open = true;
+                                s.unread_peek_open = false;
+                                s.sidebar_drawer_gen = s.sidebar_drawer_gen.wrapping_add(1);
+                                cx.notify();
+                                false
+                            } else {
+                                s.set_desktop_sidebar_collapsed(false);
+                                cx.notify();
+                                true
+                            }
                         });
+                        if should_uncollapse {
+                            let updated = crate::system::SystemManager::update_shell_settings(
+                                serde_json::json!({ "sidebar_collapsed": false }),
+                            );
+                            st_open.update(cx, |s, _| s.shell_settings = updated);
+                        }
                     })
                     .child(icon(IconKind::Chat, 14.0, pal.accent_fg))
                     .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),
@@ -2636,7 +2662,7 @@ pub(crate) fn render_group_greeting_card(
             .rounded_full()
             .bg(pal.accent_soft)
             .border_1()
-            .border_color(hexa(0x0b7cff, 0.28))
+            .border_color(pal.accent_border)
             .flex()
             .items_center()
             .justify_center()

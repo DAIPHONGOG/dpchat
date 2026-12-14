@@ -281,6 +281,10 @@ pub struct Attachment {
     pub title: String,
     pub size: i64,
     pub detail: String,
+    /// Tin nhắn thư mục chuẩn Zalo PC (`share.file` có `fType == 2` hoặc `fdata.suffix == "[ZaloPC_Folder]"`).
+    pub is_folder: bool,
+    /// Tổng số tệp bên trong thư mục (từ `fdata.total` / `fileCount`).
+    pub file_count: usize,
 }
 
 #[derive(Clone, PartialEq, Debug, Default)]
@@ -1700,6 +1704,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 },
                 size: 0,
                 detail: if !caption.is_empty() { caption } else { raw_desc },
+                ..Default::default()
             });
         }
         // `share.file` (nhận từ Zalo khác) và `chat.file` (Zalux tự gửi qua
@@ -1735,14 +1740,17 @@ pub fn message_from_row(v: &Value) -> Message {
                 let d = str_of(&c, "description");
                 if looks_like_raw_json(&d) { String::new() } else { d }
             };
+            let (is_folder, file_count) = parse_zalo_folder_meta(&params);
             attachment = Some(Attachment {
                 kind: if kind == "chat.video" { "video".into() } else { "file".into() },
                 url: href.clone(),
                 thumb: str_of(&c, "thumb"),
                 href: href.clone(),
                 title,
-                size: num_of(&params, "fileSize"),
+                size: num_of(&params, "fileSize").max(num_of(&params, "totalSize")),
                 detail: file_desc,
+                is_folder,
+                file_count,
             });
         }
         "chat.sticker" => {
@@ -1785,6 +1793,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: text.clone(),
                 size: raw_dur,
                 detail: String::new(),
+                ..Default::default()
             });
         }
         "chat.location" | "chat.location.new" => {
@@ -1825,6 +1834,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 title: addr,
                 size: 0,
                 detail: coords,
+                ..Default::default()
             });
         }
         "chat.recommended" | "chat.link" | "chat.webcontent" | "chat.contact" | "chat.vcard" => {
@@ -1891,6 +1901,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title,
                     size: num_of(&params, "duration"),
                     detail,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("recommened.user")
                 || action.eq_ignore_ascii_case("recommend.user")
@@ -1955,6 +1966,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: name,
                     size: 0,
                     detail: phone,
+                    ..Default::default()
                 });
             } else if action.eq_ignore_ascii_case("zinstant.bankcard") {
                 let data_url = params
@@ -1979,6 +1991,7 @@ pub fn message_from_row(v: &Value) -> Message {
                     title: "Tài khoản ngân hàng".into(),
                     size: 0,
                     detail: custom_msg,
+                    ..Default::default()
                 });
             } else {
                 let thumb = str_of(&c, "thumb");
@@ -2033,6 +2046,7 @@ pub fn message_from_row(v: &Value) -> Message {
                         title: card_title,
                         size: 0,
                         detail: desc,
+                        ..Default::default()
                     });
                 }
             }
@@ -3427,6 +3441,22 @@ pub async fn search_messages(tid: Option<&str>, query: &str, limit: usize) -> Ve
     .unwrap_or_default()
 }
 
+/// Gửi danh thiếp của `contact_uid` vào hội thoại `thread_id`, tuỳ chọn kèm `phone`.
+pub async fn send_contact_card(
+    thread_id: &str,
+    contact_uid: &str,
+    phone: Option<&str>,
+) -> Result<(), String> {
+    let res = core()
+        .send_contact_card(thread_id, contact_uid, phone)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(thread_id);
+    }
+    res
+}
+
 pub async fn forward_many(
     from: &str,
     targets: &[String],
@@ -4081,6 +4111,27 @@ pub fn set_message_trashed(
     core().set_message_trashed(tid, msg_id, cli_id, ts, trashed)
 }
 
+pub fn permanently_delete_trashed_message(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    ts: i64,
+) -> Result<usize, String> {
+    let res = core().permanently_delete_trashed_message(tid, msg_id, cli_id, ts);
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
+
+pub fn clear_all_trashed_messages() -> Result<usize, String> {
+    let res = core().clear_all_trashed_messages();
+    if res.is_ok() {
+        invalidate_all_msg_caches();
+    }
+    res
+}
+
 pub use zalo_app::db::ThreadInteractionStat;
 
 fn parse_hidden_msg_item(v: Value) -> Option<HiddenMsgItem> {
@@ -4217,6 +4268,17 @@ pub fn next_download_file_name(dir: &std::path::Path, desired_name: &str) -> Str
 /// File đã từng tải về máy trong kho tài khoản (`local_files`, fallback `downloads/` cũ).
 pub async fn lookup_saved_file(title: &str, href: &str) -> Option<String> {
     core().saved_file(title, href)
+}
+
+/// Ghi nhận thư mục đã giải nén trên máy vào bảng `local_files` (`kind = "folder"`).
+pub fn register_local_folder(
+    thread_id: &str,
+    url: &str,
+    folder_name: &str,
+    local_dir: &std::path::Path,
+    size_bytes: u64,
+) {
+    core().register_local_folder(thread_id, url, folder_name, local_dir, size_bytes);
 }
 
 /// Pha 1 siêu nhanh (`< 5ms`): thống kê ổ đĩa, dung lượng DB và chỉ mục `local_files`.
@@ -4423,7 +4485,19 @@ pub async fn set_alias(uid: &str, alias: &str) -> Result<(), String> {
     core().set_alias(uid, alias).await.map(|_| ())
 }
 
-pub use zalo_app::media::PhotoGroupMeta;
+pub use zalo_app::media::{FolderSendMeta, PhotoGroupMeta};
+
+pub async fn send_folder(
+    tid: &str,
+    zip_path: &str,
+    folder: &FolderSendMeta,
+) -> Result<(), String> {
+    let res = core().send_folder(tid, zip_path, folder).await.map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
 
 pub async fn send_file(tid: &str, path: &str) -> Result<(), String> {
     let res = core().send_file(tid, path).await.map(|_| ());
@@ -4455,6 +4529,26 @@ pub async fn send_file_with_options(
         invalidate_thread_msg_cache(tid);
     }
     res
+}
+
+/// Nhận diện tin nhắn thư mục chuẩn Zalo PC trong `params` của `share.file` (`fType == 2` hoặc
+/// `fdata` chứa `"suffix": "[ZaloPC_Folder]"`) và trích tổng số tệp (`fdata.total` / `fileCount`).
+fn parse_zalo_folder_meta(params: &Value) -> (bool, usize) {
+    let f_type = num_of(params, "fType");
+    let fdata = match params.get("fdata") {
+        Some(Value::String(s)) if !s.trim().is_empty() => parse_jsonish(s),
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    };
+    let has_suffix = str_of(&fdata, "suffix") == "[ZaloPC_Folder]";
+    let is_folder = f_type == 2 || has_suffix;
+    if !is_folder {
+        return (false, 0);
+    }
+    let total = num_of(&fdata, "total")
+        .max(num_of(params, "fileCount"))
+        .max(0) as usize;
+    (true, total)
 }
 
 /// Kiểm tra tin có phải ảnh hoặc video gom được vào cụm album (không gồm GIF/sticker/reply).
@@ -4877,6 +4971,7 @@ pub struct FriendItem {
     pub online: bool,
     pub gender: i64,
     pub sdob: String,
+    pub phone: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -4949,6 +5044,7 @@ pub async fn friends_list_refresh(force: bool) -> Result<Vec<FriendItem>, String
             online: flag_of(&v, "online"),
             gender: num_of(&v, "gender"),
             sdob: str_of(&v, "sdob"),
+            phone: str_of(&v, "phone"),
         })
         .collect())
 }
@@ -7441,6 +7537,139 @@ pub fn tokenize_emoji(text: &str) -> Vec<EmojiPart> {
     out
 }
 
+/// Tìm các khoảng byte `(range, sprite_pos)` của emoji/emoticon Zalo trong ô soạn tin để hiển thị
+/// trực tiếp bằng ảnh sprite Zalo (`InlineToken`) ngay trong `Textarea`:
+/// - Mã ASCII (`:v`, `:3`, `:D`, `:))`, `/-heart`, `<3`…): cần ranh giới trái hợp lệ (đầu chuỗi,
+///   khoảng trắng, emoji liền trước), và đổi ngay khi
+///   (a) ngay sau nó là khoảng trắng / xuống dòng, hoặc
+///   (b) nó nằm cuối nội dung và **không còn mã nào dài hơn** bắt đầu bằng nó
+///   (`:v`, `:D`, `<3` hiện icon ngay khi gõ xong; `:)` chờ để còn gõ tiếp thành `:))`).
+///   Nhờ vậy `12:30` hay `https://zalo.me:8080` không bao giờ bị nhận nhầm.
+/// - Emoji Unicode (chọn từ Emoji Picker hoặc dán vào): khớp ngay lập tức.
+///
+/// Chi phí `O(n)` cho văn bản thường: chỉ thử khớp tại vị trí có ký tự đầu trùng với ký tự đầu của
+/// một mã trong bảng (chữ cái tiếng Việt có dấu không bao giờ rơi vào nhánh tra cứu nặng).
+fn build_emoji_starters(map: &HashMap<String, String>) -> std::collections::HashSet<char> {
+    let mut starters: std::collections::HashSet<char> = map
+        .keys()
+        .filter_map(|k| k.trim().chars().next())
+        .collect();
+    starters.extend(crate::emoji_shortcode::emoticon_start_chars());
+    starters
+}
+
+fn find_composer_emoji_spans_inner(
+    text: &str,
+    map: &HashMap<String, String>,
+    starters: &std::collections::HashSet<char>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut prev_was_emoji = false;
+    while i < text.len() {
+        let first_ch = text[i..].chars().next().unwrap_or(' ');
+        if first_ch.is_whitespace() || first_ch == '\u{fe0f}' || first_ch == '\u{200d}' {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        if !starters.contains(&first_ch) {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+            continue;
+        }
+        let mut hit: Option<(usize, String)> = None;
+        let max_len = 36.min(text.len() - i);
+        for len in (1..=max_len).rev() {
+            let end_idx = i + len;
+            if !text.is_char_boundary(end_idx) {
+                continue;
+            }
+            let slice = &text[i..end_idx];
+            if slice.chars().next_back().is_some_and(char::is_whitespace) {
+                continue;
+            }
+            // Không cắt đôi cụm grapheme có Variation Selector / ZWJ ở ngay phía sau.
+            if text[end_idx..]
+                .chars()
+                .next()
+                .is_some_and(|c| c == '\u{fe0f}' || c == '\u{200d}')
+            {
+                continue;
+            }
+            if slice.is_ascii() {
+                if !is_emoji_sep_left(text, i, prev_was_emoji) {
+                    continue;
+                }
+                let right_ok = match text[end_idx..].chars().next() {
+                    Some(c) => c.is_whitespace(),
+                    // Cuối nội dung: đổi ngay nếu không còn mã dài hơn bắt đầu bằng `slice`.
+                    None => !map
+                        .keys()
+                        .any(|k| {
+                            let kt = k.trim();
+                            kt.len() > slice.len() && kt.starts_with(slice)
+                        }),
+                };
+                if !right_ok {
+                    continue;
+                }
+                let pos = emoji_lookup(map, slice).or_else(|| {
+                    crate::emoji_shortcode::lookup_shortcode(slice)
+                        .and_then(|uni| emoji_lookup(map, &uni))
+                });
+                if let Some(pos) = pos {
+                    hit = Some((len, pos));
+                    break;
+                }
+            } else if let Some(pos) = emoji_lookup(map, slice) {
+                hit = Some((len, pos));
+                break;
+            }
+        }
+        if let Some((len, pos)) = hit {
+            out.push((i..i + len, pos));
+            i += len;
+            prev_was_emoji = true;
+        } else {
+            i += first_ch.len_utf8();
+            prev_was_emoji = false;
+        }
+    }
+    out
+}
+
+pub fn find_composer_emoji_spans_with_map(
+    text: &str,
+    map: &HashMap<String, String>,
+) -> Vec<(std::ops::Range<usize>, String)> {
+    if text.is_empty() || map.is_empty() {
+        return Vec::new();
+    }
+    let starters = build_emoji_starters(map);
+    find_composer_emoji_spans_inner(text, map, &starters)
+}
+
+/// Tìm danh sách `(byte_range, sprite_pos)` cho ô soạn tin dựa trên bộ sprite Zalo đã nạp.
+pub fn find_composer_emoji_spans(text: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    static EMOJI_STARTERS: OnceLock<std::collections::HashSet<char>> = OnceLock::new();
+    if EMOJI_PACK
+        .get()
+        .map(|p| p.sprite.is_empty())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
+    let Some(map) = EMOJI_MAP.get() else {
+        return Vec::new();
+    };
+    let starters = EMOJI_STARTERS.get_or_init(|| build_emoji_starters(map));
+    find_composer_emoji_spans_inner(text, map, starters)
+}
+
 pub async fn send_sticker(tid: &str, sid: i64, cid: i64, kind: i64) -> Result<(), String> {
     let res = core()
         .send_sticker(tid, sid, cid, Some(kind))
@@ -9660,5 +9889,96 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_groupable_photo(&m_e2ee_photo));
+    }
+
+    #[test]
+    fn composer_emoji_spans_inline_rules() {
+        let mut map = HashMap::new();
+        for (code, pos) in [
+            (":v", "-1px 0px"),
+            (":3", "-2px 0px"),
+            (":D", "-3px 0px"),
+            (":)", "-4px 0px"),
+            (":))", "-5px 0px"),
+            ("<3", "-6px 0px"),
+            ("/-heart", "-7px 0px"),
+            ("😄", "-3px 0px"),
+            ("❤", "-8px 0px"),
+        ] {
+            map.insert(code.to_string(), pos.to_string());
+        }
+        let spans = |t: &str| find_composer_emoji_spans_with_map(t, &map);
+
+        // Mã gõ xong và không còn mã dài hơn: đổi ngay, không cần dấu cách.
+        assert_eq!(spans(":v"), vec![(0..2, "-1px 0px".to_string())]);
+        assert_eq!(spans("haha :3"), vec![(5..7, "-2px 0px".to_string())]);
+        assert_eq!(spans("yêu <3"), vec![(5..7, "-6px 0px".to_string())]);
+        assert_eq!(spans("/-heart"), vec![(0..7, "-7px 0px".to_string())]);
+
+        // `:)` còn có thể gõ tiếp thành `:))` nên chờ dấu cách; `:))` đổi ngay.
+        assert!(spans(":)").is_empty());
+        assert_eq!(spans(":) "), vec![(0..2, "-4px 0px".to_string())]);
+        assert_eq!(spans(":))"), vec![(0..3, "-5px 0px".to_string())]);
+
+        // Có dấu cách / xuống dòng ngay sau thì đổi như thường.
+        assert_eq!(
+            spans("haha :3 :D\n"),
+            vec![
+                (5..7, "-2px 0px".to_string()),
+                (8..10, "-3px 0px".to_string()),
+            ]
+        );
+
+        // Không bao giờ nhận nhầm giờ giấc, URL, từ dính liền hay mã nằm giữa chữ.
+        assert!(spans("12:30 ").is_empty());
+        assert!(spans("https://zalo.me:3 ").is_empty());
+        assert!(spans("ok:v").is_empty());
+        assert!(spans(":vui").is_empty());
+
+        // Emoji Unicode khớp ngay và ôm trọn Variation Selector-16.
+        assert_eq!(
+            spans("ok 😄"),
+            vec![(3.."ok 😄".len(), "-3px 0px".to_string())]
+        );
+        let heart = "❤️";
+        assert_eq!(spans(heart), vec![(0..heart.len(), "-8px 0px".to_string())]);
+
+        // Văn bản tiếng Việt dài không chứa emoji không được quét nặng và không có kết quả giả.
+        let vi = "Tiếng Việt có dấu đầy đủ, không có emoji nào cả. ".repeat(400);
+        assert!(spans(&vi).is_empty());
+    }
+
+    #[test]
+    fn parses_zalo_pc_folder_share_file_payload() {
+        let raw_content = r#"{"title":"plan.zip","description":"","href":"https://file-stal-21.dlfl.vn/no/abc/def","thumb":"","childnumber":0,"action":"","params":"{\"fileSize\":\"452441\", \"checksum\":\"8f5faf85fac78affcfe01e213a8f74b7\", \"checksumSha\":\"null\", \"fileExt\":\"zip\", \"fdata\":\"{\\\"type\\\":1,\\\"cntImg\\\":0,\\\"total\\\":17,\\\"ver\\\":2,\\\"suffix\\\":\\\"[ZaloPC_Folder]\\\"}\", \"fType\":2}","type":""}"#;
+        let row = json!({
+            "msgId": "8591819331699",
+            "from": "them",
+            "sender": "Dô La",
+            "text": "plan.zip",
+            "ts": 1797095265995i64,
+            "msg_type": "share.file",
+            "content": raw_content,
+        });
+        let msg = message_from_row(&row);
+        let att = msg.attachment.expect("folder attachment");
+        assert_eq!(att.kind, "file");
+        assert!(att.is_folder);
+        assert_eq!(att.file_count, 17);
+        assert_eq!(att.size, 452441);
+        assert_eq!(att.title, "plan.zip");
+
+        let plain_zip = json!({
+            "msgId": "8591803592000",
+            "from": "me",
+            "text": "cordis-tutorial.zip",
+            "ts": 1797094392955i64,
+            "msg_type": "share.file",
+            "content": r#"{"title":"cordis-tutorial.zip","href":"https://ot146.dlfl.vn/a/b","params":"{\"fileSize\":\"40550\",\"fileExt\":\"zip\",\"fdata\":\"{}\",\"fType\":1}"}"#,
+        });
+        let m_zip = message_from_row(&plain_zip);
+        let att_zip = m_zip.attachment.expect("zip attachment");
+        assert!(!att_zip.is_folder);
+        assert_eq!(att_zip.file_count, 0);
     }
 }

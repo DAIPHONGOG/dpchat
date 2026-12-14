@@ -936,26 +936,10 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 }
                 continue;
             }
-            let file_id = content
-                .get("fileId")
-                .map(|x| match x {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                })
-                .unwrap_or_default();
-            let url = content
-                .pointer("/data/url")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string();
-            if file_id.is_empty() || url.is_empty() {
+            let Some((file_id, url)) = extract_file_done_fields(content) else {
                 continue;
-            }
-            if let Ok(mut map) = AppCore::lock(&core.upload_waiters) {
-                if let Some(tx) = map.remove(&file_id) {
-                    let _ = tx.send(url.clone());
-                }
-            }
+            };
+            core.resolve_upload_file_done(&file_id, url.clone());
             core.emit("upload-attachment", json!({"fileId": file_id, "url": url}));
         }
     }
@@ -2479,6 +2463,42 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Trích `(fileId, fileUrl)` từ gói control `act_type = "file_done"`.
+/// Hỗ trợ cả `data` dạng JSON object lẫn chuỗi JSON lồng nhau, và khoá `url`/`fileUrl`.
+pub(crate) fn extract_file_done_fields(content: &Value) -> Option<(String, String)> {
+    let data_owned: Value;
+    let data = match content.get("data") {
+        Some(Value::String(s)) => {
+            data_owned = parse_jsonish(s).unwrap_or(Value::Null);
+            &data_owned
+        }
+        Some(v) => v,
+        None => &Value::Null,
+    };
+    let file_id = content
+        .get("fileId")
+        .or_else(|| data.get("fileId"))
+        .map(|x| match x {
+            Value::String(s) => s.trim().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        })
+        .unwrap_or_default();
+    let url = data
+        .get("url")
+        .or_else(|| data.get("fileUrl"))
+        .or_else(|| content.get("url"))
+        .or_else(|| content.get("fileUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if file_id.is_empty() || url.is_empty() {
+        return None;
+    }
+    Some((file_id, url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3826,5 +3846,30 @@ mod tests {
         let (ev_d, p_d) = rx.try_recv().expect("desc update chat-event");
         assert_eq!(ev_d, "chat-event");
         assert_eq!(p_d["text"], "Bạn đã cập nhật mô tả nhóm.");
+    }
+
+    #[test]
+    fn extract_file_done_handles_object_and_stringified_data() {
+        let obj = json!({
+            "act_type": "file_done",
+            "fileId": 123456,
+            "data": {"url": "https://f48-zpg-r.zdn.vn/a.pdf"}
+        });
+        assert_eq!(
+            extract_file_done_fields(&obj),
+            Some(("123456".into(), "https://f48-zpg-r.zdn.vn/a.pdf".into()))
+        );
+
+        let str_data = json!({
+            "act_type": "file_done",
+            "data": r#"{"fileId":"fid_99","fileUrl":"https://f48-zpg-r.zdn.vn/b.zip"}"#
+        });
+        assert_eq!(
+            extract_file_done_fields(&str_data),
+            Some(("fid_99".into(), "https://f48-zpg-r.zdn.vn/b.zip".into()))
+        );
+
+        let missing = json!({"act_type": "file_done", "fileId": "x", "data": {}});
+        assert_eq!(extract_file_done_fields(&missing), None);
     }
 }

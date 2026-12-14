@@ -43,6 +43,42 @@ pub struct ForwardMediaTarget {
     pub is_link: bool,
 }
 
+/// Một bong bóng thông báo tin nhắn mới bay nổi cạnh giọt nước khi đang thu gọn Sidebar desktop (#31).
+#[derive(Clone, Debug)]
+pub struct CollapsedPeekBubble {
+    pub thread_id: String,
+    pub name: String,
+    pub avatar: String,
+    pub preview: String,
+    pub unread_delta: u32,
+    pub slot_from: usize,
+    pub slot_to: usize,
+    pub anim_gen: u64,
+    pub timer_gen: u64,
+    pub entering: bool,
+    pub promoted: bool,
+    pub exiting: bool,
+    pub expires_at: std::time::Instant,
+}
+
+/// Loại hiệu ứng cầu chất lỏng Metaball giữa giọt nước và bubble tin mới.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiquidBridgeKind {
+    /// Tách bubble mới ra khỏi giọt nước (250ms, eo thắt mỏng dần rồi đứt).
+    Split,
+    /// Hút bubble đang đóng quay trở về nhập vào giọt nước (280ms, eo thắt dày dần lên).
+    Join,
+}
+
+/// Sự kiện kích hoạt cầu chất lỏng Metaball kèm vị trí slot tại thời điểm phát sinh.
+#[derive(Clone, Copy, Debug)]
+pub struct LiquidBridgeCue {
+    pub seq: u64,
+    pub kind: LiquidBridgeKind,
+    pub slot_idx: usize,
+    pub stack_len: usize,
+}
+
 /// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
 #[derive(Clone, Debug, Default)]
 pub struct ThreadDraft {
