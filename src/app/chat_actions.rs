@@ -7028,7 +7028,14 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     }
     if items.len() == 1 {
         let (url, name) = items.into_iter().next().unwrap();
-        open_or_download_file(store, url, name, String::new(), false, cx);
+        let is_photo = store.read(cx).messages.get(idx)
+            .and_then(|message| message.attachment.as_ref())
+            .is_some_and(|attachment| matches!(attachment.kind.as_str(), "image" | "gif"));
+        if is_photo {
+            download_file_save_as(store, url, name, cx);
+        } else {
+            open_or_download_file(store, url, name, String::new(), false, cx);
+        }
         return;
     }
 
