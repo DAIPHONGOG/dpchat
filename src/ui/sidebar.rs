@@ -26,7 +26,6 @@ use gpui::{
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::tooltip::Tooltip;
 
 use crate::api;
@@ -36,7 +35,7 @@ use crate::app::{
 use crate::i18n::{Lang, t};
 use crate::ui::common::{
     count_badge, fmt_rel_time, pill_badge, render_avatar, render_group_avatar,
-    render_inline_preview_text,
+    render_inline_preview_text, vertical_scrollbar, vertical_scrollbar_auto,
 };
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hex, hexa, palette};
@@ -559,6 +558,8 @@ pub struct SidebarView {
     recalled_search_input: Entity<InputState>,
     thread_scroll: UniformListScrollHandle,
     scroll_top_gen: u64,
+    search_scroll: ScrollHandle,
+    notif_scroll: ScrollHandle,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
     clear_trash_confirm: bool,
@@ -647,6 +648,8 @@ impl SidebarView {
             recalled_search_input,
             thread_scroll: UniformListScrollHandle::new(),
             scroll_top_gen: 0,
+            search_scroll: ScrollHandle::new(),
+            notif_scroll: ScrollHandle::new(),
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
             clear_trash_confirm: false,
@@ -1890,7 +1893,30 @@ impl SidebarView {
 
         // --- Thân danh sách: Search Mode HOẶC danh sách hội thoại ảo hoá ---
         let body: AnyElement = if in_search_mode {
-            self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
+            let results = self.render_search_results(
+                q,
+                search_scope,
+                &all_threads,
+                &label_color_map,
+                pal,
+                lang,
+                cx,
+            );
+            div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(results)
+                .child(vertical_scrollbar_auto(
+                    "sidebar-search-scrollbar",
+                    &self.search_scroll,
+                    pal,
+                ))
+                .into_any_element()
         } else {
             let mut entries = build_sidebar_entries(
                 &visible_pool,
@@ -2015,31 +2041,8 @@ impl SidebarView {
                 .w_full()
                 .h_full();
 
-                let thumb_bg = if pal.is_dark {
-                    hexa(0x94a3b8, 0.34)
-                } else {
-                    hexa(0x64748b, 0.30)
-                };
-                let thumb_hover = if pal.is_dark {
-                    hexa(0xcbd5e1, 0.56)
-                } else {
-                    hexa(0x475569, 0.52)
-                };
-                let thumb_active = if pal.is_dark {
-                    hexa(0xe2e8f0, 0.72)
-                } else {
-                    hexa(0x334155, 0.68)
-                };
-                let sidebar_scrollbar = Scrollbar::vertical(&self.thread_scroll)
-                    .id("sidebar-threads-scrollbar")
-                    .mode(ScrollbarMode::Always)
-                    .styles(move |styles| {
-                        styles
-                            .track(|s| s.bg(gpui::transparent_black()))
-                            .thumb(move |s| s.bg(thumb_bg))
-                            .thumb_hover(move |s| s.bg(thumb_hover))
-                            .thumb_active(move |s| s.bg(thumb_active))
-                    });
+                let sidebar_scrollbar =
+                    vertical_scrollbar("sidebar-threads-scrollbar", &self.thread_scroll, pal);
 
                 list_col = list_col.child(
                     div()
@@ -2122,6 +2125,7 @@ impl SidebarView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.search_scroll)
             .flex()
             .flex_col()
             .pb(px(14.0));
@@ -3662,6 +3666,7 @@ impl SidebarView {
             .min_h_0()
             .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.notif_scroll)
             .flex()
             .flex_col()
             .p(px(8.0))
@@ -3713,7 +3718,22 @@ impl SidebarView {
             .flex()
             .flex_col()
             .child(head)
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(vertical_scrollbar(
+                        "sidebar-notifs-scrollbar",
+                        &self.notif_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -5396,7 +5416,22 @@ impl SidebarView {
             .flex()
             .flex_col()
             .child(header)
-            .child(list)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(list)
+                    .child(vertical_scrollbar(
+                        "sidebar-trash-scrollbar",
+                        &self.trash_scroll,
+                        pal,
+                    )),
+            )
             .into_any_element()
     }
 

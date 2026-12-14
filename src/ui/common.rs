@@ -17,6 +17,7 @@ use gpui::{
     FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, RenderImage, SharedString, Window, div,
     ease_out_quint, img, point, px,
 };
+use gpui_component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use time::format_description::FormatItem;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
@@ -29,6 +30,50 @@ use crate::ui::theme::{Palette, hex, hexa};
 
 #[allow(unused_imports)]
 pub use crate::ui::media::{MediaKind, MediaSrc, media_src};
+
+/// Thanh cuộn dọc chuẩn đồng bộ sáng/tối dùng chung cho mọi khung danh sách GPUI
+/// (`ScrollHandle`, `ListState`, `UniformListScrollHandle`).
+pub fn vertical_scrollbar<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    scroll_handle: &H,
+    pal: Palette,
+) -> Scrollbar {
+    let thumb_bg = if pal.is_dark {
+        hexa(0x94a3b8, 0.34)
+    } else {
+        hexa(0x64748b, 0.30)
+    };
+    let thumb_hover = if pal.is_dark {
+        hexa(0xcbd5e1, 0.56)
+    } else {
+        hexa(0x475569, 0.52)
+    };
+    let thumb_active = if pal.is_dark {
+        hexa(0xe2e8f0, 0.72)
+    } else {
+        hexa(0x334155, 0.68)
+    };
+    Scrollbar::vertical(scroll_handle)
+        .id(id)
+        .mode(ScrollbarMode::Always)
+        .styles(move |styles| {
+            styles
+                .track(|s| s.bg(gpui::transparent_black()))
+                .thumb(move |s| s.bg(thumb_bg))
+                .thumb_hover(move |s| s.bg(thumb_hover))
+                .thumb_active(move |s| s.bg(thumb_active))
+        })
+}
+
+/// Thanh cuộn dọc tự ẩn (`ScrollbarMode::Scrolling`) dành cho các panel hẹp
+/// (Sidebar tìm kiếm, Info panel, Picker) để giao diện gọn gàng hơn khi không cuộn.
+pub fn vertical_scrollbar_auto<H: ScrollbarHandle + Clone>(
+    id: impl Into<ElementId>,
+    scroll_handle: &H,
+    pal: Palette,
+) -> Scrollbar {
+    vertical_scrollbar(id, scroll_handle, pal).mode(ScrollbarMode::Scrolling)
+}
 
 #[allow(dead_code)]
 pub const EMOJIS: &[&str] = &[

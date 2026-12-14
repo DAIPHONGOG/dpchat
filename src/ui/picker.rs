@@ -35,7 +35,9 @@ use gpui_component::tooltip::Tooltip;
 use crate::api;
 use crate::app::{AppEvent, AppStore, media_actions, media_cache};
 use crate::i18n::{Lang, t};
-use crate::ui::common::{render_picker_sticker_img, request_emoji_for_store};
+use crate::ui::common::{
+    render_picker_sticker_img, request_emoji_for_store, vertical_scrollbar_auto,
+};
 use crate::ui::icons::{IconKind, icon};
 use crate::ui::theme::{Palette, hexa, palette};
 
@@ -2503,13 +2505,29 @@ impl Render for PickerView {
 
         panel = panel.child(
             div()
-                .id("picker-body")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.body_scroll)
-                .p(px(10.0))
-                .child(body_content),
+                .w_full()
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .id("picker-body")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .p(px(10.0))
+                        .child(body_content),
+                )
+                .child(vertical_scrollbar_auto(
+                    "picker-body-scrollbar",
+                    &self.body_scroll,
+                    pal,
+                )),
         );
 
         if show_bar {
