@@ -558,6 +558,7 @@ pub struct SidebarView {
     search_input: Entity<InputState>,
     recalled_search_input: Entity<InputState>,
     thread_scroll: UniformListScrollHandle,
+    scroll_top_gen: u64,
     trash_scroll: ScrollHandle,
     trash_sub_tab: usize,
     clear_trash_confirm: bool,
@@ -607,8 +608,7 @@ impl SidebarView {
         }));
         subscriptions.push(cx.subscribe(&store, |this, _store, ev: &AppEvent, cx| {
             if matches!(ev, AppEvent::ScrollSidebarTop) {
-                this.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
+                this.smooth_scroll_threads_to_top(cx);
             }
         }));
         subscriptions.push(cx.subscribe_in(
@@ -646,6 +646,7 @@ impl SidebarView {
             search_input,
             recalled_search_input,
             thread_scroll: UniformListScrollHandle::new(),
+            scroll_top_gen: 0,
             trash_scroll: ScrollHandle::new(),
             trash_sub_tab: 0,
             clear_trash_confirm: false,
@@ -670,6 +671,57 @@ impl SidebarView {
             last_lang: lang,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// Cuộn mượt danh sách hội thoại về đầu (ease-out bậc 3 ~220ms ở 120Hz),
+    /// tự dừng ngay nếu người dùng cuộn tay hoặc bấm lại giữa chừng.
+    fn smooth_scroll_threads_to_top(&mut self, cx: &mut Context<Self>) {
+        self.scroll_top_gen = self.scroll_top_gen.wrapping_add(1);
+        let gen = self.scroll_top_gen;
+        let start_y = f32::from(self.thread_scroll.0.borrow().base_handle.offset().y);
+        if start_y >= -0.5 {
+            self.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+            return;
+        }
+        let started = Instant::now();
+        let duration_ms = 220.0_f32;
+        cx.spawn(async move |weak, cx: &mut AsyncApp| {
+            let mut expected_y = start_y;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(8))
+                    .await;
+                let elapsed_ms = started.elapsed().as_secs_f32() * 1000.0;
+                let t = (elapsed_ms / duration_ms).clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let next_y = if t >= 1.0 { 0.0 } else { start_y * (1.0 - ease) };
+                let keep_going = weak
+                    .update(cx, |this, cx| {
+                        if this.scroll_top_gen != gen {
+                            return false;
+                        }
+                        let cur_y =
+                            f32::from(this.thread_scroll.0.borrow().base_handle.offset().y);
+                        if (cur_y - expected_y).abs() > 4.0 {
+                            return false;
+                        }
+                        this.thread_scroll
+                            .0
+                            .borrow_mut()
+                            .base_handle
+                            .set_offset(point(px(0.0), px(next_y)));
+                        expected_y = next_y;
+                        cx.notify();
+                        t < 1.0
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn on_search_input_event(
