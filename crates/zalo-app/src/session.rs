@@ -258,10 +258,10 @@ impl AppCore {
     async fn web_qr_poll_loop(
         self,
         client: HttpClient,
-        wqr: zalo_core::webqr::WebQr,
+        mut wqr: zalo_core::webqr::WebQr,
         generation: u64,
     ) {
-        let scan_deadline = Instant::now() + Duration::from_secs(180);
+        let mut scan_deadline = Instant::now() + Duration::from_secs(180);
         loop {
             if generation != self.current_qr_generation() {
                 return;
@@ -275,6 +275,18 @@ impl AppCore {
                 return;
             }
             match zalo_core::webqr::poll_scan(&client, &wqr).await {
+                Ok(zalo_core::webqr::WebQrStatus::Rotated { code, image_b64 }) => {
+                    eprintln!("[webqr] nhận mã QR xoay bước 2 (status=4) -> cập nhật code & UI");
+                    wqr.code = code;
+                    wqr.image_b64 = image_b64.clone();
+                    scan_deadline = Instant::now() + Duration::from_secs(180);
+                    self.emit_status(json!({
+                        "state": "waiting",
+                        "qr_image": image_b64,
+                        "refreshed": true,
+                    }));
+                    continue;
+                }
                 Ok(zalo_core::webqr::WebQrStatus::Scanned { avatar, name }) => {
                     self.emit_status(json!({
                         "state": "scanned",

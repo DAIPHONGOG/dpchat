@@ -390,10 +390,81 @@ pub async fn request_qr(client: &HttpClient) -> Result<WebQr> {
 #[derive(Debug, Clone)]
 pub enum WebQrStatus {
     Waiting,
+    /// Server xoay sang mã QR bước 2 (`data.status == 4`, kèm `code` mới + `image`/`token` mới).
+    /// Phải cập nhật `wqr.code` và hiển thị ảnh mới, sau đó tiếp tục gọi `waiting-scan` với `code` mới.
+    Rotated { code: String, image_b64: String },
     Scanned { avatar: String, name: String },
     Confirmed,
     Declined,
     Expired,
+}
+
+/// Phân loại phản hồi JSON từ `waiting-scan` của `id.zalo.me`.
+fn classify_web_scan_response(v: &Value) -> WebQrStatus {
+    let ec = v.get("error_code").and_then(|c| c.as_i64()).unwrap_or(-1);
+    if ec == 8 {
+        return WebQrStatus::Waiting;
+    }
+    if ec != 0 {
+        let msg = v.get("error_message").and_then(|m| m.as_str()).unwrap_or("");
+        let low = msg.to_lowercase();
+        if low.contains("expir") || low.contains("hết hạn") || low.contains("invalid") {
+            return WebQrStatus::Expired;
+        }
+        return WebQrStatus::Waiting;
+    }
+    let data = v.get("data").cloned().unwrap_or(Value::Null);
+    let status = data.get("status").and_then(|s| s.as_i64());
+    let new_code = data
+        .get("code")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .trim();
+    let avatar = data
+        .get("avatar")
+        .and_then(|a| a.as_str())
+        .unwrap_or("")
+        .to_string();
+    let name = data
+        .get("display_name")
+        .and_then(|n| n.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // `status == 4` (MultiLayer QR / xoay mã bảo mật bước 2 trên `id.zalo.me`):
+    // server cấp `code` mới cùng `image` hoặc `token`/`ntk` (82B) mới; KHÔNG nhảy sang `waiting-confirm`.
+    if (status == Some(4) || (!new_code.is_empty() && avatar.is_empty() && name.is_empty()))
+        && !new_code.is_empty()
+    {
+        let raw_img = data
+            .get("image")
+            .and_then(|i| i.as_str())
+            .unwrap_or("")
+            .trim();
+        let image_b64 = if !raw_img.is_empty() {
+            raw_img
+                .strip_prefix("data:image/png;base64,")
+                .unwrap_or(raw_img)
+                .to_string()
+        } else {
+            let tok = data
+                .get("token")
+                .or_else(|| data.get("ntk"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
+            crate::qr::render_zalo_qr_png_b64(tok).unwrap_or_default()
+        };
+        if !image_b64.is_empty() {
+            return WebQrStatus::Rotated {
+                code: new_code.to_string(),
+                image_b64,
+            };
+        }
+        return WebQrStatus::Expired;
+    }
+
+    WebQrStatus::Scanned { avatar, name }
 }
 
 /// POST waiting-scan: `error_code == 8` nghĩa là chưa có gì, cứ hỏi tiếp.
@@ -407,23 +478,7 @@ pub async fn poll_scan(client: &HttpClient, qr: &WebQr) -> Result<WebQrStatus> {
     else {
         return Ok(WebQrStatus::Waiting);
     };
-    let ec = v.get("error_code").and_then(|c| c.as_i64()).unwrap_or(-1);
-    if ec == 8 {
-        return Ok(WebQrStatus::Waiting);
-    }
-    if ec != 0 {
-        let msg = v.get("error_message").and_then(|m| m.as_str()).unwrap_or("");
-        let low = msg.to_lowercase();
-        if low.contains("expir") || low.contains("hết hạn") {
-            return Ok(WebQrStatus::Expired);
-        }
-        return Ok(WebQrStatus::Waiting);
-    }
-    let data = v.get("data").cloned().unwrap_or(Value::Null);
-    Ok(WebQrStatus::Scanned {
-        avatar: data.get("avatar").and_then(|a| a.as_str()).unwrap_or("").to_string(),
-        name: data.get("display_name").and_then(|n| n.as_str()).unwrap_or("").to_string(),
-    })
+    Ok(classify_web_scan_response(&v))
 }
 
 /// POST waiting-confirm: 0 = xong, -13 = người dùng từ chối.
@@ -806,5 +861,61 @@ mod tests {
         assert_eq!(sess.uid, "1638179590741156401");
         assert_eq!(sess.secret_key, "TEST_SECRET_KEY_123");
         assert_eq!(sess.zpw_ws, vec!["wss://ws1.zalo.me".to_string()]);
+    }
+
+    #[test]
+    fn classify_web_scan_status_4_rotates_code_and_image_instead_of_scanned() {
+        // Trường hợp 1: status=4 kèm ảnh `data:image/png;base64,...` sẵn.
+        let with_img = serde_json::json!({
+            "error_code": 0,
+            "error_message": "Thành công",
+            "data": {
+                "status": 4,
+                "master_id": "861ff108df283eeeb823a8b469d4c75d",
+                "chatUid": "2079426429056061883",
+                "code": "X5P4H.1.1797309302318.abc",
+                "image": "data:image/png;base64,AAAA1234"
+            }
+        });
+        match classify_web_scan_response(&with_img) {
+            WebQrStatus::Rotated { code, image_b64 } => {
+                assert_eq!(code, "X5P4H.1.1797309302318.abc");
+                assert_eq!(image_b64, "AAAA1234");
+            }
+            other => panic!("expected Rotated, got {other:?}"),
+        }
+
+        // Trường hợp 2: status=4 chỉ có `token` (không có `image`) -> tự dựng PNG base64.
+        let with_token_only = serde_json::json!({
+            "error_code": 0,
+            "error_message": "Thành công",
+            "data": {
+                "status": 4,
+                "master_id": "861ff108df283eeeb823a8b469d4c75d",
+                "chatUid": "2079426429056061883",
+                "code": "X5P4H.1.1797309302318.def",
+                "token": "zaloqr:v2_GZCnJ4WkCIunDpatCp0vCp4nD3CnBcCtPJKoPcLZDp8pP3anEMPZE6PXD3SuDZSsP6GoCZ0o"
+            }
+        });
+        match classify_web_scan_response(&with_token_only) {
+            WebQrStatus::Rotated { code, image_b64 } => {
+                assert_eq!(code, "X5P4H.1.1797309302318.def");
+                assert!(!image_b64.is_empty());
+            }
+            other => panic!("expected Rotated from token, got {other:?}"),
+        }
+
+        // Trường hợp 3: đã quét thật có avatar/display_name -> Scanned.
+        let scanned = serde_json::json!({
+            "error_code": 0,
+            "data": {
+                "avatar": "https://s120-ava-talk.zadn.vn/a.jpg",
+                "display_name": "Phong"
+            }
+        });
+        assert!(matches!(
+            classify_web_scan_response(&scanned),
+            WebQrStatus::Scanned { .. }
+        ));
     }
 }
