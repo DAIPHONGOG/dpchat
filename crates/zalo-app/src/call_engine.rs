@@ -1527,8 +1527,17 @@ pub fn preferred_camera_device(data_dir: &std::path::Path) -> String {
         }
     }
     let prefs = load_device_prefs(data_dir);
-    if !prefs.camera.trim().is_empty() && std::path::Path::new(prefs.camera.trim()).exists() {
-        return prefs.camera.trim().to_string();
+    let saved = prefs.camera.trim();
+    if !saved.is_empty() {
+        #[cfg(target_os = "windows")]
+        {
+            // Trên Windows, tên thiết bị DirectShow (vd. "HD Pro Webcam C920") không phải đường dẫn file.
+            return saved.to_string();
+        }
+        #[cfg(not(target_os = "windows"))]
+        if std::path::Path::new(saved).exists() {
+            return saved.to_string();
+        }
     }
     crate::call_video::camera_device()
 }

@@ -125,6 +125,10 @@ def main() -> None:
         if signer is not None:
             sig_bytes = signer.sign(digest.encode("ascii"))
             entry["sig"] = base64.b64encode(sig_bytes).decode("ascii")
+        # Ưu tiên gói cập nhật nhẹ (`*-update-*.zip`) cho Auto-Updater thay vì gói full kèm FFmpeg.
+        existing = platforms.get(plat_key)
+        if existing is not None and "-update-" in existing.get("url", "").lower() and "-update-" not in path.name.lower():
+            continue
         platforms[plat_key] = entry
 
     pub_date = (

@@ -3390,6 +3390,83 @@ impl SettingsModalView {
                             }),
                     )
             })
+            .child({
+                let data_dir = zalo_app::default_data_dir().ok();
+                let is_portable = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("portable.mode").is_file()))
+                    .unwrap_or(false);
+                let data_path_str = data_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "—".to_string());
+                let badge_label = if is_portable {
+                    t(lang, "Thư mục dữ liệu DPZalo (Portable)", "DPZalo data folder (Portable)")
+                } else {
+                    t(lang, "Thư mục dữ liệu DPZalo", "DPZalo data folder")
+                };
+                let open_path = data_dir.clone();
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(7.5))
+                    .rounded(px(11.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Folder, 16.0, pal.accent_fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .child(badge_label),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(data_path_str),
+                            ),
+                    )
+                    .when_some(open_path, |el, dir_to_open| {
+                        el.child(
+                            div()
+                                .id("set-open-data-dir")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(hexa(pal.accent_rgb, if pal.is_dark { 0.14 } else { 0.08 }))
+                                .border_1()
+                                .border_color(hexa(pal.accent_rgb, 0.24))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hexa(pal.accent_rgb, if pal.is_dark { 0.22 } else { 0.14 })))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = open::that(&dir_to_open);
+                                })
+                                .child(icon(IconKind::Folder, 12.5, pal.accent_fg))
+                                .child(t(lang, "Mở thư mục", "Open folder")),
+                        )
+                    })
+            })
             .into_any_element()
     }
 

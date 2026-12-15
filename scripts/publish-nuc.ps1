@@ -55,6 +55,7 @@ if (-not [string]::IsNullOrWhiteSpace($FromBundleDir)) {
     $Tag = "v$Version"
 
     $ZipPath = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
+    $UpdateZipPath = Join-Path $RepoRoot "dist\dpzalo-update-windows-x64.zip"
     $SetupPath = Join-Path $RepoRoot "dist\DPZalo-Setup-x64.exe"
     if (-not (Test-Path $ZipPath)) {
         throw "Không tìm thấy $ZipPath. Hãy build bản Windows release hoặc dùng -FromBundleDir."
@@ -63,6 +64,9 @@ if (-not [string]::IsNullOrWhiteSpace($FromBundleDir)) {
     $VerDir = Join-Path $StageRoot $Tag
     New-Item -ItemType Directory -Force -Path $VerDir | Out-Null
     Copy-Item $ZipPath (Join-Path $VerDir "dpzalo-windows-x64.zip") -Force
+    if (Test-Path $UpdateZipPath) {
+        Copy-Item $UpdateZipPath (Join-Path $VerDir "dpzalo-update-windows-x64.zip") -Force
+    }
     if (Test-Path $SetupPath) {
         Copy-Item $SetupPath (Join-Path $VerDir "DPZalo-Setup-x64.exe") -Force
     }

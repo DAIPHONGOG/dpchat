@@ -115,14 +115,23 @@ if (-not (Test-Path (Join-Path $BinDir "ffmpeg.exe")) -or -not (Test-Path (Join-
     if ($fl) { Copy-Item $fl.FullName (Join-Path $BinDir "FFMPEG-LICENSE.txt") -Force }
 }
 
-# 5. Đóng gói Portable .zip & Installer Setup.exe
-Write-Host "[build-local] Đóng gói dist\dpzalo-windows-x64.zip..." -ForegroundColor Cyan
+# 5. Đóng gói Portable .zip (đủ FFmpeg), gói Auto-Update nhẹ (~28 MB) & Installer Setup.exe
+Write-Host "[build-local] Đóng gói dist\dpzalo-windows-x64.zip (đầy đủ FFmpeg)..." -ForegroundColor Cyan
 Copy-Item "target\release\dpzalo.exe" (Join-Path $PkgDir "dpzalo.exe") -Force
 Copy-Item "assets\zalux.ico" (Join-Path $PkgDir "zalux.ico") -Force
 Copy-Item "assets\zalux.png" (Join-Path $PkgDir "zalux.png") -Force
 $ZipOut = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipOut -Force
+
+Write-Host "[build-local] Đóng gói dist\dpzalo-update-windows-x64.zip (gói Auto-Update siêu nhẹ)..." -ForegroundColor Cyan
+$UpdateZipOut = Join-Path $RepoRoot "dist\dpzalo-update-windows-x64.zip"
+if (Test-Path $UpdateZipOut) { Remove-Item -Force $UpdateZipOut }
+Compress-Archive -Path @(
+    (Join-Path $PkgDir "dpzalo.exe"),
+    (Join-Path $PkgDir "zalux.ico"),
+    (Join-Path $PkgDir "zalux.png")
+) -DestinationPath $UpdateZipOut -Force
 
 $iscc = @(
     "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",

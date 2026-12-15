@@ -291,19 +291,19 @@
         const tag = "v" + ver;
         const zipInfo = latest.platforms && latest.platforms["windows-x86_64-zip"];
         const setupUrl = BASE + tag + "/DPZalo-Setup-x64.exe";
-        const zipUrl = (zipInfo && zipInfo.url) || (BASE + tag + "/dpzalo-windows-x64.zip");
+        const zipUrl = BASE + tag + "/dpzalo-windows-x64.zip";
 
         document.getElementById("latest-ver").textContent = "DPZalo " + tag;
         document.getElementById("latest-meta").textContent =
-          "Phát hành: " + fmtDate(latest.pub_date) + (zipInfo && zipInfo.size ? " · " + fmtSize(zipInfo.size) : "");
+          "Phát hành: " + fmtDate(latest.pub_date) + (zipInfo && zipInfo.size ? " · Gói cập nhật nhanh: " + fmtSize(zipInfo.size) : "");
         document.getElementById("latest-notes").textContent = latest.notes || "Bản cập nhật mới nhất.";
 
         document.getElementById("latest-actions").innerHTML = `
           <a class="btn btn-primary" href="${setupUrl}">Tải bộ cài Windows (.exe)</a>
-          <a class="btn btn-secondary" href="${zipUrl}">Tải bản Portable (.zip)</a>
+          <a class="btn btn-secondary" href="${zipUrl}">Tải bản Portable đầy đủ (.zip)</a>
         `;
         if (zipInfo && zipInfo.sha256) {
-          document.getElementById("latest-sha").textContent = "SHA-256 (.zip): " + zipInfo.sha256;
+          document.getElementById("latest-sha").textContent = "SHA-256 (Auto-Update): " + zipInfo.sha256;
         }
 
         const listEl = document.getElementById("release-list");
