@@ -213,12 +213,148 @@ impl AppCore {
         Ok(begun)
     }
 
-    /// Bắt đầu QR PC flow. Poll loop chạy nền và emit `qr-status`/`qr-done`.
+    /// Bắt đầu luồng đăng nhập mã QR qua cổng xác thực Web chính thức (`id.zalo.me`).
+    /// Poll loop chạy nền và emit `qr-status`/`qr-done`.
     pub async fn qr_start(&self) -> Result<Value, String> {
+        eprintln!("[qr] qr_start (webqr id.zalo.me flow)");
+        self.reset_account_caches();
+        let client = zalo_core::webqr::web_qr_client().map_err(|e| e.to_string())?;
+        {
+            let mut ctx = Self::lock(&self.ctx)?;
+            *ctx = create_pc_context(None);
+            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+            ctx.secret_key = None;
+            ctx.uid = None;
+        }
+        self.set_cancel(false);
+        let generation = self.next_qr_generation();
+        self.set_last_status(json!({"state": "starting"}));
+
+        let wqr = zalo_core::webqr::request_qr(&client).await.map_err(|e| {
+            eprintln!("[webqr] request_qr thất bại: {e}");
+            e.to_string()
+        })?;
+        eprintln!(
+            "[webqr] QR ok img_len={} ver={}",
+            wqr.image_b64.len(),
+            wqr.version
+        );
+
+        let image = wqr.image_b64.clone();
+        self.emit_status(json!({"state": "waiting", "qr_image": image}));
+
+        let core = self.clone();
+        tokio::spawn(async move {
+            core.web_qr_poll_loop(client, wqr, generation).await;
+        });
+
+        Ok(json!({
+            "qr_image": image,
+            "expires_in": 180,
+            "poll_interval": 2,
+        }))
+    }
+
+    async fn web_qr_poll_loop(
+        self,
+        client: HttpClient,
+        wqr: zalo_core::webqr::WebQr,
+        generation: u64,
+    ) {
+        let scan_deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            if generation != self.current_qr_generation() {
+                return;
+            }
+            if self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            if Instant::now() > scan_deadline {
+                self.emit_status(json!({"state": "expired"}));
+                return;
+            }
+            match zalo_core::webqr::poll_scan(&client, &wqr).await {
+                Ok(zalo_core::webqr::WebQrStatus::Scanned { avatar, name }) => {
+                    self.emit_status(json!({
+                        "state": "scanned",
+                        "avatar": avatar,
+                        "name": name,
+                    }));
+                    break;
+                }
+                Ok(zalo_core::webqr::WebQrStatus::Expired) => {
+                    self.emit_status(json!({"state": "expired"}));
+                    return;
+                }
+                Ok(_) => {
+                    self.emit_status(json!({"state": "waiting"}));
+                }
+                Err(e) => {
+                    eprintln!("[webqr] poll_scan err: {e}");
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        let confirm_deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            if generation != self.current_qr_generation() {
+                return;
+            }
+            if self.cancel_flag() {
+                self.emit_status(json!({"state": "cancelled"}));
+                return;
+            }
+            if Instant::now() > confirm_deadline {
+                self.emit_status(json!({"state": "expired"}));
+                return;
+            }
+            match zalo_core::webqr::poll_confirm(&client, &wqr).await {
+                Ok(zalo_core::webqr::WebQrStatus::Confirmed) => {
+                    break;
+                }
+                Ok(zalo_core::webqr::WebQrStatus::Declined) => {
+                    self.emit_status(json!({
+                        "state": "error",
+                        "message": "Bạn đã từ chối đăng nhập trên điện thoại.",
+                    }));
+                    return;
+                }
+                Ok(zalo_core::webqr::WebQrStatus::Expired) => {
+                    self.emit_status(json!({"state": "expired"}));
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("[webqr] poll_confirm err: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        self.emit_status(json!({"state": "confirmed"}));
+        eprintln!("[webqr] confirmed -> complete_web_login");
+
+        let mut work_ctx = match Self::lock(&self.ctx) {
+            Ok(ctx) => ctx.clone(),
+            Err(e) => {
+                self.emit_status(json!({"state": "error", "message": e}));
+                return;
+            }
+        };
+        match zalo_core::webqr::complete_web_login(&mut work_ctx).await {
+            Ok(sess) => {
+                self.finalize_logged_session(sess, work_ctx, Value::Null);
+            }
+            Err(e) => {
+                eprintln!("[webqr] complete_web_login thất bại: {e}");
+                self.emit_status(json!({"state": "error", "message": e.to_string()}));
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    async fn qr_start_pc_legacy(&self) -> Result<Value, String> {
         eprintln!("[qr] qr_start (pc flow)");
-        // Xoá cookie / HTTP client của phiên trước để không dính phiên cũ khi quét tài khoản khác.
-        // Dùng `qr_http_client()` (không bật `cookie_store(true)`) để tránh `reqwest` gửi 2 header `Cookie:`
-        // lẫn lộn giữa `wpa.chat.zalo.me` và `qr.id.zalo.me` gây lỗi `getLoginInfo error_code: 102`.
         self.reset_account_caches();
         let client = qr::qr_http_client().map_err(|e| e.to_string())?;
         let mut work_ctx = {
@@ -255,8 +391,6 @@ impl AppCore {
         let timeout_secs = begun.timeout_secs.max(60);
         let interval_secs = begun.retry_secs.max(2);
 
-        // Báo waiting + ảnh NGAY (không đợi poll_scan đầu tiên, vì mạng chậm/timeout
-        // sẽ khiến `qr_status` kẹt ở `starting` và UI mất QR).
         self.emit_status(json!({"state": "waiting", "qr_image": image}));
 
         let core = self.clone();
@@ -446,6 +580,21 @@ impl AppCore {
         };
         match qr::complete_login(&client, &mut work_ctx).await {
             Ok(sess) => {
+                self.finalize_logged_session(sess, work_ctx, confirm_data);
+            }
+            Err(e) => {
+                eprintln!("[qr] complete_login thất bại: {e}");
+                self.emit_status(json!({"state": "error", "message": e.to_string()}));
+            }
+        }
+    }
+
+    fn finalize_logged_session(
+        &self,
+        sess: qr::LoggedSession,
+        work_ctx: zalo_core::context::Context,
+        confirm_data: Value,
+    ) {
                 // 1) Dừng ngay vòng lặp WS cũ, nâng `session_gen` và cô lập tuyệt đối theo tài khoản
                 // trước khi chuyển SQLite sang `<data_dir>/accounts/<uid>/zalo-lite.db`.
                 self.stop_live();
@@ -458,7 +607,7 @@ impl AppCore {
                 let cookies = zalo_core::webqr::cookie_header();
                 self.reset_account_caches();
                 zalo_core::webqr::seed_cookie_string(&cookies);
-                crate::sync::reset_state(&self);
+                crate::sync::reset_state(self);
 
                 if let Ok(mut ctx) = Self::lock(&self.ctx) {
                     *ctx = work_ctx.clone();
@@ -491,9 +640,6 @@ impl AppCore {
                     sess.imei.clone()
                 });
                 if ram_only {
-                    // Chính sách an toàn mặc định: khi OS Keyring không khả dụng và người dùng
-                    // chưa chủ động bật lưu không mã hoá, TUYỆT ĐỐI không ghi secret/cookie dạng rõ
-                    // xuống `session.json` — chỉ giữ phiên trong RAM và cảnh báo rõ lên giao diện.
                     self.emit(
                         "keyring-warning",
                         json!({
@@ -520,7 +666,6 @@ impl AppCore {
                         zpw_ws: sess.zpw_ws.clone(),
                     };
                     if let Err(e) = write_session(&self.data_dir, &file) {
-                        // Vẫn dùng được trong RAM; chỉ mất phiên khi khởi động lại.
                         eprintln!("[session] không ghi được session.json: {e}");
                     }
                 }
@@ -542,15 +687,12 @@ impl AppCore {
                     }
                 }
 
-                // 1b) Lưu ngay `send2me_id` (Cloud của tôi / My Documents) nếu `getLoginInfo` trả về
-                // để tài khoản mới vẫn thấy hội thoại Cloud ngay cả khi `getAllFriends` không trả My Documents.
                 if let Some(s2m) = extract_send2me_id(&sess.raw_login_info) {
                     self.db.set_setting("send2me_id", &s2m);
                     self.db
                         .remember_conversation(&s2m, "Cloud của tôi", "", "cloud");
                 }
 
-                // 2) Phát hiện tuỳ chọn tick đồng bộ từ điện thoại (hoặc DB tài khoản mới chưa đồng bộ).
                 let sync_intent = qr::detect_mobile_sync_intent(&confirm_data, &sess.raw_login_info);
                 let fresh_db = self.db.setting("initial_sync_done").is_none()
                     && self.db.message_count() == 0;
@@ -575,12 +717,9 @@ impl AppCore {
                     "qr-done",
                     json!({"uid": sess.uid, "ws": sess.zpw_ws, "auto_sync": auto_sync}),
                 );
-                // Bắt đầu nhận tin realtime ngay sau khi có phiên.
                 let core_arc = Arc::new(self.clone());
                 crate::live::start(core_arc.clone());
                 if auto_sync {
-                    // Luôn truyền `syncType = 0` trong yêu cầu khởi tạo phiên đồng bộ kể cả khi
-                    // đồng bộ tự động sau QR với `tempKey = dkey` (`status = 5 BypassConfirmed`).
                     crate::sync::spawn_initial_sync(
                         core_arc,
                         sess.uid.clone(),
@@ -588,12 +727,6 @@ impl AppCore {
                         sync_intent.temp_key,
                     );
                 }
-            }
-            Err(e) => {
-                eprintln!("[qr] complete_login thất bại: {e}");
-                self.emit_status(json!({"state": "error", "message": e.to_string()}));
-            }
-        }
     }
 
     /// Trạng thái phiên: RAM → `session.json` (keyring/migrate) → validate API nhẹ.

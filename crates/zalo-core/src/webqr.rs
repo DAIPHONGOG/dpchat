@@ -215,6 +215,34 @@ fn web_headers() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
+/// HTTP client chuyên biệt cho luồng Web QR (`id.zalo.me`):
+/// tắt `cookie_store` để tự quản lý cookie tập trung qua `jar()` (tránh trùng lặp header `Cookie:`).
+pub fn web_qr_client() -> Result<HttpClient> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(35))
+        .http1_only()
+        .pool_idle_timeout(std::time::Duration::from_secs(15))
+        .cookie_store(false)
+        .user_agent(WEB_UA);
+    if let Some(px) = crate::qr::lab_proxy() {
+        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
+    }
+    b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
+}
+
+fn web_qr_no_redirect_client() -> Result<HttpClient> {
+    let mut b = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .http1_only()
+        .cookie_store(false)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(WEB_UA);
+    if let Some(px) = crate::qr::lab_proxy() {
+        b = b.proxy(reqwest::Proxy::all(px).map_err(|e| ZaloApiError::Message(e.to_string()))?);
+    }
+    b.build().map_err(|e| ZaloApiError::Message(e.to_string()))
+}
+
 async fn post_form(client: &HttpClient, url: &str, form: &[(&str, &str)]) -> Result<Value> {
     let body = form
         .iter()
@@ -229,6 +257,10 @@ async fn post_form(client: &HttpClient, url: &str, form: &[(&str, &str)]) -> Res
         .body(body);
     for (k, v) in web_headers() {
         req = req.header(k, v);
+    }
+    let ck = cookie_header();
+    if !ck.is_empty() {
+        req = req.header("cookie", ck);
     }
     let resp = req.send().await?;
     let status = resp.status();
@@ -278,17 +310,17 @@ fn urlencode(s: &str) -> String {
     o
 }
 
-/// GET trang account rồi bóc version `main-<ver>.js`.
+/// GET trang account rồi bóc version `main-<ver>.js` (đồng thời hấp thụ `zpdid`/`zlogin_session`).
 pub async fn load_version(client: &HttpClient) -> Result<String> {
-    let html = client
+    clear_cookies();
+    let resp = client
         .get(ACCOUNT_PAGE)
         .header("accept", "text/html,application/xhtml+xml")
         .header("referer", "https://chat.zalo.me/")
         .send()
-        .await?
-        .text()
-        .await
-        .unwrap_or_default();
+        .await?;
+    absorb_cookies(resp.headers());
+    let html = resp.text().await.unwrap_or_default();
     let needle = "stc-zlogin.zdn.vn/main-";
     let mut from = 0;
     while let Some(pos) = html[from..].find(needle) {
@@ -321,19 +353,19 @@ pub async fn request_qr(client: &HttpClient) -> Result<WebQr> {
     let _ = post_form(
         client,
         "https://id.zalo.me/account/logininfo",
-        &[("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let _ = post_form(
         client,
         "https://id.zalo.me/account/verify-client",
-        &[("type", "device"), ("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("type", "device"), ("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let gen = post_form(
         client,
         "https://id.zalo.me/account/authen/qr/generate",
-        &[("continue", "https://zalo.me/pc"), ("v", &version)],
+        &[("continue", CONTINUE), ("v", &version)],
     )
     .await?;
     let data = gen
@@ -415,7 +447,18 @@ pub async fn poll_confirm(client: &HttpClient, qr: &WebQr) -> Result<WebQrStatus
         0 => Ok(WebQrStatus::Confirmed),
         8 => Ok(WebQrStatus::Waiting),
         -13 => Ok(WebQrStatus::Declined),
-        _ => Ok(WebQrStatus::Waiting),
+        _ => {
+            let msg = v
+                .get("error_message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if msg.contains("expir") || msg.contains("hết hạn") || msg.contains("invalid") {
+                Ok(WebQrStatus::Expired)
+            } else {
+                Ok(WebQrStatus::Waiting)
+            }
+        }
     }
 }
 
@@ -471,51 +514,196 @@ pub async fn fetch_user(client: &HttpClient) -> Result<(String, String)> {
     ))
 }
 
-/// getLoginInfo bằng cookie web (type 30/ver 685) → (uid, zpw_enk).
-pub async fn get_login_info(_client: &HttpClient, ctx: &Context) -> Result<(String, String)> {
+fn resolve_redirect_url(base_url: &str, location: &str) -> Option<String> {
+    let loc = location.trim();
+    if loc.is_empty() {
+        return None;
+    }
+    if loc.starts_with("http://") || loc.starts_with("https://") {
+        return Some(loc.to_string());
+    }
+    url::Url::parse(base_url)
+        .ok()
+        .and_then(|u| u.join(loc).ok())
+        .map(|u| u.to_string())
+}
+
+async fn follow_redirects_absorbing_cookies(
+    client: &HttpClient,
+    start_url: &str,
+    initial_referer: &str,
+    max_hops: usize,
+) -> Result<()> {
+    let mut current = start_url.to_string();
+    let mut referer = initial_referer.to_string();
+    for hop in 0..max_hops {
+        let mut req = client
+            .get(&current)
+            .header("accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            .header("referer", &referer);
+        let ck = cookie_header();
+        if !ck.is_empty() {
+            req = req.header("cookie", ck);
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        absorb_cookies(resp.headers());
+        let added = extract_cookie_names(resp.headers());
+        if !added.is_empty() {
+            eprintln!("[webqr] hop#{hop} {status} set-cookie={added:?}");
+        }
+        if status.is_redirection() {
+            let next = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|loc| resolve_redirect_url(&current, loc));
+            if let Some(next_url) = next {
+                referer = current;
+                current = next_url;
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn parse_login_info_to_session(
+    info: &Value,
+    imei: String,
+    ctx: &mut Context,
+) -> Result<crate::qr::LoggedSession> {
+    let uid = match info.get("uid") {
+        Some(Value::String(s)) if !s.trim().is_empty() && s.trim() != "0" => s.trim().to_string(),
+        Some(Value::Number(n)) if n.to_string() != "0" => n.to_string(),
+        _ => String::new(),
+    };
+    let secret_key = info
+        .get("zpw_enk")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    if uid.is_empty() || secret_key.is_empty() {
+        return Err(ZaloApiError::Message("getLoginInfo: thiếu uid/zpw_enk".into()));
+    }
+    ctx.uid = Some(uid.clone());
+    ctx.secret_key = Some(secret_key.clone());
+    let zpw_ws = info
+        .get("zpw_ws")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    Ok(crate::qr::LoggedSession {
+        uid,
+        secret_key,
+        imei,
+        zpw_ws,
+        service_map: info.get("zpw_service_map_v3").cloned().unwrap_or(Value::Null),
+        raw_login_info: info.clone(),
+    })
+}
+
+/// Hoàn tất đăng nhập sau khi điện thoại xác nhận trên cổng Web QR (`id.zalo.me`):
+/// 1. Đi qua chuỗi redirect `checksession` → `chat.zalo.me/` để gom đầy đủ cookie `zpw_sek`/`zpsid`.
+/// 2. Ưu tiên gọi `qr::complete_login` (`type = 23, ver = 690`) để khớp 100% với toàn bộ API PC;
+///    nếu server trả lỗi (vd `102`), tự động fallback gọi `getLoginInfo` chuẩn Web (`type = 30, ver = 685`).
+pub async fn complete_web_login(ctx: &mut Context) -> Result<crate::qr::LoggedSession> {
     use crate::crypto::aes_cbc_decrypt_request_key;
     use crate::login::{encrypt_params, login_data_payload};
     use crate::utils::make_url;
 
-    let _ua = ctx.user_agent.clone().unwrap_or_else(|| WEB_UA.to_string());
-    let client = plain_client(&_ua)?;
-    let payload = login_data_payload(ctx);
-    let enc = encrypt_params(ctx, &payload, "getlogininfo", true)?;
-    let key = enc
-        .enk
+    let hop_client = web_qr_no_redirect_client()?;
+    let _ = follow_redirects_absorbing_cookies(
+        &hop_client,
+        "https://id.zalo.me/account/checksession?continue=https%3A%2F%2Fchat.zalo.me%2Findex.html",
+        ACCOUNT_PAGE,
+        8,
+    )
+    .await;
+    let _ = follow_redirects_absorbing_cookies(&hop_client, CONTINUE, ACCOUNT_PAGE, 4).await;
+    eprintln!("[webqr] sau checksession cookies={:?}", cookie_names());
+
+    // Thử đường PC `complete_login` trước (đã có `zpw_sek` trên `.zalo.me`).
+    let dummy_client = crate::qr::qr_http_client()?;
+    match crate::qr::complete_login(&dummy_client, ctx).await {
+        Ok(sess) => {
+            eprintln!("[webqr] complete_login (PC type=23) thành công");
+            return Ok(sess);
+        }
+        Err(pc_err) => {
+            eprintln!("[webqr] complete_login (PC) chưa khớp ({pc_err}) -> thử Web getLoginInfo (type=30)");
+        }
+    }
+
+    // Fallback chuẩn Web (`type = 30, ver = 685`) kèm đầy đủ header Cookie/Origin/Referer.
+    let imei = ctx
+        .imei
         .clone()
-        .ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
-    // Web getLoginInfo: no zpw_ver/zpw_type (official has exactly
-    // zcid/zcid_ext/enc_ver/params/type/client_version/signkey/nretry).
-    let mut qp = enc.params.clone();
-    qp.insert("nretry".to_string(), "0".to_string());
-    let url = make_url(ctx, "https://wpa.chat.zalo.me/api/login/getLoginInfo", &qp, false)?;
-    let _ = cookie_header();
-    let v: Value = client
-        .get(&url)
-        .header("origin", "https://chat.zalo.me")
-        .header("referer", "https://chat.zalo.me/")
-        .header("user-agent", ctx.user_agent.clone().unwrap_or_else(|| WEB_UA.into()))
-        .send()
-        .await?
-        .json()
-        .await
-        .map_err(|e| ZaloApiError::Message(format!("getLoginInfo: {e}")))?;
-    let data = v
-        .get("data")
-        .and_then(|d| d.as_str())
-        .ok_or_else(|| ZaloApiError::Message(format!("getLoginInfo: {v}")))?;
-    let inner: Value = serde_json::from_slice(&aes_cbc_decrypt_request_key(&key, data)?)?;
-    if inner.get("error_code").and_then(|c| c.as_i64()) != Some(0) {
-        return Err(ZaloApiError::Message(format!("getLoginInfo inner: {inner}")));
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| crate::utils::new_imei(WEB_UA));
+    let mut web_ctx = crate::context::create_context(None, None);
+    web_ctx.imei = Some(imei.clone());
+    web_ctx.user_agent = Some(WEB_UA.to_string());
+    let client = web_qr_client()?;
+
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(450 * attempt as u64)).await;
+        }
+        let payload = login_data_payload(&web_ctx);
+        let enc = encrypt_params(&web_ctx, &payload, "getlogininfo", true)?;
+        let key = enc
+            .enk
+            .clone()
+            .ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
+        let mut qp = enc.params.clone();
+        qp.insert("nretry".to_string(), "0".to_string());
+        let url = make_url(
+            &web_ctx,
+            "https://wpa.chat.zalo.me/api/login/getLoginInfo",
+            &qp,
+            false,
+        )?;
+        let mut req = client
+            .get(&url)
+            .header("origin", "https://chat.zalo.me")
+            .header("referer", "https://chat.zalo.me/")
+            .header("user-agent", WEB_UA);
+        let ck = cookie_header();
+        if !ck.is_empty() {
+            req = req.header("cookie", ck);
+        }
+        let http = req.send().await?;
+        absorb_cookies(http.headers());
+        let v: Value = http
+            .json()
+            .await
+            .map_err(|e| ZaloApiError::Message(format!("getLoginInfo(web): {e}")))?;
+        let Some(data) = v.get("data").and_then(|d| d.as_str()) else {
+            last_err = format!("getLoginInfo(web): {v}");
+            continue;
+        };
+        let inner: Value = serde_json::from_slice(&aes_cbc_decrypt_request_key(&key, data)?)?;
+        let ec = inner.get("error_code").and_then(|c| c.as_i64());
+        if ec == Some(0) {
+            eprintln!("[webqr] getLoginInfo (Web type=30) thành công");
+            return parse_login_info_to_session(&inner["data"], imei, ctx);
+        }
+        last_err = format!("getLoginInfo(web) inner: {inner}");
+        if ec != Some(102) {
+            break;
+        }
     }
-    let info = &inner["data"];
-    let uid = info.get("uid").and_then(|u| u.as_str()).unwrap_or("");
-    let enk = info.get("zpw_enk").and_then(|s| s.as_str()).unwrap_or("");
-    if uid.is_empty() || enk.is_empty() {
-        return Err(ZaloApiError::Message("getLoginInfo: thiếu uid/zpw_enk".into()));
-    }
-    Ok((uid.to_string(), enk.to_string()))
+    Err(ZaloApiError::Message(last_err))
+}
+
+/// getLoginInfo bằng cookie web (type 30/ver 685) → (uid, zpw_enk).
+pub async fn get_login_info(_client: &HttpClient, ctx: &Context) -> Result<(String, String)> {
+    let mut work = ctx.clone();
+    let sess = complete_web_login(&mut work).await?;
+    Ok((sess.uid, sess.secret_key))
 }
 
 #[allow(dead_code)]
@@ -595,5 +783,28 @@ mod tests {
         let j = jar().lock().unwrap();
         assert!(!j.contains_key("test_c1"));
         assert!(!j.contains_key("test_c2"));
+    }
+
+    #[test]
+    fn resolve_redirect_url_and_parse_web_login_session() {
+        assert_eq!(
+            resolve_redirect_url("https://id.zalo.me/account/checksession", "/index.html"),
+            Some("https://id.zalo.me/index.html".into())
+        );
+        assert_eq!(
+            resolve_redirect_url("https://id.zalo.me/account/checksession", "https://chat.zalo.me/"),
+            Some("https://chat.zalo.me/".into())
+        );
+        let mut ctx = crate::context::create_pc_context(None);
+        let info = serde_json::json!({
+            "uid": "1638179590741156401",
+            "zpw_enk": "TEST_SECRET_KEY_123",
+            "zpw_ws": ["wss://ws1.zalo.me"],
+            "zpw_service_map_v3": {"chat": ["https://tt-chat4-wpa.chat.zalo.me"]}
+        });
+        let sess = parse_login_info_to_session(&info, "imei-1".into(), &mut ctx).unwrap();
+        assert_eq!(sess.uid, "1638179590741156401");
+        assert_eq!(sess.secret_key, "TEST_SECRET_KEY_123");
+        assert_eq!(sess.zpw_ws, vec!["wss://ws1.zalo.me".to_string()]);
     }
 }

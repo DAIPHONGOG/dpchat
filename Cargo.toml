@@ -10,7 +10,7 @@ exclude = [
 
 [package]
 name = "dpzalo"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "DPZalo - native desktop client for Zalo"
 license = "GPL-3.0-only"
