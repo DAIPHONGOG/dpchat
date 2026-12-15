@@ -321,8 +321,8 @@ pub fn render(
             "Unable to load PIN settings",
         ),
         Mode::ConfirmLogout => t(lang, "Đăng xuất và xoá PIN?", "Log out and remove PIN?"),
-        Mode::Loading => "Zalux",
-        _ => t(lang, "Zalux đã khoá", "Zalux is locked"),
+        Mode::Loading => "DPZalo",
+        _ => t(lang, "DPZalo đã khoá", "DPZalo is locked"),
     };
     let mut card = div()
         .flex()

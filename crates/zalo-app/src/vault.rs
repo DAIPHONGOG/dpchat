@@ -137,7 +137,16 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     for (&x, &y) in a.iter().zip(b.iter()) {
         diff |= x ^ y;
     }
-    diff == 0
+    std::hint::black_box(diff) == 0
+}
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// Logic lõi đọc/khởi tạo `master_key` 256-bit không bao giờ tự ý ghi đè khoá hiện hữu:
@@ -251,17 +260,18 @@ pub fn encrypt_session_secrets(
     secret_key: &str,
     cookies: &str,
 ) -> Result<String, String> {
-    let key_bytes = derive_subkey(master, b"session-v1");
+    let mut key_bytes = derive_subkey(master, b"session-v1");
     let cipher =
         Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| format!("khởi tạo AES-GCM: {e}"))?;
+    zeroize_bytes(&mut key_bytes);
     let nonce_bytes = random_bytes::<12>()?;
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let plain = serde_json::to_vec(&SessionSecretsPayload {
+    let mut plain = serde_json::to_vec(&SessionSecretsPayload {
         secret_key: secret_key.to_string(),
         cookies: cookies.to_string(),
     })
     .map_err(|e| format!("mã hoá JSON phiên: {e}"))?;
-    let ct = cipher
+    let ct_res = cipher
         .encrypt(
             nonce,
             Payload {
@@ -269,7 +279,9 @@ pub fn encrypt_session_secrets(
                 aad: uid.trim().as_bytes(),
             },
         )
-        .map_err(|e| format!("mã hoá AES-GCM phiên: {e}"))?;
+        .map_err(|e| format!("mã hoá AES-GCM phiên: {e}"));
+    zeroize_bytes(&mut plain);
+    let ct = ct_res?;
     let mut combined = Vec::with_capacity(12 + ct.len());
     combined.extend_from_slice(&nonce_bytes);
     combined.extend_from_slice(&ct);
@@ -289,10 +301,11 @@ pub fn decrypt_session_secrets(
         return Err("dữ liệu phiên mã hoá quá ngắn".to_string());
     }
     let (nonce_bytes, ct) = raw.split_at(12);
-    let key_bytes = derive_subkey(master, b"session-v1");
+    let mut key_bytes = derive_subkey(master, b"session-v1");
     let cipher =
         Aes256Gcm::new_from_slice(&key_bytes).map_err(|e| format!("khởi tạo AES-GCM: {e}"))?;
-    let plain = cipher
+    zeroize_bytes(&mut key_bytes);
+    let mut plain = cipher
         .decrypt(
             Nonce::from_slice(nonce_bytes),
             Payload {
@@ -301,8 +314,10 @@ pub fn decrypt_session_secrets(
             },
         )
         .map_err(|_| "không giải mã được phiên (khoá Keyring không khớp hoặc tệp bị sửa)".to_string())?;
-    let parsed: SessionSecretsPayload =
-        serde_json::from_slice(&plain).map_err(|e| format!("JSON phiên giải mã lỗi: {e}"))?;
+    let parsed_res: Result<SessionSecretsPayload, _> =
+        serde_json::from_slice(&plain).map_err(|e| format!("JSON phiên giải mã lỗi: {e}"));
+    zeroize_bytes(&mut plain);
+    let parsed = parsed_res?;
     Ok((parsed.secret_key, parsed.cookies))
 }
 

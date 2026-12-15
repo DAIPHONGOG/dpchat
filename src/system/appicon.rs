@@ -196,6 +196,7 @@ mod tests {
         d
     }
 
+    #[cfg(unix)]
     #[test]
     fn data_dir_respects_xdg_and_home() {
         // XDG absolute thắng.

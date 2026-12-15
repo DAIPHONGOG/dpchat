@@ -157,7 +157,7 @@ fn acquire_unix() -> Option<InstanceGuard> {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = stream.write_all(b"SHOW\n");
         let _ = stream.flush();
-        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình Zalux đang chạy");
+        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình DPZalo đang chạy");
         return None;
     }
 

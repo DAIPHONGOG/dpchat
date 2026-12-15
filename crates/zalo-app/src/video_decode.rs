@@ -540,6 +540,7 @@ impl LiveVideoDecoder {
         }
 
         unsafe {
+            let pkt_len_i32 = c_int::try_from(packet.len()).ok()?;
             let alloc_len = packet.len().checked_add(AV_INPUT_BUFFER_PADDING_SIZE)?;
             let mem = (self.ffi.av_malloc)(alloc_len);
             if mem.is_null() {
@@ -548,7 +549,7 @@ impl LiveVideoDecoder {
             ptr::copy_nonoverlapping(packet.as_ptr(), mem, packet.len());
             ptr::write_bytes(mem.add(packet.len()), 0, AV_INPUT_BUFFER_PADDING_SIZE);
 
-            if (self.ffi.av_packet_from_data)(self.pkt, mem, packet.len() as c_int) < 0 {
+            if (self.ffi.av_packet_from_data)(self.pkt, mem, pkt_len_i32) < 0 {
                 (self.ffi.av_free)(mem as *mut c_void);
                 return None;
             }

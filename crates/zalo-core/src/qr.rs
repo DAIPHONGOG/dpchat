@@ -46,7 +46,7 @@ fn sanitize_hostname(raw: &str) -> String {
         .take(48)
         .collect();
     if cleaned.is_empty() {
-        "Zalux".to_string()
+        "DPZalo".to_string()
     } else {
         cleaned
     }
@@ -67,7 +67,7 @@ fn hostname() -> String {
             }
         }
     }
-    "Zalux".to_string()
+    "DPZalo".to_string()
 }
 
 fn json_uid_string(v: Option<&serde_json::Value>) -> Option<String> {
@@ -204,6 +204,11 @@ pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<Q
     // Xoá sạch cookie jar của phiên QR/đăng nhập cũ để `has_session_cookie()` không bị dương tính giả.
     crate::webqr::clear_cookies();
     let imei = ctx.imei.clone().ok_or_else(|| ZaloApiError::MissingParam("imei".into()))?;
+    // Khởi tạo cookie phiên trên `wpa.chat.zalo.me` giống Zalo PC chính thức (`getServerInfo`
+    // unsigned + signed) TRƯỚC khi gọi `reqqr` để tránh server đánh dấu bất thường và trả `-20`.
+    if let Err(e) = qr_server_info(client, ctx).await {
+        eprintln!("[qr] getServerInfo trước reqqr lỗi nhẹ (tiếp tục): {e}");
+    }
     let ts_ms = millis();
     let payload = pc_login_payload(ctx, ts_ms / 1000);
     // encryptParam faithful: per-request key (zcid từ Date.now ms) + type/ver + signkey tính sẵn.
@@ -212,7 +217,12 @@ pub async fn request_qr(client: &reqwest::Client, ctx: &mut Context) -> Result<Q
     let encrypt_key = enc.enk.clone().ok_or_else(|| ZaloApiError::MissingParam("enk".into()))?;
     let p = enc.params;
     let url = make_url(ctx, REQQR_URL, &p, false)?;
-    let http = client.get(&url).send().await?;
+    let mut req = client.get(&url);
+    let cookies = crate::webqr::cookie_header();
+    if !cookies.is_empty() {
+        req = req.header("cookie", cookies);
+    }
+    let http = req.send().await?;
     crate::webqr::absorb_cookies(http.headers());
     let resp: serde_json::Value = http
         .json()
@@ -272,6 +282,15 @@ pub enum QrStatus {
 /// - Ngược lại, khi mới có `avatar`/`display_name` hoặc chưa có `zpw_sek`, trả `QrStatus::Scanned`
 ///   để vòng poll tiếp tục gọi `chk_wait_cfirm` (`poll_confirm`).
 fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    let err_code = resp.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
+    // Kiểm tra `error_code != 0` TRƯỚC `has_uid`: phản hồi xoay QR (`-20`, "Vui lòng thử lại QR mới.")
+    // có thể mang sẵn `uid` (19 chữ số) trong `data` nhưng KHÔNG phải trạng thái quét thành công!
+    if err_code != 0 {
+        if let Some(nq) = extract_fresh_qr(resp) {
+            return nq;
+        }
+        return expired_or(resp);
+    }
     let data = &resp["data"];
     let avatar = data
         .get("avatar")
@@ -298,14 +317,19 @@ fn classify_scan_response(resp: &serde_json::Value, has_session_cookie: bool) ->
 }
 
 /// Phân loại phản hồi từ `chk_wait_cfirm`:
-/// - Chỉ xác nhận khi đã có cookie phiên `zpw_sek` (kèm `uid`, hoặc `error_code == 0` với object `data`).
-/// - Nếu `uid` xuất hiện nhưng chưa có `zpw_sek`, giữ `QrStatus::Waiting` để tiếp tục poll thay vì gọi
-///   `complete_login` sớm gây lỗi 102.
+/// - Chỉ xác nhận khi `error_code == 0` và đã có cookie phiên `zpw_sek` (kèm `uid` hoặc object `data`).
+/// - Nếu `error_code != 0` (vd `-20`, `18010`, `18012`), phân loại ngay qua `extract_fresh_qr` / `expired_or`.
 fn classify_confirm_response(resp: &serde_json::Value, has_session_cookie: bool) -> QrStatus {
+    let err_code = resp.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if err_code != 0 {
+        if let Some(nq) = extract_fresh_qr(resp) {
+            return nq;
+        }
+        return expired_or(resp);
+    }
     let data = &resp["data"];
     let has_uid = json_uid_string(data.get("uid")).is_some();
-    let ok_ec = resp.get("error_code").and_then(|c| c.as_i64()) == Some(0);
-    if has_session_cookie && (has_uid || (ok_ec && data.is_object())) {
+    if has_session_cookie && (has_uid || data.is_object()) {
         return QrStatus::Confirmed(data.clone());
     }
     if has_uid && !has_session_cookie {
@@ -895,7 +919,7 @@ mod tests {
     #[test]
     fn sanitize_hostname_strips_non_ascii_and_spaces() {
         assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
-        assert_eq!(sanitize_hostname("   "), "Zalux");
+        assert_eq!(sanitize_hostname("   "), "DPZalo");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
     }
 
@@ -943,5 +967,28 @@ mod tests {
             "data": null
         });
         assert!(!matches!(classify_scan_response(&resp, false), QrStatus::NewQr { .. }));
+    }
+
+    /// Payload thực tế từ server Zalo khi trả `-20` kèm `uid` (19 chữ số) và `regen_qr: 0`
+    /// (không có `base64_qr`): TUYỆT ĐỐI KHÔNG được phân loại nhầm thành `Scanned`!
+    #[test]
+    fn classify_scan_response_minus_20_with_uid_and_no_base64_is_expired_not_scanned() {
+        let resp = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "master_id": "0123456789abcdef0123456789abcdef",
+                "qr_timeout": 180,
+                "uid": "1638179590741156401",
+                "regen_qr": 0,
+                "token_id": "X3552.0.123.abc",
+                "ntk": "sample-ntk",
+                "qr_retry": 1,
+                "chk_wait_scan": "https://qr.id.zalo.me/scan2",
+                "chk_wait_cfirm": "https://qr.id.zalo.me/confirm2"
+            }
+        });
+        assert!(matches!(classify_scan_response(&resp, false), QrStatus::Expired));
+        assert!(matches!(classify_confirm_response(&resp, false), QrStatus::Expired));
     }
 }

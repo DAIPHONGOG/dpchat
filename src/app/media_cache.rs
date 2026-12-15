@@ -111,6 +111,32 @@ impl LruPool {
         if self.entries.len() <= max_entries && self.cur_bytes <= max_bytes {
             return;
         }
+        // Fast-path: khi chỉ cần đuổi 1–2 mục (trường hợp phổ biến nhất sau `insert`),
+        // quét tìm mục cũ nhất O(N) không cấp phát `Vec<(u64, String)>` hay sort.
+        for _ in 0..2 {
+            if (self.entries.len() <= max_entries && self.cur_bytes <= max_bytes)
+                || self.entries.len() <= 1
+            {
+                return;
+            }
+            let Some(oldest_k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, _, t))| *t)
+                .map(|(k, _)| k.clone())
+            else {
+                return;
+            };
+            if let Some((old_img, old_b, _)) = self.entries.remove(&oldest_k) {
+                self.cur_bytes = self.cur_bytes.saturating_sub(old_b);
+                dropped.push(old_img);
+            }
+        }
+        if (self.entries.len() <= max_entries && self.cur_bytes <= max_bytes)
+            || self.entries.len() <= 1
+        {
+            return;
+        }
         let mut ages: Vec<(u64, String)> = self
             .entries
             .iter()

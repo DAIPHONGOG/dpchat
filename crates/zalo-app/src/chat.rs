@@ -4234,7 +4234,7 @@ impl AppCore {
             &json!({
                 "time": now_s,
                 "imei": parts.imei,
-                "computer_name": "Zalux Linux",
+                "computer_name": "DPZalo Desktop",
                 "language": "vi",
             }),
             Some(&parts.cookies),
@@ -5817,7 +5817,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----ZaluxAvatar{}", client_id);
+        let boundary = format!("----DPZaloAvatar{}", client_id);
         let mut body = Vec::with_capacity(jpeg.len() + 256);
         body.extend_from_slice(
             format!(
@@ -5915,7 +5915,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----ZaluxGroupAvatar{}", ts);
+        let boundary = format!("----DPZaloGroupAvatar{}", ts);
         let mut body = Vec::with_capacity(jpeg_bytes.len() + 256);
         body.extend_from_slice(
             format!(

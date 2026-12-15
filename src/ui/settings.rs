@@ -3183,8 +3183,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi Zalux đang hiện phía trước",
-                    "Send alerts even when Zalux is in foreground",
+                    "Vẫn bắn thông báo khi DPZalo đang hiện phía trước",
+                    "Send alerts even when DPZalo is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -3453,7 +3453,7 @@ impl SettingsModalView {
             if lock.enabled {
                 group = group.child(grouped_toggle_row(
                     "app-auto-lock", IconKind::Clock, t(lang, "Tự khoá", "Auto-lock"),
-                    t(lang, "Khoá khi không thao tác trong Zalux", "Lock after inactivity in Zalux"),
+                    t(lang, "Khoá khi không thao tác trong DPZalo", "Lock after inactivity in DPZalo"),
                     timer.enabled, lock.busy, true, pal,
                     move |enabled, _, cx| {
                         super::app_lock::set_timer(&timer_store, IdleTimer { enabled, ..timer }, cx);
@@ -3577,8 +3577,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong Zalux trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "The shields above apply locally inside Zalux on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong DPZalo trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "The shields above apply locally inside DPZalo on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -4681,7 +4681,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("Zalux"),
+                                            .child("DPZalo"),
                                     )
                                     .child(pill_badge(
                                         format!(
@@ -4847,8 +4847,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở Zalux khi bạn đăng nhập máy tính",
-                    "Launch Zalux automatically when you sign in",
+                    "Tự mở DPZalo khi bạn đăng nhập máy tính",
+                    "Launch DPZalo automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
@@ -4895,7 +4895,7 @@ impl SettingsModalView {
                 t(
                     lang,
                     "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
-                    "Turn off to quit Zalux completely when closing the window",
+                    "Turn off to quit DPZalo completely when closing the window",
                 ),
                 cfg.minimize_to_tray,
                 false,
@@ -4999,7 +4999,7 @@ impl SettingsModalView {
                     .items_center()
                     .justify_center()
                     .gap(px(6.0))
-                    .child(footer_link("set-sys-link-gh", "GitHub", updater::GITHUB_URL, pal))
+                    .child(footer_link("set-sys-link-gh", t(lang, "Máy chủ cập nhật", "Update Server"), updater::GITHUB_URL, pal))
                     .child(div().text_size(px(11.0)).text_color(pal.faint).child("·"))
                     .child(footer_link(
                         "set-sys-link-rel",
@@ -5022,8 +5022,8 @@ impl SettingsModalView {
                     .text_center()
                     .child(t(
                         lang,
-                        "Zalux là dự án độc lập, không liên kết với VNG / Zalo.",
-                        "Zalux is an independent project, not affiliated with VNG / Zalo.",
+                        "DPZalo là ứng dụng nội bộ độc lập, không liên kết với VNG / Zalo.",
+                        "DPZalo is an independent desktop client, not affiliated with VNG / Zalo.",
                     )),
             );
 
@@ -5677,7 +5677,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập Zalux", "Zalux Settings")),
+                            .child(t(lang, "Thiết lập DPZalo", "DPZalo Settings")),
                     ),
             )
             .child(

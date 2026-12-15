@@ -26,7 +26,7 @@ const SESSION_FILE: &str = "session.json";
 /// (`18010`/`18012` — server xoay QR với nhịp ngắn, phiên xoay sống ~15s nếu không
 /// ai quét kịp, #79). Xoay `-20` bình thường KHÔNG đếm (hiển thị QR mới trong cùng
 /// phiên). Vượt giới hạn thì dừng và trả nút "Lấy mã mới" về người dùng.
-const MAX_QR_AUTO_RESTARTS: u32 = 4;
+const MAX_QR_AUTO_RESTARTS: u32 = 2;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct SessionFile {
@@ -195,8 +195,13 @@ impl AppCore {
     ) -> Result<zalo_core::qr::QrBegin, String> {
         let mut work_ctx = {
             let mut ctx = Self::lock(&self.ctx).map_err(|e| e.to_string())?;
+            let preserved_imei = ctx
+                .imei
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| zalo_core::utils::new_imei(PC_USER_AGENT));
             *ctx = create_pc_context(None);
-            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+            ctx.imei = Some(preserved_imei);
             ctx.secret_key = None;
             ctx.uid = None;
             ctx.clone()
@@ -221,8 +226,13 @@ impl AppCore {
         let client = qr::qr_http_client().map_err(|e| e.to_string())?;
         let mut work_ctx = {
             let mut ctx = Self::lock(&self.ctx)?;
+            let preserved_imei = ctx
+                .imei
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| zalo_core::utils::new_imei(PC_USER_AGENT));
             *ctx = create_pc_context(None);
-            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+            ctx.imei = Some(preserved_imei);
             ctx.secret_key = None;
             ctx.uid = None;
             ctx.clone()
@@ -355,6 +365,11 @@ impl AppCore {
                             "state": "error",
                             "message": "Mã QR liên tục được server làm mới. Bấm “Lấy mã mới”.",
                         }));
+                        return;
+                    }
+                    // Trễ nhẹ có tăng dần (2s, 4s) trước khi xin QR mới để tránh bị Zalo rate-limit.
+                    tokio::time::sleep(Duration::from_secs((qr_auto_restarts as u64) * 2)).await;
+                    if generation != self.current_qr_generation() || self.cancel_flag() {
                         return;
                     }
                     match Self::restart_qr_session(&self, &client).await {

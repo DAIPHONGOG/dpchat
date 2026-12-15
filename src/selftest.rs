@@ -68,7 +68,7 @@ pub fn run_headless_api_check(watch_secs: u64) -> i32 {
         loop {
             round += 1;
             let report = api::probe_all_apis().await;
-            println!("=== Zalux Live API Health Check (round #{round}) ===");
+            println!("=== DPZalo Live API Health Check (round #{round}) ===");
             for c in report["checks"].as_array().into_iter().flatten() {
                 let ok = c["ok"].as_bool() == Some(true);
                 let tag = if ok { "OK  " } else { "FAIL" };

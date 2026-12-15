@@ -23,6 +23,17 @@ const LABEL_ENC: u8 = 0x00;
 const LABEL_AUTH: u8 = 0x01;
 const LABEL_SALT: u8 = 0x02;
 
+fn ct_eq_slice(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
 #[derive(Clone)]
 pub struct SrtpKey {
     master_key: [u8; 16],
@@ -209,7 +220,7 @@ impl SrtpKey {
         }
         let body_len = srtp.len() - TAG_LEN;
         let expected = self.tag(&srtp[..body_len], roc);
-        if expected.as_slice() != &srtp[body_len..] {
+        if !ct_eq_slice(expected.as_slice(), &srtp[body_len..]) {
             return Err(ZaloApiError::Crypto("srtp tag sai".into()));
         }
         let seq = u16::from_be_bytes([srtp[2], srtp[3]]);
@@ -256,7 +267,7 @@ impl SrtpKey {
         }
         let body_len = srtp.len() - TAG_LEN_32;
         let expected = self.tag(&srtp[..body_len], roc);
-        if &expected[..TAG_LEN_32] != &srtp[body_len..] {
+        if !ct_eq_slice(&expected[..TAG_LEN_32], &srtp[body_len..]) {
             return Err(ZaloApiError::Crypto("srtp tag32 sai".into()));
         }
         let seq = u16::from_be_bytes([srtp[2], srtp[3]]);

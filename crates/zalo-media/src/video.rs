@@ -953,7 +953,7 @@ impl VideoCapture {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut c) = self.child.lock().unwrap().take() {
+        if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1011,7 +1011,7 @@ impl VideoDecoder {
                     Some(s) => s,
                     None => return,
                 };
-                *child.lock().unwrap() = Some(c);
+                *child.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                 // reader thread cho JPEG
                 let stop_r = stop.clone();
                 thread::spawn(move || {
@@ -1081,7 +1081,7 @@ impl VideoDecoder {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(mut c) = self.child.lock().unwrap().take() {
+        if let Some(mut c) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = c.kill();
             let _ = c.wait();
         }

@@ -1636,6 +1636,50 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
+name = "dpzalo"
+version = "1.0.1"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "base64 0.22.1",
+ "block2 0.6.2",
+ "cpal",
+ "embed-resource",
+ "futures-lite",
+ "gpui-component",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "image",
+ "ksni",
+ "mimalloc",
+ "notify-rust",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+ "objc2-local-authentication",
+ "open",
+ "qrcodegen",
+ "reqwest",
+ "rfd",
+ "ring",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "time",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "windows 0.62.2",
+ "windows-future 0.3.2",
+ "windows-sys 0.61.2",
+ "zalo-app",
+ "zalo-core",
+ "zbus 6.5.0",
+ "zip",
+]
+
+[[package]]
 name = "dunce"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9336,50 +9380,6 @@ dependencies = [
  "libc",
  "opus",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "zalux-r"
-version = "1.2.0"
-dependencies = [
- "anyhow",
- "arboard",
- "base64 0.22.1",
- "block2 0.6.2",
- "cpal",
- "embed-resource",
- "futures-lite",
- "gpui-component",
- "gpui-pre",
- "gpui-pre-platform",
- "image",
- "ksni",
- "mimalloc",
- "notify-rust",
- "objc2 0.6.5",
- "objc2-foundation 0.3.2",
- "objc2-local-authentication",
- "open",
- "qrcodegen",
- "reqwest",
- "rfd",
- "ring",
- "semver",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "smallvec",
- "time",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "windows 0.62.2",
- "windows-future 0.3.2",
- "windows-sys 0.61.2",
- "zalo-app",
- "zalo-core",
- "zbus 6.5.0",
- "zip",
 ]
 
 [[package]]

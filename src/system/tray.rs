@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-const TRAY_TITLE: &str = "Zalux";
+const TRAY_TITLE: &str = "DPZalo";
 const ORDERING: Ordering = Ordering::SeqCst;
 
 static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
@@ -424,7 +424,7 @@ mod platform {
             let lang = Lang::from_code(&settings.lang);
             vec![
                 StandardItem {
-                    label: t(lang, "Mở Zalux", "Open Zalux").to_string(),
+                    label: t(lang, "Mở DPZalo", "Open DPZalo").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
@@ -641,7 +641,7 @@ mod platform {
         if hmenu.is_null() {
             return;
         }
-        let lbl_open = wide_nul(t(lang, "Mở Zalux", "Open Zalux"));
+        let lbl_open = wide_nul(t(lang, "Mở DPZalo", "Open DPZalo"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
@@ -713,7 +713,7 @@ mod platform {
         let _ = std::thread::Builder::new()
             .name("zalux-win32-tray".into())
             .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("ZaluxTrayMessageWindow");
+                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("DPZaloTrayMessageWindow");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinst,
@@ -832,8 +832,8 @@ mod tests {
 
     #[test]
     fn window_title_with_badge() {
-        assert_eq!(window_title(0), "Zalux");
-        assert_eq!(window_title(3), "(3) Zalux");
+        assert_eq!(window_title(0), "DPZalo");
+        assert_eq!(window_title(3), "(3) DPZalo");
     }
 
     fn blank(size: usize) -> Vec<u8> {

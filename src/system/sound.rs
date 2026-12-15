@@ -70,7 +70,7 @@ pub fn call_engine_config_dir() -> PathBuf {
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| dirs_home().join(".config"));
-    for name in ["ZaloData", "Zalo", "Zalux"] {
+    for name in ["ZaloData", "Zalo", "DPZalo", "Zalux"] {
         let cand = base.join(name);
         if cand.is_dir() {
             return cand;

@@ -159,70 +159,18 @@ pub fn load_info_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
+    // Dùng chung 1 luồng `events::start_qr` duy nhất (có guard `s.qr_busy`) để tránh lệch trạng thái.
     if store.read(cx).qr_busy {
         return;
     }
-    let sess_gen = store.update(cx, |s, cx| {
-        let lang = s.lang();
-        s.qr_busy = true;
-        s.qr_err = false;
-        s.qr_image = None;
-        s.qr_name.clear();
-        s.qr_avatar.clear();
+    store.update(cx, |s, _| {
         s.qr_auto_retries = 0;
-        s.qr_msg = t(lang, "Đang tạo mã QR…", "Generating QR code…").to_string();
-        cx.notify();
-        s.session_gen
     });
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::qr_start().await }).await;
-        store.update(cx, |s, cx| {
-            if s.logged_in || s.session_gen != sess_gen {
-                s.qr_busy = false;
-                return;
-            }
-            let lang = s.lang();
-            match res {
-                Ok(Ok(img)) => {
-                    s.qr_image = Some(img);
-                    s.qr_msg = t(
-                        lang,
-                        "Quét mã bằng Zalo trên điện thoại",
-                        "Scan the QR code with Zalo on your phone",
-                    )
-                    .to_string();
-                }
-                Ok(Err(e)) => {
-                    s.qr_err = true;
-                    s.qr_msg = e;
-                }
-                Err(e) => {
-                    s.qr_err = true;
-                    s.qr_msg = e.to_string();
-                }
-            }
-            s.qr_busy = false;
-            cx.notify();
-        });
-    })
-    .detach();
+    crate::app::events::start_qr(store, cx);
 }
 
 pub fn cancel_qr(store: Entity<AppStore>, cx: &mut App) {
-    let sess_gen = store.read(cx).session_gen;
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = spawn_bg(async move { api::qr_cancel().await }).await;
-        store.update(cx, |s, cx| {
-            if s.logged_in || s.session_gen != sess_gen {
-                return;
-            }
-            let lang = s.lang();
-            s.qr_image = None;
-            s.qr_msg = t(lang, "Đã huỷ đăng nhập", "Login cancelled").to_string();
-            cx.notify();
-        });
-    })
-    .detach();
+    crate::app::events::cancel_qr(store, cx);
 }
 
 pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {

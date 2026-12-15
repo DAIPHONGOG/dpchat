@@ -487,7 +487,7 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
         "data-wiped" => reset_session(store.clone(), cx),
         "logged-out" => {
             reset_session(store.clone(), cx);
-            crate::app::social_actions::start_qr(store.clone(), cx);
+            start_qr(store.clone(), cx);
         }
         "sync-progress" => handle_sync_progress(store, payload, cx),
         "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
@@ -845,8 +845,10 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 }
             }
             "scanned" | "confirmed" => {
-                // Có tiến trình thật từ người dùng -> xoá bộ đếm tự lấy lại mã (#79).
-                s.qr_auto_retries = 0;
+                // Chỉ reset bộ đếm tự lấy lại mã khi có tiến trình thật (có tên/avatar hoặc đã xác nhận).
+                if state == "confirmed" || !s.qr_name.is_empty() || !s.qr_avatar.is_empty() {
+                    s.qr_auto_retries = 0;
+                }
                 s.qr_msg = if state == "scanned" {
                     i18n::t(
                         lang,
@@ -863,7 +865,7 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                 s.qr_name.clear();
                 s.qr_avatar.clear();
                 s.qr_busy = false;
-                if s.qr_auto_retries < 3 {
+                if s.qr_auto_retries < 1 {
                     s.qr_auto_retries = s.qr_auto_retries.saturating_add(1);
                     s.qr_msg = i18n::t(
                         lang,

@@ -378,7 +378,9 @@ fn main() {
             zalo_app::default_data_dir().ok().and_then(|dir| {
                 let _ = std::fs::create_dir_all(&dir);
                 let log_path = dir.join("app.log");
-                rotate_log_if_oversized(&log_path, 2 * 1024 * 1024);
+                // Lưu ý: `configure_safe_stdio_log_windows()` đã xoay vòng `app.log` trước khi mở handle
+                // giữ cho stdout/stderr; không gọi lại `rotate_log_if_oversized` ở đây để tránh
+                // `ERROR_SHARING_VIOLATION` trên NTFS.
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
