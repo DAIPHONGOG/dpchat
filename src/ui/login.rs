@@ -59,7 +59,7 @@ fn decode_qr_image(
 
 /// Dựng toàn bộ màn hình đăng nhập QR (400×640, tự căn giữa khi cửa sổ lớn hơn).
 pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App) -> AnyElement {
-    let (lang, theme_name, qr_raw, qr_busy, qr_name, qr_avatar, qr_msg, qr_err) = {
+    let (lang, theme_name, qr_raw, qr_busy, qr_name, qr_avatar, qr_msg, qr_err, can_return_account) = {
         let s = store.read(cx);
         (
             s.lang(),
@@ -70,6 +70,7 @@ pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App
             s.qr_avatar.clone(),
             s.qr_msg.clone(),
             s.qr_err,
+            s.add_account_return_uid.is_some(),
         )
     };
     let pal = palette(&theme_name);
@@ -464,7 +465,34 @@ pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App
                         .gap(px(14.0))
                         .child(qr_inner)
                         .child(status_el)
-                        .child(actions),
+                        .child(actions)
+                        .when(can_return_account, |el| {
+                            let st_ret = store.clone();
+                            el.child(
+                                div()
+                                    .id("login-return-prev-account")
+                                    .px(px(14.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text2)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        social_actions::cancel_add_account_now(st_ret.clone(), cx);
+                                    })
+                                    .child(t(
+                                        lang,
+                                        "← Quay lại tài khoản trước",
+                                        "← Return to previous account",
+                                    )),
+                            )
+                        }),
                 )
                 .child(hint_el),
         )

@@ -161,6 +161,22 @@ pub struct AppStore {
     pub reply_to: Option<api::Message>,
     pub logout_confirm: bool,
     pub logout_wipe: bool,
+    /// Modal quản lý & chuyển đổi đa tài khoản kèm xác thực mã PIN riêng từng tài khoản.
+    pub account_switcher_open: bool,
+    pub saved_accounts: Vec<api::AccountSummary>,
+    pub switch_target_uid: Option<String>,
+    pub switch_pin_input: String,
+    pub switch_pin_error: String,
+    pub switch_busy: bool,
+    pub pin_setup_uid: Option<String>,
+    /// `0` = nhập PIN cũ (nếu đã có), `1` = nhập PIN mới 6 số, `2` = xác nhận PIN mới.
+    pub pin_setup_step: u8,
+    pub pin_setup_old: String,
+    pub pin_setup_new: String,
+    pub pin_setup_input: String,
+    pub pin_setup_error: String,
+    /// Khi bấm "+ Thêm tài khoản", giữ lại `uid` trước đó để có thể bấm "Quay lại" nếu huỷ quét QR.
+    pub add_account_return_uid: Option<String>,
     pub settings_open: bool,
     /// Tab ưu tiên khi mở modal Thiết lập (`Some(4)` = tab Hệ thống khi bấm nút cài đặt có update).
     pub settings_target_tab: Option<usize>,
@@ -427,6 +443,19 @@ impl AppStore {
             reply_to: None,
             logout_confirm: false,
             logout_wipe: false,
+            account_switcher_open: false,
+            saved_accounts: Vec::new(),
+            switch_target_uid: None,
+            switch_pin_input: String::new(),
+            switch_pin_error: String::new(),
+            switch_busy: false,
+            pin_setup_uid: None,
+            pin_setup_step: 1,
+            pin_setup_old: String::new(),
+            pin_setup_new: String::new(),
+            pin_setup_input: String::new(),
+            pin_setup_error: String::new(),
+            add_account_return_uid: None,
             settings_open: false,
             settings_target_tab: None,
             update_state: crate::system::updater::UpdateState::default(),
@@ -1399,6 +1428,13 @@ impl AppStore {
         self.storage_modal_open = false;
         self.contact_manager_open = None;
         self.logout_confirm = false;
+        self.account_switcher_open = false;
+        self.switch_target_uid = None;
+        self.switch_pin_input.clear();
+        self.switch_pin_error.clear();
+        self.pin_setup_uid = None;
+        self.pin_setup_input.clear();
+        self.pin_setup_error.clear();
         self.profile_modal_open = false;
         self.label_manager_open = false;
     }

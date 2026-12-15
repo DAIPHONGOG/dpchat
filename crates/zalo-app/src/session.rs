@@ -135,6 +135,9 @@ fn write_session(data_dir: &Path, sess: &SessionFile) -> Result<(), String> {
         .map_err(|e| format!("ghi {}: {e}", tmp.display()))?;
     drop(f);
     std::fs::rename(&tmp, &path).map_err(|e| format!("đổi tên {}: {e}", path.display()))?;
+    if !sess.uid.trim().is_empty() {
+        let _ = crate::accounts::sync_active_session_to_store(data_dir, &sess.uid);
+    }
     Ok(())
 }
 
@@ -993,6 +996,7 @@ impl AppCore {
     /// 4. Đóng sạch mọi handle SQLite bằng `switch_to_empty()`, rồi xoá thư mục với cơ chế retry + đổi tên `.trash-*`
     ///    dự phòng nếu Windows Defender đang quét thoáng qua tệp trên NTFS.
     pub async fn logout(&self, wipe: bool) -> Result<(), String> {
+        let logged_out_uid = self.current_uid();
         let acct_dir = self.account_data_dir();
         let data_dir = self.data_dir.clone();
 
@@ -1074,6 +1078,9 @@ impl AppCore {
             db_result
         };
         let removed = std::fs::remove_file(session_path(&self.data_dir));
+        if let Some(uid) = logged_out_uid {
+            let _ = crate::accounts::remove_account_entry(&self.data_dir, &uid);
+        }
         clear_legacy_secret();
         if let Err(e) = cleanup_result(SESSION_FILE, removed) {
             self.emit("logged-out", json!({}));

@@ -2,6 +2,7 @@
 //!
 //! Quản lý phiên đăng nhập, kho SQLCipher cục bộ, WebSocket realtime, đồng bộ lịch sử và cuộc gọi.
 
+pub mod accounts;
 pub mod call;
 pub mod call_debug;
 pub mod call_engine;

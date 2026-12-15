@@ -442,6 +442,17 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
         let Ok(me) = spawn_bg(api::own_profile()).await else {
             return;
         };
+        let uid_sync = me.uid.clone();
+        let name_sync = me.name.clone();
+        let avatar_sync = me.avatar.clone();
+        let accounts_refreshed = spawn_bg(async move {
+            if !uid_sync.is_empty() {
+                api::update_saved_account_profile(&uid_sync, &name_sync, &avatar_sync);
+            }
+            api::list_saved_accounts()
+        })
+        .await
+        .ok();
         store.update(cx, |s, cx| {
             if !s.logged_in || s.session_gen != sess_gen {
                 return;
@@ -450,6 +461,9 @@ pub fn load_me(store: Entity<AppStore>, cx: &mut App) {
                 s.my_uid = me.uid.clone();
             }
             s.me = me;
+            if let Some(list) = accounts_refreshed {
+                s.saved_accounts = list;
+            }
             cx.notify();
         });
     })

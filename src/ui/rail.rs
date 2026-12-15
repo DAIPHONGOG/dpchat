@@ -211,6 +211,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         unseen_notifs,
         trash_count,
         settings_open,
+        account_switcher_open,
+        saved_accounts_count,
         has_update_notice,
         update_ready,
         update_version,
@@ -244,6 +246,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             s.unread_notifications_count() as i64,
             trash_count,
             s.settings_open,
+            s.account_switcher_open,
+            s.saved_accounts.len(),
             has_update_notice,
             update_ready,
             update_version,
@@ -538,6 +542,99 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         );
     }
 
+    let st_acct = store.clone();
+    let acct_tip = SharedString::from(t(lang, "Chuyển tài khoản", "Switch account"));
+    let (acct_bg, acct_border, acct_icon_color, acct_hover_bg) = if account_switcher_open {
+        (
+            if pal.is_dark {
+                pal.accent_soft
+            } else {
+                hexa(light_ink_rgb, 0.22)
+            },
+            if pal.is_dark {
+                pal.accent_border
+            } else {
+                hexa(light_ink_rgb, 0.40)
+            },
+            if pal.is_dark {
+                pal.accent_fg
+            } else {
+                pal.rail_ink
+            },
+            if pal.is_dark {
+                pal.accent_soft
+            } else {
+                hexa(light_ink_rgb, 0.28)
+            },
+        )
+    } else {
+        (
+            if pal.is_dark {
+                pal.surface2
+            } else {
+                hexa(light_ink_rgb, 0.14)
+            },
+            if pal.is_dark {
+                pal.border
+            } else {
+                hexa(light_ink_rgb, 0.24)
+            },
+            if pal.is_dark {
+                pal.text2
+            } else {
+                pal.rail_ink
+            },
+            if pal.is_dark {
+                pal.surface3
+            } else {
+                hexa(light_ink_rgb, 0.22)
+            },
+        )
+    };
+    let mut btn_accounts = div()
+        .id("rail-btn-accounts")
+        .relative()
+        .size(px(42.0))
+        .rounded(px(11.0))
+        .bg(acct_bg)
+        .border_1()
+        .border_color(acct_border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .cursor_pointer()
+        .hover(move |s| s.bg(acct_hover_bg))
+        .tooltip(move |window, cx| Tooltip::new(acct_tip.clone()).build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            social_actions::open_account_switcher(st_acct.clone(), cx);
+        })
+        .child(icon(IconKind::Users, 18.0, acct_icon_color));
+
+    if saved_accounts_count > 1 {
+        btn_accounts = btn_accounts.child(
+            div()
+                .absolute()
+                .top(px(-3.0))
+                .right(px(-3.0))
+                .min_w(px(17.0))
+                .h(px(17.0))
+                .px(px(4.0))
+                .rounded_full()
+                .bg(pal.accent)
+                .border_2()
+                .border_color(pal.rail)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.5))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(pal.accent_ink)
+                .child(saved_accounts_count.to_string()),
+        );
+    }
+
     let _ = rail_tab_label(current_tab, lang);
 
     div()
@@ -559,6 +656,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(tab_notifs)
         .child(tab_trash)
         .child(div().flex_1())
+        .child(btn_accounts)
         .child(btn_settings)
         .into_any_element()
 }

@@ -985,6 +985,7 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         s.account = format!("uid {uid}");
         s.my_uid = uid;
         s.logged_in = true;
+        s.add_account_return_uid = None;
         s.qr_image = None;
         s.qr_msg.clear();
         s.qr_err = false;
@@ -1026,6 +1027,73 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         s.sync_unread_badge();
         let logged_msg = i18n::t(lang, "Đã đăng nhập", "Logged in");
         s.show_toast(logged_msg, false, cx);
+        cx.emit(AppEvent::ComposerSetDraft(String::new()));
+        cx.emit(AppEvent::SyncIncomingCallWindow(None));
+        cx.emit(AppEvent::SyncActiveCallWindow(ActiveCallSnapshot::None));
+        cx.emit(AppEvent::LoggedInChanged(true));
+        cx.notify();
+    });
+
+    load_emoji(store.clone(), cx);
+    load_me(store.clone(), cx);
+    chat_actions::load_threads(store.clone(), cx);
+}
+
+/// Dọn toàn bộ trạng thái UI của tài khoản cũ và nạp dữ liệu cho tài khoản vừa chuyển sang.
+pub fn enter_switched_account(store: &Entity<AppStore>, uid: String, cx: &mut App) {
+    system::sound::stop_ringtone_loop();
+    system::notification::close_incoming_call_notification();
+    clear_all_static_ui_caches();
+    let saved_packs = api::saved_packs();
+    let sticker_recent = api::recent_stickers();
+    let saved_accounts = api::list_saved_accounts();
+    let matched_profile = saved_accounts
+        .iter()
+        .find(|a| a.uid == uid)
+        .map(|a| (a.name.clone(), a.avatar.clone()));
+
+    store.update(cx, |s, cx| {
+        s.reset_account_session_state();
+        s.saved_packs = saved_packs;
+        s.sticker_recent = sticker_recent;
+        s.saved_accounts = saved_accounts;
+        s.account = format!("uid {uid}");
+        s.my_uid = uid.clone();
+        s.logged_in = true;
+        s.add_account_return_uid = None;
+        s.account_switcher_open = false;
+        s.switch_target_uid = None;
+        s.switch_pin_input.clear();
+        s.switch_pin_error.clear();
+        s.switch_busy = false;
+        s.pin_setup_uid = None;
+        s.pin_setup_input.clear();
+        s.pin_setup_error.clear();
+        s.qr_image = None;
+        s.qr_msg.clear();
+        s.qr_err = false;
+        s.qr_busy = false;
+        if let Some((name, avatar)) = matched_profile {
+            s.me = api::MeProfile {
+                uid: uid.clone(),
+                name,
+                avatar,
+                ..Default::default()
+            };
+        }
+        s.rail_tab = 0;
+        s.side_tab = 0;
+        s.contacts_tab = 0;
+        s.sync_open = false;
+        s.sync_msg.clear();
+        s.sync_progress = SyncProgress::default();
+        s.sync_unread_badge();
+        let msg = if s.lang().is_en() {
+            "Switched account".to_string()
+        } else {
+            "Đã chuyển tài khoản".to_string()
+        };
+        s.show_toast(msg, false, cx);
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
         cx.emit(AppEvent::SyncIncomingCallWindow(None));
         cx.emit(AppEvent::SyncActiveCallWindow(ActiveCallSnapshot::None));

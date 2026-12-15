@@ -205,7 +205,346 @@ pub fn logout_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 // ---------------------------------------------------------------------------
-// Bình chọn nhóm (Poll create, copy, detail, vote, add option, lock, cache)
+// Đa tài khoản (Multi-Account Switcher + Mã PIN riêng từng tài khoản)
+// ---------------------------------------------------------------------------
+
+pub fn open_account_switcher(store: Entity<AppStore>, cx: &mut App) {
+    let cur_uid = store.read(cx).my_uid.clone();
+    let cur_name = store.read(cx).me.name.clone();
+    let cur_avatar = store.read(cx).me.avatar.clone();
+    store.update(cx, |s, cx| {
+        s.close_overlay_modals();
+        s.account_switcher_open = true;
+        s.switch_target_uid = None;
+        s.switch_pin_input.clear();
+        s.switch_pin_error.clear();
+        s.switch_busy = false;
+        s.pin_setup_uid = None;
+        s.pin_setup_input.clear();
+        s.pin_setup_error.clear();
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let accounts = spawn_bg(async move {
+            if !cur_uid.is_empty() {
+                api::update_saved_account_profile(&cur_uid, &cur_name, &cur_avatar);
+            }
+            api::list_saved_accounts()
+        })
+        .await
+        .unwrap_or_default();
+        let _ = store.update(cx, |s, cx| {
+            s.saved_accounts = accounts;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
+pub fn close_account_switcher(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if s.switch_busy {
+            return;
+        }
+        s.account_switcher_open = false;
+        s.switch_target_uid = None;
+        s.switch_pin_input.clear();
+        s.switch_pin_error.clear();
+        s.pin_setup_uid = None;
+        s.pin_setup_old.clear();
+        s.pin_setup_new.clear();
+        s.pin_setup_input.clear();
+        s.pin_setup_error.clear();
+        cx.notify();
+    });
+}
+
+/// Xác nhận mã PIN 6 số riêng của tài khoản đích để chuyển tài khoản.
+pub fn submit_switch_account_pin(store: Entity<AppStore>, cx: &mut App) {
+    let (target_uid, pin) = store.update(cx, |s, cx| {
+        if s.switch_busy {
+            return (String::new(), String::new());
+        }
+        let Some(uid) = s.switch_target_uid.clone() else {
+            return (String::new(), String::new());
+        };
+        let pin = s.switch_pin_input.trim().to_string();
+        if pin.len() != api::ACCOUNT_PIN_DIGITS || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            s.switch_pin_error = t(
+                s.lang(),
+                "Vui lòng nhập đủ 6 chữ số mã PIN",
+                "Please enter a 6-digit PIN",
+            )
+            .to_string();
+            cx.notify();
+            return (String::new(), String::new());
+        }
+        s.switch_busy = true;
+        s.switch_pin_error.clear();
+        cx.notify();
+        (uid, pin)
+    });
+    if target_uid.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move { api::switch_account(&target_uid, &pin).await })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(switched_uid) => {
+                let st = store.clone();
+                let _ = cx.update(|cx| {
+                    crate::app::events::enter_switched_account(&st, switched_uid, cx);
+                });
+            }
+            Err(err) => {
+                let _ = store.update(cx, |s, cx| {
+                    s.switch_busy = false;
+                    s.switch_pin_input.clear();
+                    s.switch_pin_error = err;
+                    cx.notify();
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Lưu mã PIN 6 số riêng cho 1 tài khoản (hỗ trợ cả đặt mới lẫn đổi PIN có kiểm tra PIN cũ).
+pub fn submit_account_pin_setup(store: Entity<AppStore>, cx: &mut App) {
+    let job = store.update(cx, |s, cx| {
+        if s.switch_busy {
+            return None;
+        }
+        let uid = s.pin_setup_uid.clone()?;
+        let input = s.pin_setup_input.trim().to_string();
+        if input.len() != api::ACCOUNT_PIN_DIGITS || !input.bytes().all(|b| b.is_ascii_digit()) {
+            s.pin_setup_error = t(
+                s.lang(),
+                "Mã PIN phải gồm đúng 6 chữ số (0-9)",
+                "PIN must be exactly 6 digits",
+            )
+            .to_string();
+            cx.notify();
+            return None;
+        }
+        match s.pin_setup_step {
+            0 => {
+                // Đã nhập PIN cũ -> chuyển sang bước nhập PIN mới.
+                s.pin_setup_old = input;
+                s.pin_setup_input.clear();
+                s.pin_setup_error.clear();
+                s.pin_setup_step = 1;
+                cx.notify();
+                None
+            }
+            1 => {
+                // Đã nhập PIN mới -> chuyển sang bước xác nhận lại PIN mới.
+                s.pin_setup_new = input;
+                s.pin_setup_input.clear();
+                s.pin_setup_error.clear();
+                s.pin_setup_step = 2;
+                cx.notify();
+                None
+            }
+            _ => {
+                if input != s.pin_setup_new {
+                    s.pin_setup_error = t(
+                        s.lang(),
+                        "Mã PIN xác nhận không khớp — nhập lại",
+                        "Confirmation PIN does not match",
+                    )
+                    .to_string();
+                    s.pin_setup_input.clear();
+                    cx.notify();
+                    return None;
+                }
+                let old_pin = if s.pin_setup_old.is_empty() {
+                    None
+                } else {
+                    Some(s.pin_setup_old.clone())
+                };
+                let new_pin = s.pin_setup_new.clone();
+                s.switch_busy = true;
+                s.pin_setup_error.clear();
+                cx.notify();
+                Some((uid, old_pin, new_pin))
+            }
+        }
+    });
+    let Some((uid, old_pin, new_pin)) = job else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            api::set_saved_account_pin(&uid, old_pin.as_deref(), &new_pin)?;
+            Ok::<_, String>(api::list_saved_accounts())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let _ = store.update(cx, |s, cx| {
+            s.switch_busy = false;
+            match res {
+                Ok(accounts) => {
+                    s.saved_accounts = accounts;
+                    s.pin_setup_uid = None;
+                    s.pin_setup_old.clear();
+                    s.pin_setup_new.clear();
+                    s.pin_setup_input.clear();
+                    s.pin_setup_error.clear();
+                    let msg = t(
+                        s.lang(),
+                        "Đã lưu mã PIN riêng cho tài khoản",
+                        "Account PIN saved",
+                    );
+                    s.show_toast(msg, false, cx);
+                }
+                Err(err) => {
+                    // Nếu PIN cũ sai, đưa về bước 0 để nhập lại.
+                    if !s.pin_setup_old.is_empty() {
+                        s.pin_setup_step = 0;
+                        s.pin_setup_old.clear();
+                    }
+                    s.pin_setup_new.clear();
+                    s.pin_setup_input.clear();
+                    s.pin_setup_error = err;
+                    cx.notify();
+                }
+            }
+        });
+    })
+    .detach();
+}
+
+/// Mở màn hình quét QR để đăng nhập thêm tài khoản mới (giữ nguyên phiên tài khoản đang dùng).
+pub fn begin_add_account_now(store: Entity<AppStore>, cx: &mut App) {
+    let busy = store.update(cx, |s, cx| {
+        if s.switch_busy {
+            return true;
+        }
+        s.switch_busy = true;
+        s.account_switcher_open = false;
+        cx.notify();
+        false
+    });
+    if busy {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move { api::begin_add_account().await })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(prev_uid) => {
+                let st = store.clone();
+                let _ = cx.update(|cx| {
+                    reset_session(st.clone(), cx);
+                    st.update(cx, |s, cx| {
+                        s.switch_busy = false;
+                        s.add_account_return_uid = prev_uid;
+                        cx.notify();
+                    });
+                    start_qr(st, cx);
+                });
+            }
+            Err(e) => {
+                let _ = store.update(cx, |s, cx| {
+                    s.switch_busy = false;
+                    s.show_toast(e, true, cx);
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Huỷ thêm tài khoản mới ở màn hình QR và quay về tài khoản đang dùng trước đó.
+pub fn cancel_add_account_now(store: Entity<AppStore>, cx: &mut App) {
+    let prev_uid = store.update(cx, |s, cx| {
+        if s.switch_busy {
+            return None;
+        }
+        let uid = s.add_account_return_uid.clone()?;
+        s.switch_busy = true;
+        cx.notify();
+        Some(uid)
+    });
+    let Some(uid) = prev_uid else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let _ = spawn_bg(api::qr_cancel()).await;
+        let res = spawn_bg(async move { api::restore_account_without_pin(&uid).await })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match res {
+            Ok(restored_uid) => {
+                let st = store.clone();
+                let _ = cx.update(|cx| {
+                    crate::app::events::enter_switched_account(&st, restored_uid, cx);
+                });
+            }
+            Err(e) => {
+                let _ = store.update(cx, |s, cx| {
+                    s.switch_busy = false;
+                    s.add_account_return_uid = None;
+                    s.show_toast(e, true, cx);
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Gỡ một tài khoản phụ khỏi danh sách đã lưu.
+pub fn remove_saved_account_now(
+    store: Entity<AppStore>,
+    target_uid: String,
+    wipe: bool,
+    cx: &mut App,
+) {
+    let cur_uid = store.read(cx).my_uid.clone();
+    if cur_uid == target_uid {
+        store.update(cx, |s, cx| {
+            s.account_switcher_open = false;
+            s.logout_wipe = wipe;
+            s.logout_confirm = true;
+            cx.notify();
+        });
+        return;
+    }
+    store.update(cx, |s, cx| {
+        s.switch_busy = true;
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            api::remove_saved_account(&target_uid, wipe).await?;
+            Ok::<_, String>(api::list_saved_accounts())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let _ = store.update(cx, |s, cx| {
+            s.switch_busy = false;
+            match res {
+                Ok(accounts) => {
+                    s.saved_accounts = accounts;
+                    s.switch_target_uid = None;
+                    s.pin_setup_uid = None;
+                    let msg = t(
+                        s.lang(),
+                        "Đã gỡ tài khoản khỏi danh sách",
+                        "Account removed from switcher",
+                    );
+                    s.show_toast(msg, false, cx);
+                }
+                Err(e) => s.show_toast(e, true, cx),
+            }
+        });
+    })
+    .detach();
+}
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]

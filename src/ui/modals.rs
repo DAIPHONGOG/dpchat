@@ -4297,6 +4297,602 @@ impl GlobalModalsView {
         )
     }
 
+    /// Modal quản lý đa tài khoản & chuyển tài khoản bằng mã PIN 6 chữ số riêng cho từng tài khoản.
+    fn render_account_switcher_modal(&self, lang: Lang, pal: Palette, cx: &mut App) -> AnyElement {
+        let (
+            accounts,
+            switch_target_uid,
+            switch_pin_input,
+            switch_pin_error,
+            switch_busy,
+            pin_setup_uid,
+            pin_setup_step,
+            pin_setup_input,
+            pin_setup_error,
+        ) = {
+            let s = self.store.read(cx);
+            (
+                s.saved_accounts.clone(),
+                s.switch_target_uid.clone(),
+                s.switch_pin_input.clone(),
+                s.switch_pin_error.clone(),
+                s.switch_busy,
+                s.pin_setup_uid.clone(),
+                s.pin_setup_step,
+                s.pin_setup_input.clone(),
+                s.pin_setup_error.clone(),
+            )
+        };
+
+        let render_pin_dots = |len: usize, has_err: bool| {
+            let mut row = div().flex().items_center().justify_center().gap(px(10.0)).py(px(8.0));
+            for i in 0..api::ACCOUNT_PIN_DIGITS {
+                let filled = i < len;
+                let border_c = if has_err {
+                    pal.danger
+                } else if filled {
+                    pal.accent
+                } else {
+                    pal.border_strong
+                };
+                row = row.child(
+                    div()
+                        .size(px(36.0))
+                        .rounded(px(10.0))
+                        .bg(if filled { pal.accent_soft } else { pal.surface2 })
+                        .border_1()
+                        .border_color(border_c)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if filled {
+                            div()
+                                .size(px(10.0))
+                                .rounded_full()
+                                .bg(pal.accent)
+                                .into_any_element()
+                        } else {
+                            div().into_any_element()
+                        }),
+                );
+            }
+            row
+        };
+
+        let render_keypad = |id_prefix: &'static str, is_setup: bool, busy: bool| {
+            let rows: [[&str; 3]; 4] = [
+                ["1", "2", "3"],
+                ["4", "5", "6"],
+                ["7", "8", "9"],
+                ["C", "0", "⌫"],
+            ];
+            let mut grid = div().flex().flex_col().gap(px(6.0)).w(px(230.0));
+            for (r_idx, keys) in rows.iter().enumerate() {
+                let mut row_el = div().flex().items_center().justify_between().gap(px(6.0));
+                for (c_idx, &k) in keys.iter().enumerate() {
+                    let st_k = self.store.clone();
+                    let key_str = k.to_string();
+                    let btn_id = format!("{id_prefix}-k-{r_idx}-{c_idx}");
+                    row_el = row_el.child(
+                        div()
+                            .id(SharedString::from(btn_id))
+                            .flex_1()
+                            .h(px(36.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .when(!busy, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let mut auto_submit = false;
+                                        st_k.update(cx, |s, cx| {
+                                            let (buf, err) = if is_setup {
+                                                (&mut s.pin_setup_input, &mut s.pin_setup_error)
+                                            } else {
+                                                (&mut s.switch_pin_input, &mut s.switch_pin_error)
+                                            };
+                                            err.clear();
+                                            match key_str.as_str() {
+                                                "C" => buf.clear(),
+                                                "⌫" => {
+                                                    buf.pop();
+                                                }
+                                                d if buf.len() < api::ACCOUNT_PIN_DIGITS => {
+                                                    buf.push_str(d);
+                                                    if buf.len() == api::ACCOUNT_PIN_DIGITS {
+                                                        auto_submit = true;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                            cx.notify();
+                                        });
+                                        if auto_submit {
+                                            if is_setup {
+                                                social_actions::submit_account_pin_setup(
+                                                    st_k.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                social_actions::submit_switch_account_pin(
+                                                    st_k.clone(),
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    })
+                            })
+                            .child(k),
+                    );
+                }
+                grid = grid.child(row_el);
+            }
+            grid
+        };
+
+        let st_close = self.store.clone();
+        let st_backdrop = self.store.clone();
+
+        let body: AnyElement = if let Some(ref target_uid) = switch_target_uid {
+            let target = accounts.iter().find(|a| &a.uid == target_uid);
+            let target_name = target
+                .map(|a| {
+                    if a.name.trim().is_empty() {
+                        format!("UID {}", a.uid)
+                    } else {
+                        a.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| format!("UID {target_uid}"));
+            let target_avatar = target.map(|a| a.avatar.clone()).unwrap_or_default();
+            let has_pin = target.map(|a| a.has_pin).unwrap_or(false);
+            let prompt = if has_pin {
+                if lang.is_en() {
+                    format!("Enter 6-digit PIN for {target_name}")
+                } else {
+                    format!("Nhập mã PIN 6 số của {target_name}")
+                }
+            } else if lang.is_en() {
+                format!("Create a 6-digit PIN for {target_name} to protect switching")
+            } else {
+                format!("Tạo mã PIN 6 số riêng cho {target_name} để bảo vệ khi chuyển")
+            };
+            let st_back = self.store.clone();
+            let st_ok = self.store.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(render_avatar(
+                    &self.store,
+                    &target_avatar,
+                    &target_name,
+                    48.0,
+                    false,
+                    pal,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .text_center()
+                        .child(prompt),
+                )
+                .child(render_pin_dots(
+                    switch_pin_input.len(),
+                    !switch_pin_error.is_empty(),
+                ))
+                .when(!switch_pin_error.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.danger)
+                            .text_center()
+                            .child(switch_pin_error.clone()),
+                    )
+                })
+                .child(render_keypad("acct-sw", false, switch_busy))
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(action_btn(
+                            "acct-sw-back",
+                            t(lang, "Quay lại", "Back"),
+                            false,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                st_back.update(cx, |s, cx| {
+                                    if !s.switch_busy {
+                                        s.switch_target_uid = None;
+                                        s.switch_pin_input.clear();
+                                        s.switch_pin_error.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ))
+                        .child(action_btn(
+                            "acct-sw-confirm",
+                            if switch_busy {
+                                t(lang, "Đang chuyển…", "Switching…")
+                            } else {
+                                t(lang, "Chuyển tài khoản", "Switch account")
+                            },
+                            true,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::submit_switch_account_pin(st_ok.clone(), cx);
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else if let Some(ref setup_uid) = pin_setup_uid {
+            let target = accounts.iter().find(|a| &a.uid == setup_uid);
+            let target_name = target
+                .map(|a| {
+                    if a.name.trim().is_empty() {
+                        format!("UID {}", a.uid)
+                    } else {
+                        a.name.clone()
+                    }
+                })
+                .unwrap_or_else(|| format!("UID {setup_uid}"));
+            let step_title = match pin_setup_step {
+                0 => t(lang, "Nhập mã PIN hiện tại (6 số)", "Enter current 6-digit PIN"),
+                1 => t(lang, "Nhập mã PIN mới (6 số)", "Enter new 6-digit PIN"),
+                _ => t(lang, "Nhập lại mã PIN mới để xác nhận", "Re-enter new 6-digit PIN"),
+            };
+            let st_back = self.store.clone();
+            let st_ok = self.store.clone();
+
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .child(target_name),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.text)
+                        .text_center()
+                        .child(step_title),
+                )
+                .child(render_pin_dots(
+                    pin_setup_input.len(),
+                    !pin_setup_error.is_empty(),
+                ))
+                .when(!pin_setup_error.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(pal.danger)
+                            .text_center()
+                            .child(pin_setup_error.clone()),
+                    )
+                })
+                .child(render_keypad("acct-pin", true, switch_busy))
+                .child(
+                    div()
+                        .w_full()
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(action_btn(
+                            "acct-pin-back",
+                            t(lang, "Quay lại", "Back"),
+                            false,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                st_back.update(cx, |s, cx| {
+                                    if !s.switch_busy {
+                                        s.pin_setup_uid = None;
+                                        s.pin_setup_old.clear();
+                                        s.pin_setup_new.clear();
+                                        s.pin_setup_input.clear();
+                                        s.pin_setup_error.clear();
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ))
+                        .child(action_btn(
+                            "acct-pin-next",
+                            if pin_setup_step >= 2 {
+                                t(lang, "Lưu mã PIN", "Save PIN")
+                            } else {
+                                t(lang, "Tiếp tục", "Continue")
+                            },
+                            true,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::submit_account_pin_setup(st_ok.clone(), cx);
+                            },
+                        )),
+                )
+                .into_any_element()
+        } else {
+            let mut list = div().flex().flex_col().gap(px(8.0)).max_h(px(320.0));
+            for acc in &accounts {
+                let acc_uid = acc.uid.clone();
+                let acc_name = if acc.name.trim().is_empty() {
+                    format!("UID {}", acc.uid)
+                } else {
+                    acc.name.clone()
+                };
+                let acc_active = acc.active;
+                let acc_has_pin = acc.has_pin;
+
+                let st_pick = self.store.clone();
+                let uid_pick = acc_uid.clone();
+                let st_pin = self.store.clone();
+                let uid_pin = acc_uid.clone();
+                let st_rm = self.store.clone();
+                let uid_rm = acc_uid.clone();
+
+                let mut row = div()
+                    .id(SharedString::from(format!("acct-row-{}", acc.uid)))
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(9.0))
+                    .rounded(px(11.0))
+                    .bg(if acc_active {
+                        pal.accent_soft
+                    } else {
+                        pal.surface2
+                    })
+                    .border_1()
+                    .border_color(if acc_active {
+                        pal.accent_border
+                    } else {
+                        pal.border
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .when(!acc_active, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_pick.update(cx, |s, cx| {
+                                    s.switch_target_uid = Some(uid_pick.clone());
+                                    s.switch_pin_input.clear();
+                                    s.switch_pin_error.clear();
+                                    cx.notify();
+                                });
+                            })
+                    })
+                    .child(render_avatar(
+                        &self.store,
+                        &acc.avatar,
+                        &acc_name,
+                        36.0,
+                        false,
+                        pal,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(acc_name),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(if acc_active {
+                                        pal.accent_fg
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .child(format!(
+                                        "{} · {}",
+                                        if acc_active {
+                                            t(lang, "Đang hoạt động", "Active")
+                                        } else {
+                                            t(lang, "Bấm để chuyển", "Click to switch")
+                                        },
+                                        if acc_has_pin {
+                                            t(lang, "Đã đặt mã PIN", "PIN set")
+                                        } else {
+                                            t(lang, "Chưa đặt mã PIN", "No PIN")
+                                        }
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("acct-pin-btn-{}", acc.uid)))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_pin.update(cx, |s, cx| {
+                                    s.pin_setup_uid = Some(uid_pin.clone());
+                                    s.pin_setup_step = if acc_has_pin { 0 } else { 1 };
+                                    s.pin_setup_old.clear();
+                                    s.pin_setup_new.clear();
+                                    s.pin_setup_input.clear();
+                                    s.pin_setup_error.clear();
+                                    cx.notify();
+                                });
+                            })
+                            .child(icon(IconKind::Lock, 12.0, pal.text2))
+                            .child(if acc_has_pin {
+                                t(lang, "Đổi PIN", "Change PIN")
+                            } else {
+                                t(lang, "Đặt PIN", "Set PIN")
+                            }),
+                    );
+
+                if !acc_active {
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("acct-rm-btn-{}", acc.uid)))
+                            .size(px(28.0))
+                            .rounded(px(7.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hexa(0xf05d67, 0.16)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                social_actions::remove_saved_account_now(
+                                    st_rm.clone(),
+                                    uid_rm.clone(),
+                                    false,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Trash, 13.0, pal.danger)),
+                    );
+                }
+
+                list = list.child(row);
+            }
+
+            let st_add = self.store.clone();
+            let st_done = self.store.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(list)
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Mỗi tài khoản có kho tin nhắn và mã PIN 6 số riêng. Khi chuyển tài khoản cần nhập đúng mã PIN của tài khoản đó.",
+                            "Each account has its own message store and 6-digit PIN required when switching.",
+                        )),
+                )
+                .child(
+                    div()
+                        .pt(px(10.0))
+                        .border_t_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(action_btn(
+                            "acct-add-new",
+                            t(lang, "+ Thêm tài khoản", "+ Add account"),
+                            true,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::begin_add_account_now(st_add.clone(), cx);
+                            },
+                        ))
+                        .child(action_btn(
+                            "acct-close-btn",
+                            t(lang, "Đóng", "Close"),
+                            false,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::close_account_switcher(st_done.clone(), cx);
+                            },
+                        )),
+                )
+                .into_any_element()
+        };
+
+        let card = div()
+            .id("account-switcher-card")
+            .w(px(430.0))
+            .max_w(px(460.0))
+            .rounded(px(16.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .p(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(modal_header(
+                t(lang, "Chuyển tài khoản DPZalo", "Switch DPZalo Account"),
+                pal,
+                move |_, cx| {
+                    social_actions::close_account_switcher(st_close.clone(), cx);
+                },
+            ))
+            .child(body);
+
+        modal_backdrop(
+            "account-switcher-backdrop",
+            pal,
+            move |_, cx| {
+                social_actions::close_account_switcher(st_backdrop.clone(), cx);
+            },
+            card,
+        )
+    }
+
     // =========================================================================
     // 11. LabelManagerModal — Quản lý thẻ phân loại (Tạo / Đổi tên / Đổi màu / Xoá)
     // =========================================================================
@@ -4694,6 +5290,7 @@ impl Render for GlobalModalsView {
             msg_preview_modal,
             logout_confirm,
             logout_wipe,
+            account_switcher_open,
             label_manager_open,
         ) = {
             let s = self.store.read(cx);
@@ -4721,6 +5318,7 @@ impl Render for GlobalModalsView {
                 s.msg_preview_modal.clone(),
                 s.logout_confirm,
                 s.logout_wipe,
+                s.account_switcher_open,
                 s.label_manager_open,
             )
         };
@@ -4859,6 +5457,9 @@ impl Render for GlobalModalsView {
         }
         if logout_confirm {
             layers.push(self.render_logout_confirm_modal(logout_wipe, lang, pal));
+        }
+        if account_switcher_open {
+            layers.push(self.render_account_switcher_modal(lang, pal, cx));
         }
         if label_manager_open {
             layers.push(self.render_label_manager_modal(lang, pal, cx));

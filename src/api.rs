@@ -649,8 +649,50 @@ pub async fn qr_cancel() -> Result<(), String> {
     core().qr_cancel().await
 }
 
+pub use zalo_app::accounts::{AccountSummary, ACCOUNT_PIN_DIGITS};
+
 pub async fn logout(wipe: bool) -> Result<(), String> {
     core().logout(wipe).await
+}
+
+pub fn list_saved_accounts() -> Vec<AccountSummary> {
+    core().list_saved_accounts()
+}
+
+pub fn update_saved_account_profile(uid: &str, name: &str, avatar: &str) {
+    core().update_saved_account_profile(uid, name, avatar);
+}
+
+pub fn set_saved_account_pin(
+    uid: &str,
+    current_pin: Option<&str>,
+    new_pin: &str,
+) -> Result<(), String> {
+    core().set_saved_account_pin(uid, current_pin, new_pin)
+}
+
+pub async fn switch_account(target_uid: &str, pin: &str) -> Result<String, String> {
+    let v = core().switch_account(target_uid, pin).await?;
+    Ok(v.get("uid")
+        .and_then(|x| x.as_str())
+        .unwrap_or(target_uid)
+        .to_string())
+}
+
+pub async fn begin_add_account() -> Result<Option<String>, String> {
+    core().begin_add_account().await
+}
+
+pub async fn restore_account_without_pin(target_uid: &str) -> Result<String, String> {
+    let v = core().restore_account_without_pin(target_uid).await?;
+    Ok(v.get("uid")
+        .and_then(|x| x.as_str())
+        .unwrap_or(target_uid)
+        .to_string())
+}
+
+pub async fn remove_saved_account(target_uid: &str, wipe: bool) -> Result<(), String> {
+    core().remove_saved_account(target_uid, wipe).await
 }
 
 // ---------------------------------------------------------------------------

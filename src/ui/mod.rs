@@ -734,6 +734,93 @@ impl RootShell {
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
 
+        // Khi modal Chuyển tài khoản đang ở màn nhập mã PIN 6 số: hỗ trợ gõ trực tiếp 0-9, Backspace, Enter, Escape.
+        {
+            let (acct_open, in_switch_pin, in_setup_pin, busy) = {
+                let s = self.store.read(cx);
+                (
+                    s.account_switcher_open,
+                    s.switch_target_uid.is_some(),
+                    s.pin_setup_uid.is_some(),
+                    s.switch_busy,
+                )
+            };
+            if acct_open && (in_switch_pin || in_setup_pin) && !ctrl_or_cmd {
+                if key == "escape" {
+                    if !busy {
+                        self.store.update(cx, |s, cx| {
+                            if in_switch_pin {
+                                s.switch_target_uid = None;
+                                s.switch_pin_input.clear();
+                                s.switch_pin_error.clear();
+                            } else {
+                                s.pin_setup_uid = None;
+                                s.pin_setup_old.clear();
+                                s.pin_setup_new.clear();
+                                s.pin_setup_input.clear();
+                                s.pin_setup_error.clear();
+                            }
+                            cx.notify();
+                        });
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if !busy {
+                    if key == "backspace" {
+                        self.store.update(cx, |s, cx| {
+                            if in_switch_pin {
+                                s.switch_pin_input.pop();
+                                s.switch_pin_error.clear();
+                            } else {
+                                s.pin_setup_input.pop();
+                                s.pin_setup_error.clear();
+                            }
+                            cx.notify();
+                        });
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key == "enter" {
+                        if in_switch_pin {
+                            crate::app::social_actions::submit_switch_account_pin(self.store.clone(), cx);
+                        } else {
+                            crate::app::social_actions::submit_account_pin_setup(self.store.clone(), cx);
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if key.len() == 1 && key.bytes().all(|b| b.is_ascii_digit()) {
+                        let mut auto_submit = false;
+                        self.store.update(cx, |s, cx| {
+                            let (buf, err) = if in_switch_pin {
+                                (&mut s.switch_pin_input, &mut s.switch_pin_error)
+                            } else {
+                                (&mut s.pin_setup_input, &mut s.pin_setup_error)
+                            };
+                            err.clear();
+                            if buf.len() < crate::api::ACCOUNT_PIN_DIGITS {
+                                buf.push_str(key);
+                                if buf.len() == crate::api::ACCOUNT_PIN_DIGITS {
+                                    auto_submit = true;
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if auto_submit {
+                            if in_switch_pin {
+                                crate::app::social_actions::submit_switch_account_pin(self.store.clone(), cx);
+                            } else {
+                                crate::app::social_actions::submit_account_pin_setup(self.store.clone(), cx);
+                            }
+                        }
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+            }
+        }
+
         if key == "escape" {
             if self.droplet_dragging {
                 self.cancel_droplet_drag(cx);
@@ -787,6 +874,7 @@ impl RootShell {
                     || s.sticker_preview_pack.is_some()
                     || s.msg_preview_modal.is_some()
                     || s.logout_confirm
+                    || s.account_switcher_open
                     || s.react_detail.is_some()
                     || s.msg_detail.is_some()
                     || s.create_group_open
