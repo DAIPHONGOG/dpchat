@@ -787,10 +787,16 @@ impl AppCore {
                 copied_size = std::fs::metadata(dest_path).ok().map(|m| m.len());
             }
         }
-        let size_bytes = match copied_size {
+        let mut size_bytes = match copied_size {
             Some(sz) => sz,
             None => self.stream_download_to_path(url, dest_path).await?,
         };
+        let dest_for_jxl = dest_path.to_path_buf();
+        if let Ok(Ok(Some(new_sz))) =
+            tokio::task::spawn_blocking(move || transcode_jxl_file_to_target(&dest_for_jxl)).await
+        {
+            size_bytes = new_sz;
+        }
 
         // Chỉ ghi vào `local_files` nếu đích nằm ngay trong kho nội bộ `accounts/<uid>/files/`;
         // đường dẫn xuất ra ngoài ("Save As") không bao giờ được ghi đè đường dẫn kho quản lý nội bộ.
@@ -2482,6 +2488,71 @@ pub(crate) fn normalize_image_for_upload(path: &Path, tmp_dir: &Path) -> PathBuf
         }
     }
     path.to_path_buf()
+}
+
+fn is_jxl_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0x0A)
+        || (bytes.len() >= 12 && &bytes[..12] == b"\x00\x00\x00\x0cJXL \r\n\x87\n")
+}
+
+/// Nếu tệp tại `dest_path` thực chất chứa dữ liệu JPEG XL (từ CDN Zalo) nhưng người dùng
+/// lưu dưới đuôi ảnh phổ biến (`.jpg`/`.jpeg`/`.png`/`.webp`/`.bmp`), giải mã bằng `jxl-oxide`
+/// và xuất lại đúng định dạng đích để mở được ngay trên Windows Photos / mọi ứng dụng.
+fn transcode_jxl_file_to_target(dest_path: &Path) -> Result<Option<u64>, String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp") {
+        return Ok(None);
+    }
+    let is_jxl = std::fs::File::open(dest_path)
+        .ok()
+        .and_then(|mut f| {
+            use std::io::Read as _;
+            let mut hdr = [0u8; 16];
+            let n = f.read(&mut hdr).ok()?;
+            Some(is_jxl_magic(&hdr[..n]))
+        })
+        .unwrap_or(false);
+    if !is_jxl {
+        return Ok(None);
+    }
+    let img = decode_jxl_image(dest_path)?;
+    let tmp = dest_path.with_extension(format!("jxlconv.{}", nonce()));
+    let encode_res: Result<(), String> = match ext.as_str() {
+        "png" => img
+            .save_with_format(&tmp, image::ImageFormat::Png)
+            .map_err(|e| e.to_string()),
+        "webp" => img
+            .save_with_format(&tmp, image::ImageFormat::WebP)
+            .map_err(|e| e.to_string()),
+        "bmp" => img
+            .save_with_format(&tmp, image::ImageFormat::Bmp)
+            .map_err(|e| e.to_string()),
+        _ => {
+            let rgb = img.to_rgb8();
+            std::fs::File::create(&tmp)
+                .map_err(|e| e.to_string())
+                .and_then(|mut f| {
+                    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut f, 92);
+                    enc.encode_image(&rgb).map_err(|e| e.to_string())
+                })
+        }
+    };
+    if let Err(e) = encode_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    // Trên Windows `rename` sẽ báo lỗi nếu tệp đích đang tồn tại; xoá đích trước khi đổi tên.
+    let _ = std::fs::remove_file(dest_path);
+    if let Err(e) = std::fs::rename(&tmp, dest_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    let new_sz = std::fs::metadata(dest_path).map(|m| m.len()).unwrap_or(0);
+    Ok(Some(new_sz))
 }
 
 fn decode_jxl_image(path: &std::path::Path) -> Result<image::DynamicImage, String> {

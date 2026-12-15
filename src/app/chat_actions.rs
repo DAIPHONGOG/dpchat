@@ -6921,10 +6921,30 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
         });
         return;
     }
-    let name_clean = if name.trim().is_empty() {
+    let raw_name = if name.trim().is_empty() {
         file_name_hint("file", "", &url)
     } else {
         name.trim().to_string()
+    };
+    // CDN Zalo mặc định trả ảnh JPEG XL (`.jxl`) nhưng Windows Photos không mở trực tiếp;
+    // đổi đuôi gợi ý sang `.jpg` để `export_media_to_path` tự động giải mã & lưu chuẩn JPEG.
+    let name_clean = {
+        let p = Path::new(&raw_name);
+        let is_jxl = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("jxl"))
+            .unwrap_or(false);
+        if is_jxl {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("image");
+            format!("{stem}.jpg")
+        } else {
+            raw_name
+        }
     };
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
