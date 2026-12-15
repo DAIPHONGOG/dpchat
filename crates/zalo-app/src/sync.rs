@@ -32,11 +32,11 @@ const SINGLE_PASS_RECENT: bool = true;
 /// Chạy đa vòng liên tục (nhiều chunk nhỏ <= 3.6 KB, KHÔNG release giữa các chunk) để
 /// đồng bộ tới `MAX_SYNC_CONVS` hội thoại gần nhất mà không chạm giới hạn khung WS ~4 KB.
 const SINGLE_MESSAGE_ROUND: bool = false;
-/// Số hội thoại mỗi đợt yêu cầu (28 hội thoại, dưới ngưỡng 30 query/frame và < 4 KB khung WS).
-const FIRST_CHUNK_CONVS: usize = 28;
-/// Trần tối đa số phiên `syncId` mở song song trên máy chủ (`<= 5`).
-const MAX_OPEN_MESSAGE_SIDS: usize = 4;
-/// Giới hạn tổng số hội thoại gần nhất đồng bộ (10 đợt × 25 = 250 hội thoại gần nhất, tránh
+/// Số hội thoại mỗi đợt yêu cầu (20 hội thoại, nhẹ cho Zalo mobile và < 4 KB khung WS).
+const FIRST_CHUNK_CONVS: usize = 20;
+/// Trần tối đa số phiên `syncId` mở song song trên máy chủ (`2` để tránh nghẽn hàng đợi mobile).
+const MAX_OPEN_MESSAGE_SIDS: usize = 2;
+/// Giới hạn tổng số hội thoại gần nhất đồng bộ (250 hội thoại gần nhất, tránh
 /// tốn nhiều phút kéo các hội thoại chết nhiều năm trước ở tài khoản 700+ hội thoại).
 const MAX_SYNC_CONVS: usize = 250;
 /// Trần cứng kích thước JSON body của `CMD_SYNC_REQUEST` (máy chủ WS Zalo ngắt ngay nếu > ~4.096 B).
@@ -46,7 +46,7 @@ const FIRST_CHUNK_PRIORITY: i32 = 1;
 /// Khoảng cách tối thiểu giữa 2 lần phát `sync-progress` trong lúc tải batch nhanh (tránh lag UI).
 const EMIT_THROTTLE_MS: u64 = 250;
 /// Không có gói/trạng thái nào trong bao lâu thì coi như điện thoại đã đóng.
-const IDLE_TIMEOUT_SECS: u64 = 120;
+const IDLE_TIMEOUT_SECS: u64 = 180;
 const IDLE_TIMEOUT_MOBILE_IDLE_SECS: u64 = 180;
 /// Điện thoại đang chuẩn bị dữ liệu (`status == 4`) có thể mất vài phút với kho tin lớn.
 const IDLE_TIMEOUT_PREPARING_SECS: u64 = 300;
@@ -1391,7 +1391,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                 let batch = core_sync::parse_upload_batch(&data);
                 {
                     let Ok(mut st) = mgr.lock() else { return };
-                    let is_known = st.sync_id == sid || st.sessions.contains_key(sid);
+                    let is_known = is_active_sync_id(&st, sid);
                     if !is_known || !st.running {
                         drop(st);
                         release_unknown_orphan_sid(core, sid);
@@ -1533,7 +1533,10 @@ fn is_active_sync_id(st: &Inner, sid: &str) -> bool {
     if st.phase == "conversation" {
         st.sync_id == sid
     } else {
-        st.sessions.contains_key(sid)
+        st.sessions
+            .get(sid)
+            .map(|s| (!s.done && !s.released) || s.record.is_some())
+            .unwrap_or(false)
     }
 }
 
@@ -1760,14 +1763,40 @@ async fn worker(
             Ok(None) => return,
             Err(_) => {}
         }
-        if let Some((_, t)) = deferred.first() {
+        if let Some((expired_sid, is_conv_phase)) = deferred.first().and_then(|(q, t)| {
             if t.elapsed() > Duration::from_secs(30) {
+                let conv_phase = mgr
+                    .lock()
+                    .map(|s| s.phase == "conversation")
+                    .unwrap_or(true);
+                Some((q.batch.sync_id.clone(), conv_phase))
+            } else {
+                None
+            }
+        }) {
+            if is_conv_phase {
                 fail(
                     &core,
                     "Không nhận được metadata của phiên đồng bộ — thử lại.",
                 );
                 return;
             }
+            let before = deferred.len();
+            deferred.retain(|(q, _)| {
+                if q.batch.sync_id == expired_sid {
+                    finish_queued_batch(&mgr, &expired_sid);
+                    false
+                } else {
+                    true
+                }
+            });
+            let dropped = before.saturating_sub(deferred.len());
+            slog(
+                &core,
+                format!(
+                    "DROP {dropped} deferred batches without metadata sid={expired_sid} (giữ phiên sync tiếp tục)"
+                ),
+            );
         }
         let running = mgr.lock().map(|s| s.running).unwrap_or(false);
         if !running {
@@ -1783,7 +1812,7 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
     let mut last_wakeup: Option<Instant> = None;
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let (running, status_code, idle, sid, batches, can_finish_partial) = {
+        let (running, phase, status_code, idle, sid, batches, can_finish_partial) = {
             let Ok(st) = mgr.lock() else { return };
             if !st.running || st.run_gen != expected_gen {
                 return;
@@ -1800,6 +1829,7 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
             };
             (
                 st.running,
+                st.phase.clone(),
                 st.status_code,
                 idle,
                 active_sid,
@@ -1852,6 +1882,12 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
                 ),
             );
         }
+        if phase == "conversation" && idle.as_secs() >= 30 && status_code != 3 {
+            set_status(
+                &core,
+                "Đang chờ Zalo trên điện thoại phản hồi — hãy mở app Zalo trên điện thoại…",
+            );
+        }
         let limit = match status_code {
             3 => IDLE_TIMEOUT_CONFIRM_SECS,
             4 => IDLE_TIMEOUT_PREPARING_SECS,
@@ -1859,6 +1895,10 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
             _ => IDLE_TIMEOUT_SECS,
         };
         if idle.as_secs() > limit {
+            if can_finish_partial {
+                complete_synced_so_far(&core, "idle_timeout_after_bulk");
+                return;
+            }
             if try_retry_sync_type_zero(&core, "timeout") {
                 tracked_sid.clear();
                 wakeup_count = 0;
@@ -1867,7 +1907,7 @@ async fn watchdog(core: Arc<AppCore>, mgr: Arc<SyncManager>, expected_gen: u64) 
             }
             fail(
                 &core,
-                "Điện thoại không phản hồi (ứng dụng Zalo trên điện thoại có thể đã bị đóng). Thử lại.",
+                "Điện thoại không phản hồi (hãy mở lại app Zalo trên điện thoại rồi thử lại).",
             );
             return;
         }
@@ -2953,7 +2993,7 @@ async fn reprepare_stalled_sessions(core: &Arc<AppCore>, mgr: &Arc<SyncManager>)
                 if sess.done || sess.queued_batches > 0 || sess.received_last {
                     continue;
                 }
-                let stall_secs = if sess.status_code == 4 { 90 } else { 45 };
+                let stall_secs = if sess.status_code == 4 { 150 } else { 90 };
                 if sess.last_activity.elapsed() < Duration::from_secs(stall_secs) {
                     continue;
                 }
@@ -4505,9 +4545,9 @@ mod tests {
         core.set_ws_out(ws_tx);
 
         let ik = new_keypair().expect("ik");
-        // 130 hội thoại -> chia thành 5 gói (28, 28, 28, 28, 18):
-        // 4 gói đầu được gửi chuẩn bị UPFRONT cùng lúc; gói 5 chỉ bơm khi gói 0 hoàn tất!
-        let convs: Vec<Conversation> = (1..=130)
+        // 50 hội thoại -> chia thành 3 gói (20, 20, 10):
+        // 2 gói đầu (`MAX_OPEN_MESSAGE_SIDS`) được gửi chuẩn bị UPFRONT cùng lúc; gói 3 chỉ bơm khi gói 0 hoàn tất!
+        let convs: Vec<Conversation> = (1..=50)
             .map(|i| make_conv(&format!("oneone/u{i:03}"), 1, i as u64 * 1000))
             .collect();
 
@@ -4554,15 +4594,12 @@ mod tests {
         assert_eq!(init_reqs[1]["data"]["syncType"], 0);
         assert_eq!(init_reqs[0]["data"]["ussidx"], 1);
         assert_eq!(init_reqs[1]["data"]["ussidx"], 2);
-        assert_eq!(init_reqs[3]["data"]["ussidx"], 4);
 
         let sid0 = init_reqs[0]["data"]["syncId"].as_str().unwrap().to_string();
         let sid1 = init_reqs[1]["data"]["syncId"].as_str().unwrap().to_string();
-        let sid2 = init_reqs[2]["data"]["syncId"].as_str().unwrap().to_string();
-        let sid3 = init_reqs[3]["data"]["syncId"].as_str().unwrap().to_string();
 
-        // Gói 0 xong (còn gói 4 trong pending_chunks) -> retire sid0 bằng RELEASE_OUTDATED (3)
-        // + lập tức gửi CMD_SYNC_REQUEST cho gói 4 (18 hội thoại cuối).
+        // Gói 0 xong (còn gói 2 trong pending_chunks) -> retire sid0 bằng RELEASE_OUTDATED (3)
+        // + lập tức gửi CMD_SYNC_REQUEST cho gói 2 (10 hội thoại cuối).
         {
             let mut st = core.sync.lock().unwrap();
             let s = st.sessions.get_mut(&sid0).unwrap();
@@ -4571,7 +4608,7 @@ mod tests {
         }
         maybe_finish_round(&core, &core.sync, &sid0)
             .await
-            .expect("chunk 0 done -> pump chunk 4");
+            .expect("chunk 0 done -> pump chunk 2");
 
         let mut sent_after_0 = Vec::new();
         while let Ok(frame) = ws_rx.try_recv() {
@@ -4585,25 +4622,23 @@ mod tests {
         assert_eq!(rel0.len(), 1);
         assert_eq!(rel0[0]["data"]["syncId"], sid0);
         assert_eq!(rel0[0]["data"]["reason"], core_sync::RELEASE_OUTDATED);
-        let req4: Vec<Value> = sent_after_0
+        let req2: Vec<Value> = sent_after_0
             .iter()
             .filter(|(cmd, _, _)| *cmd == core_sync::CMD_SYNC_REQUEST)
             .map(|(_, _, b)| serde_json::from_str::<Value>(b).unwrap())
             .collect();
-        assert_eq!(req4.len(), 1);
-        assert_eq!(req4[0]["data"]["req"]["queries"].as_array().unwrap().len(), 18);
-        let sid4 = req4[0]["data"]["syncId"].as_str().unwrap().to_string();
+        assert_eq!(req2.len(), 1);
+        assert_eq!(req2[0]["data"]["req"]["queries"].as_array().unwrap().len(), 10);
+        let sid2 = req2[0]["data"]["syncId"].as_str().unwrap().to_string();
 
-        // Hoàn tất các gói còn lại (1, 2, 3, 4) -> chỉ gửi RELEASE_SUCCESS 1 lần duy nhất ở cuối!
-        for sid in [&sid1, &sid2, &sid3] {
-            {
-                let mut st = core.sync.lock().unwrap();
-                let s = st.sessions.get_mut(sid).unwrap();
-                s.round_last = Some(0);
-                s.round_seen.insert(0);
-            }
-            maybe_finish_round(&core, &core.sync, sid).await.unwrap();
+        // Hoàn tất các gói còn lại (1, 2) -> chỉ gửi RELEASE_SUCCESS 1 lần duy nhất ở cuối!
+        {
+            let mut st = core.sync.lock().unwrap();
+            let s = st.sessions.get_mut(&sid1).unwrap();
+            s.round_last = Some(0);
+            s.round_seen.insert(0);
         }
+        maybe_finish_round(&core, &core.sync, &sid1).await.unwrap();
         let mut sent_mid = Vec::new();
         while let Ok(frame) = ws_rx.try_recv() {
             sent_mid.push(frame);
@@ -4615,11 +4650,11 @@ mod tests {
 
         {
             let mut st = core.sync.lock().unwrap();
-            let s = st.sessions.get_mut(&sid4).unwrap();
+            let s = st.sessions.get_mut(&sid2).unwrap();
             s.round_last = Some(0);
             s.round_seen.insert(0);
         }
-        maybe_finish_round(&core, &core.sync, &sid4)
+        maybe_finish_round(&core, &core.sync, &sid2)
             .await
             .expect("all chunks done");
 
@@ -4632,16 +4667,14 @@ mod tests {
             .filter(|(cmd, _, _)| *cmd == core_sync::CMD_SYNC_RELEASE)
             .map(|(_, _, b)| serde_json::from_str::<Value>(b).unwrap())
             .collect();
-        assert_eq!(releases.len(), 4);
+        assert_eq!(releases.len(), 2);
         assert_eq!(releases[0]["data"]["reason"], core_sync::RELEASE_OUTDATED);
-        assert_eq!(releases[1]["data"]["reason"], core_sync::RELEASE_OUTDATED);
-        assert_eq!(releases[2]["data"]["reason"], core_sync::RELEASE_OUTDATED);
-        assert_eq!(releases[3]["data"]["reason"], core_sync::RELEASE_SUCCESS);
+        assert_eq!(releases[1]["data"]["reason"], core_sync::RELEASE_SUCCESS);
         let st = core.sync.lock().unwrap();
         assert!(st.done && !st.running);
-        assert_eq!(st.final_finished_count, 130);
-        assert_eq!(progress_json(&st)["finished_conversations"], 130);
-        assert_eq!(progress_json(&st)["conversations"], 130);
+        assert_eq!(st.final_finished_count, 50);
+        assert_eq!(progress_json(&st)["finished_conversations"], 50);
+        assert_eq!(progress_json(&st)["conversations"], 50);
         assert!(st.convs.is_empty(), "convs phải được giải phóng sau khi sync xong");
         assert!(st.sessions.is_empty(), "sessions phải được giải phóng sau khi sync xong");
         assert!(st.finished.is_empty(), "finished set phải được giải phóng sau khi sync xong");
