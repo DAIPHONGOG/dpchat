@@ -213,16 +213,16 @@ impl AppCore {
         Ok(begun)
     }
 
-    /// Bắt đầu luồng đăng nhập mã QR qua cổng xác thực Web chính thức (`id.zalo.me`).
-    /// Poll loop chạy nền và emit `qr-status`/`qr-done`.
+    /// Bắt đầu luồng đăng nhập mã QR qua cổng xác thực Web chính thức (`id.zalo.me`)
+    /// sử dụng `WebQrSession` (RFC 6265 `Jar` tách sạch theo domain).
     pub async fn qr_start(&self) -> Result<Value, String> {
-        eprintln!("[qr] qr_start (webqr id.zalo.me flow)");
+        eprintln!("[qr] qr_start (webqr id.zalo.me RFC6265 jar flow)");
         self.reset_account_caches();
-        let client = zalo_core::webqr::web_qr_client().map_err(|e| e.to_string())?;
+        let session = zalo_core::webqr::new_web_qr_session().map_err(|e| e.to_string())?;
         {
             let mut ctx = Self::lock(&self.ctx)?;
             *ctx = create_pc_context(None);
-            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
+            ctx.imei = Some(zalo_core::utils::new_imei(zalo_core::webqr::WEB_UA));
             ctx.secret_key = None;
             ctx.uid = None;
         }
@@ -230,10 +230,12 @@ impl AppCore {
         let generation = self.next_qr_generation();
         self.set_last_status(json!({"state": "starting"}));
 
-        let wqr = zalo_core::webqr::request_qr(&client).await.map_err(|e| {
-            eprintln!("[webqr] request_qr thất bại: {e}");
-            e.to_string()
-        })?;
+        let wqr = zalo_core::webqr::request_qr_session(&session)
+            .await
+            .map_err(|e| {
+                eprintln!("[webqr] request_qr_session thất bại: {e}");
+                e.to_string()
+            })?;
         eprintln!(
             "[webqr] QR ok img_len={} ver={}",
             wqr.image_b64.len(),
@@ -245,7 +247,7 @@ impl AppCore {
 
         let core = self.clone();
         tokio::spawn(async move {
-            core.web_qr_poll_loop(client, wqr, generation).await;
+            core.web_qr_poll_loop(session, wqr, generation).await;
         });
 
         Ok(json!({
@@ -257,7 +259,7 @@ impl AppCore {
 
     async fn web_qr_poll_loop(
         self,
-        client: HttpClient,
+        session: zalo_core::webqr::WebQrSession,
         mut wqr: zalo_core::webqr::WebQr,
         generation: u64,
     ) {
@@ -274,7 +276,7 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match zalo_core::webqr::poll_scan(&client, &wqr).await {
+            match zalo_core::webqr::poll_scan_session(&session, &wqr).await {
                 Ok(zalo_core::webqr::WebQrStatus::Rotated { code, image_b64 }) => {
                     eprintln!("[webqr] nhận mã QR xoay bước 2 (status=4) -> cập nhật code & UI");
                     wqr.code = code;
@@ -303,14 +305,14 @@ impl AppCore {
                     self.emit_status(json!({"state": "waiting"}));
                 }
                 Err(e) => {
-                    eprintln!("[webqr] poll_scan err: {e}");
+                    eprintln!("[webqr] poll_scan_session err: {e}");
                 }
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
         let confirm_deadline = Instant::now() + Duration::from_secs(90);
-        loop {
+        let check_session_url = loop {
             if generation != self.current_qr_generation() {
                 return;
             }
@@ -322,29 +324,31 @@ impl AppCore {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match zalo_core::webqr::poll_confirm(&client, &wqr).await {
-                Ok(zalo_core::webqr::WebQrStatus::Confirmed) => {
-                    break;
-                }
-                Ok(zalo_core::webqr::WebQrStatus::Declined) => {
-                    self.emit_status(json!({
-                        "state": "error",
-                        "message": "Bạn đã từ chối đăng nhập trên điện thoại.",
-                    }));
-                    return;
-                }
-                Ok(zalo_core::webqr::WebQrStatus::Expired) => {
-                    self.emit_status(json!({"state": "expired"}));
-                    return;
-                }
-                Ok(_) => {}
-                Err(e) => eprintln!("[webqr] poll_confirm err: {e}"),
+            match zalo_core::webqr::poll_confirm_session(&session, &wqr).await {
+                Ok(res) => match res.status {
+                    zalo_core::webqr::WebQrStatus::Confirmed => {
+                        break res.check_session_url;
+                    }
+                    zalo_core::webqr::WebQrStatus::Declined => {
+                        self.emit_status(json!({
+                            "state": "error",
+                            "message": "Bạn đã từ chối đăng nhập trên điện thoại.",
+                        }));
+                        return;
+                    }
+                    zalo_core::webqr::WebQrStatus::Expired => {
+                        self.emit_status(json!({"state": "expired"}));
+                        return;
+                    }
+                    _ => {}
+                },
+                Err(e) => eprintln!("[webqr] poll_confirm_session err: {e}"),
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
-        }
+        };
 
         self.emit_status(json!({"state": "confirmed"}));
-        eprintln!("[webqr] confirmed -> complete_web_login");
+        eprintln!("[webqr] confirmed -> complete_web_login_session");
 
         let mut work_ctx = match Self::lock(&self.ctx) {
             Ok(ctx) => ctx.clone(),
@@ -353,12 +357,18 @@ impl AppCore {
                 return;
             }
         };
-        match zalo_core::webqr::complete_web_login(&mut work_ctx).await {
+        match zalo_core::webqr::complete_web_login_session(
+            &session,
+            check_session_url.as_deref(),
+            &mut work_ctx,
+        )
+        .await
+        {
             Ok(sess) => {
                 self.finalize_logged_session(sess, work_ctx, Value::Null);
             }
             Err(e) => {
-                eprintln!("[webqr] complete_web_login thất bại: {e}");
+                eprintln!("[webqr] complete_web_login_session thất bại: {e}");
                 self.emit_status(json!({"state": "error", "message": e.to_string()}));
             }
         }

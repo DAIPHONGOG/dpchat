@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const DEFAULT_API_TYPE: i32 = 30;
-pub const DEFAULT_API_VERSION: i32 = 685;
+pub const DEFAULT_API_VERSION: i32 = 695;
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0";
 pub const DEFAULT_LANGUAGE: &str = "vi";
