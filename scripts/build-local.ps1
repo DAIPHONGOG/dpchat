@@ -124,13 +124,25 @@ $ZipOut = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipOut -Force
 
-$iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
-if (Test-Path $iscc) {
+$iscc = @(
+    "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+    "C:\Program Files\Inno Setup 6\ISCC.exe",
+    (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
+) | Where-Object { Test-Path $_ } | Select-Object -First 1
+if ($iscc) {
     Write-Host "[build-local] Đóng gói dist\DPZalo-Setup-x64.exe (Inno Setup 6)..." -ForegroundColor Cyan
     & $iscc "/DMyAppVersion=$Version" "packaging\windows\zalux.iss"
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup đóng gói thất bại" }
 } else {
     Write-Host "[build-local] Không thấy Inno Setup 6 — bỏ qua DPZalo-Setup-x64.exe." -ForegroundColor Yellow
+}
+
+$localInstalled = Join-Path $env:LOCALAPPDATA "Programs\DPZalo\dpzalo.exe"
+if (Test-Path (Split-Path $localInstalled -Parent)) {
+    Write-Host "[build-local] Đồng bộ dpzalo.exe v$Version vào %LOCALAPPDATA%\Programs\DPZalo..." -ForegroundColor Cyan
+    Stop-Process -Name "dpzalo" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    Copy-Item "target\release\dpzalo.exe" $localInstalled -Force
 }
 
 Write-Host "[build-local] HOÀN TẤT BUILD DPZalo v$Version!" -ForegroundColor Green
