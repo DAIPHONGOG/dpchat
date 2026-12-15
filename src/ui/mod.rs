@@ -855,6 +855,7 @@ impl RootShell {
                     || s.settings_open
                     || s.sync_open
                     || s.storage_modal_open
+                    || s.legacy_import_open
                     || s.contact_manager_open.is_some()
                     || s.label_manager_open
                     || s.profile_modal_open

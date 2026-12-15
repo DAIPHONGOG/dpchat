@@ -3256,3 +3256,368 @@ pub fn todo_from_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     };
     todo_create_now(store, content, tid, cx);
 }
+
+// ============================================================================
+// Quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/Zalux & ZaloPC)
+// ============================================================================
+
+pub fn open_legacy_import_modal(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.settings_open = false;
+        s.storage_modal_open = false;
+        s.legacy_import_open = true;
+        cx.notify();
+    });
+}
+
+pub fn close_legacy_import_modal(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if let Some(flag) = s.legacy_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        s.legacy_scanning = false;
+        s.legacy_importing = false;
+        s.legacy_import_open = false;
+        cx.notify();
+    });
+}
+
+pub fn cancel_legacy_operation(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if let Some(flag) = &s.legacy_cancel {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        s.legacy_scan_status = t(s.lang(), "Đang dừng...", "Stopping...").to_string();
+        s.legacy_import_status = t(s.lang(), "Đang dừng...", "Stopping...").to_string();
+        cx.notify();
+    });
+}
+
+pub fn toggle_legacy_source(store: Entity<AppStore>, id: String, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if s.legacy_importing {
+            return;
+        }
+        if let Some(item) = s.legacy_sources.iter_mut().find(|x| x.id == id) {
+            item.selected = !item.selected;
+            cx.notify();
+        }
+    });
+}
+
+/// Tự động quét toàn bộ các ổ đĩa cứng trên máy để tìm thư mục Zalo cũ.
+pub fn start_legacy_drive_scan(store: Entity<AppStore>, cx: &mut App) {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lang = {
+        let mut started = false;
+        let lang = store.update(cx, |s, cx| {
+            if s.legacy_scanning || s.legacy_importing {
+                return s.lang();
+            }
+            s.legacy_scanning = true;
+            s.legacy_import_report = None;
+            s.legacy_scan_status = t(
+                s.lang(),
+                "Đang khởi tạo quét toàn bộ ổ cứng...",
+                "Starting full-drive scan...",
+            )
+            .to_string();
+            s.legacy_cancel = Some(cancel.clone());
+            started = true;
+            cx.notify();
+            s.lang()
+        });
+        if !started {
+            return;
+        }
+        lang
+    };
+
+    let progress_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let progress_bg = progress_text.clone();
+    let cancel_bg = cancel.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = done.clone();
+    let result_slot =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::<api::DiscoveredLegacySource>::new()));
+    let result_bg = result_slot.clone();
+
+    std::thread::spawn(move || {
+        let found = api::scan_legacy_zalo_drives(cancel_bg, |p| {
+            if let Ok(mut g) = progress_bg.lock() {
+                let loc = if p.current_location.is_empty() {
+                    "Hoàn tất".to_string()
+                } else {
+                    p.current_location
+                };
+                *g = format!(
+                    "Đang quét: {} ({} thư mục · tìm thấy {})",
+                    loc, p.dirs_scanned, p.found_count
+                );
+            }
+        });
+        if let Ok(mut g) = result_bg.lock() {
+            *g = found;
+        }
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let status_now = progress_text
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !status_now.is_empty() {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        if s.legacy_scanning && s.legacy_scan_status != status_now {
+                            s.legacy_scan_status = status_now;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(160))
+                .await;
+        }
+
+        let found = result_slot
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let was_cancelled = cancel.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.legacy_scanning = false;
+                s.legacy_cancel = None;
+                // Gộp các nguồn mới tìm thấy (giữ lại nguồn người dùng đã chọn thủ công nếu có)
+                for src in found {
+                    if !s.legacy_sources.iter().any(|x| x.id == src.id) {
+                        s.legacy_sources.push(src);
+                    }
+                }
+                let count = s.legacy_sources.len();
+                s.legacy_scan_status = if was_cancelled {
+                    if lang.is_en() {
+                        format!("Scan stopped. Found {count} source(s).")
+                    } else {
+                        format!("Đã dừng quét. Hiện có {count} nguồn dữ liệu Zalo cũ.")
+                    }
+                } else if count == 0 {
+                    t(
+                        lang,
+                        "Không tìm thấy thư mục Zalo cũ nào trên các ổ đĩa. Bạn có thể bấm \"Chọn thư mục...\" để chỉ định thủ công.",
+                        "No legacy Zalo folders found across drives. You can pick a folder manually.",
+                    )
+                    .to_string()
+                } else if lang.is_en() {
+                    format!("Scan complete. Found {count} legacy Zalo source(s).")
+                } else {
+                    format!("Quét hoàn tất! Tìm thấy {count} nguồn dữ liệu Zalo cũ.")
+                };
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Cho phép người dùng chọn thủ công một thư mục Zalo cũ bất kỳ.
+pub fn pick_legacy_folder_manual(store: Entity<AppStore>, cx: &mut App) {
+    let lang = {
+        let s = store.read(cx);
+        if s.legacy_scanning || s.legacy_importing {
+            return;
+        }
+        s.lang()
+    };
+    let title = t(
+        lang,
+        "Chọn thư mục dữ liệu Zalo cũ (DPZalo / Zalux / Zalo Received Files / ZaloPC)",
+        "Choose legacy Zalo data folder",
+    )
+    .to_string();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let picked = spawn_bg(async move {
+            let folder = rfd::AsyncFileDialog::new()
+                .set_title(&title)
+                .pick_folder()
+                .await?;
+            let path = folder.path().to_path_buf();
+            tokio::task::spawn_blocking(move || api::inspect_legacy_folder(&path))
+                .await
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                if let Some(src) = picked {
+                    if let Some(existing) = s.legacy_sources.iter_mut().find(|x| x.id == src.id) {
+                        *existing = src;
+                    } else {
+                        s.legacy_sources.push(src);
+                    }
+                    s.legacy_scan_status = t(
+                        lang,
+                        "Đã thêm thư mục Zalo cũ vào danh sách nhập.",
+                        "Added legacy Zalo folder to import list.",
+                    )
+                    .to_string();
+                } else {
+                    s.show_toast(
+                        t(
+                            lang,
+                            "Thư mục đã chọn không chứa dữ liệu hoặc tệp media Zalo nào",
+                            "Selected folder contains no Zalo data or media files",
+                        ),
+                        true,
+                        cx,
+                    );
+                }
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Thực hiện sao chép & gộp các nguồn Zalo cũ đã tick chọn vào thư mục dữ liệu DPZalo hiện tại.
+pub fn run_legacy_import(store: Entity<AppStore>, cx: &mut App) {
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (lang, selected_sources) = {
+        let mut ok = false;
+        let mut list = Vec::new();
+        let lang = store.update(cx, |s, cx| {
+            if s.legacy_scanning || s.legacy_importing {
+                return s.lang();
+            }
+            list = s
+                .legacy_sources
+                .iter()
+                .filter(|x| x.selected)
+                .cloned()
+                .collect();
+            if list.is_empty() {
+                s.show_toast(
+                    t(
+                        s.lang(),
+                        "Vui lòng tick chọn ít nhất một nguồn dữ liệu để nhập",
+                        "Please select at least one source to import",
+                    ),
+                    true,
+                    cx,
+                );
+                return s.lang();
+            }
+            s.legacy_importing = true;
+            s.legacy_import_report = None;
+            s.legacy_import_status = t(
+                s.lang(),
+                "Đang gộp CSDL và sao chép tệp dữ liệu...",
+                "Merging database and copying files...",
+            )
+            .to_string();
+            s.legacy_cancel = Some(cancel.clone());
+            ok = true;
+            cx.notify();
+            s.lang()
+        });
+        if !ok {
+            return;
+        }
+        (lang, list)
+    };
+
+    let progress_text = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let progress_bg = progress_text.clone();
+    let cancel_bg = cancel.clone();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let done_bg = done.clone();
+    let result_slot: std::sync::Arc<std::sync::Mutex<Option<Result<api::ImportReport, String>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let result_bg = result_slot.clone();
+
+    std::thread::spawn(move || {
+        let res = api::import_legacy_zalo_sources(&selected_sources, cancel_bg, |p| {
+            if let Ok(mut g) = progress_bg.lock() {
+                *g = format!(
+                    "Đang xử lý: {} (đã chép {} tệp · {} tin nhắn)",
+                    p.current_item, p.files_copied, p.messages_imported
+                );
+            }
+        });
+        if let Ok(mut g) = result_bg.lock() {
+            *g = Some(res);
+        }
+        done_bg.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        while !done.load(std::sync::atomic::Ordering::Acquire) {
+            let status_now = progress_text
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if !status_now.is_empty() {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        if s.legacy_importing && s.legacy_import_status != status_now {
+                            s.legacy_import_status = status_now;
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(160))
+                .await;
+        }
+
+        let outcome = result_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .unwrap_or_else(|| Err("Không nhận được kết quả nhập dữ liệu".to_string()));
+
+        let _ = cx.update(|cx| {
+            let mut should_reload_convs = false;
+            store.update(cx, |s, cx| {
+                s.legacy_importing = false;
+                s.legacy_cancel = None;
+                match outcome {
+                    Ok(rep) => {
+                        should_reload_convs =
+                            rep.messages_imported > 0 || rep.conversations_imported > 0;
+                        s.legacy_import_status = t(
+                            lang,
+                            "Hoàn tất nhập dữ liệu từ thư mục Zalo cũ!",
+                            "Legacy Zalo data import complete!",
+                        )
+                        .to_string();
+                        let toast_msg = format!(
+                            "Đã nhập {} tin nhắn, {} hội thoại và {} tệp từ Zalo cũ",
+                            rep.messages_imported, rep.conversations_imported, rep.files_copied
+                        );
+                        s.legacy_import_report = Some(rep);
+                        s.show_toast(toast_msg, false, cx);
+                    }
+                    Err(err) => {
+                        s.legacy_import_status = err.clone();
+                        s.show_toast(err, true, cx);
+                    }
+                }
+                cx.notify();
+            });
+            if should_reload_convs {
+                crate::app::chat_actions::load_threads(store.clone(), cx);
+            }
+        });
+    })
+    .detach();
+}

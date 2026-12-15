@@ -3391,6 +3391,7 @@ impl SettingsModalView {
                     )
             })
             .child({
+                let st_legacy = self.store.clone();
                 let data_dir = zalo_app::default_data_dir().ok();
                 let is_portable = std::env::current_exe()
                     .ok()
@@ -3466,6 +3467,31 @@ impl SettingsModalView {
                                 .child(t(lang, "Mở thư mục", "Open folder")),
                         )
                     })
+                    .child(
+                        div()
+                            .id("set-import-legacy-zalo")
+                            .px(px(9.0))
+                            .py(px(5.0))
+                            .rounded(px(7.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_ink)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::social_actions::open_legacy_import_modal(
+                                    st_legacy.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Download, 12.5, pal.accent_ink))
+                            .child(t(lang, "Lấy dữ liệu Zalo cũ", "Import legacy Zalo")),
+                    )
             })
             .into_any_element()
     }

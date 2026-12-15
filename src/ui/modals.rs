@@ -4298,6 +4298,480 @@ impl GlobalModalsView {
     }
 
     /// Modal quản lý đa tài khoản & chuyển tài khoản bằng mã PIN 6 chữ số riêng cho từng tài khoản.
+    fn render_legacy_import_modal(
+        &self,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (scanning, scan_status, sources, importing, import_status, report) = {
+            let s = self.store.read(cx);
+            (
+                s.legacy_scanning,
+                s.legacy_scan_status.clone(),
+                s.legacy_sources.clone(),
+                s.legacy_importing,
+                s.legacy_import_status.clone(),
+                s.legacy_import_report.clone(),
+            )
+        };
+
+        let format_bytes = |b: u64| -> String {
+            const KB: f64 = 1024.0;
+            const MB: f64 = KB * 1024.0;
+            const GB: f64 = MB * 1024.0;
+            let bf = b as f64;
+            if bf >= GB {
+                format!("{:.2} GB", bf / GB)
+            } else if bf >= MB {
+                format!("{:.1} MB", bf / MB)
+            } else if bf >= KB {
+                format!("{:.0} KB", bf / KB)
+            } else {
+                format!("{b} B")
+            }
+        };
+
+        let selected_count = sources.iter().filter(|x| x.selected).count();
+        let st_close1 = self.store.clone();
+        let st_close2 = self.store.clone();
+        let st_close3 = self.store.clone();
+        let st_scan = self.store.clone();
+        let st_manual = self.store.clone();
+        let st_cancel = self.store.clone();
+        let st_import = self.store.clone();
+
+        let mut list_box = div()
+            .id("legacy-sources-scroll")
+            .w_full()
+            .max_h(px(270.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border);
+
+        if sources.is_empty() {
+            list_box = list_box.child(
+                div()
+                    .py(px(24.0))
+                    .px(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon(IconKind::Search, 24.0, pal.muted))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(pal.muted)
+                            .child(if scanning {
+                                t(
+                                    lang,
+                                    "Đang quét tất cả các ổ cứng để tìm thư mục Zalo cũ...",
+                                    "Scanning all drives for legacy Zalo folders...",
+                                )
+                            } else {
+                                t(
+                                    lang,
+                                    "Bấm \"Quét toàn ổ cứng\" để tự động tìm thư mục DPZalo/Zalux cũ, Zalo Received Files và ZaloPC, hoặc chọn thư mục thủ công.",
+                                    "Click \"Scan all drives\" to auto-discover legacy DPZalo/Zalux, Zalo Received Files and ZaloPC folders, or pick manually.",
+                                )
+                            }),
+                    ),
+            );
+        } else {
+            for (idx, src) in sources.iter().enumerate() {
+                let st_toggle = self.store.clone();
+                let id_toggle = src.id.clone();
+                let (badge_text, badge_bg, badge_fg) = match src.kind {
+                    api::LegacySourceKind::DpZaloData => (
+                        "DPZalo / Zalux",
+                        hexa(0x10b981, 0.16),
+                        gpui::rgb(0x10b981),
+                    ),
+                    api::LegacySourceKind::ZaloReceivedFiles => (
+                        "Zalo Received Files",
+                        hexa(0x0b7cff, 0.16),
+                        gpui::rgb(0x3b82f6),
+                    ),
+                    api::LegacySourceKind::ZaloPcData => (
+                        "Zalo PC",
+                        hexa(0xf59e0b, 0.16),
+                        gpui::rgb(0xf59e0b),
+                    ),
+                };
+                let summary = if !src.db_files.is_empty() {
+                    format!(
+                        "{} CSDL · {} tệp · {}",
+                        src.db_files.len(),
+                        src.media_file_count,
+                        format_bytes(src.total_bytes)
+                    )
+                } else {
+                    format!(
+                        "{} tệp media/tài liệu · {}",
+                        src.media_file_count,
+                        format_bytes(src.total_bytes)
+                    )
+                };
+
+                list_box = list_box.child(
+                    div()
+                        .id(SharedString::from(format!("legacy-src-{idx}")))
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(if src.selected {
+                            pal.accent_soft
+                        } else {
+                            pal.surface
+                        })
+                        .border_1()
+                        .border_color(if src.selected {
+                            pal.accent_border
+                        } else {
+                            pal.border
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.hover_subtle))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::toggle_legacy_source(
+                                st_toggle.clone(),
+                                id_toggle.clone(),
+                                cx,
+                            );
+                        })
+                        .child(
+                            div()
+                                .size(px(18.0))
+                                .rounded(px(5.0))
+                                .flex_shrink_0()
+                                .bg(if src.selected {
+                                    pal.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .border_1()
+                                .border_color(if src.selected {
+                                    pal.accent
+                                } else {
+                                    pal.border_strong
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(src.selected, |el| {
+                                    el.child(icon(IconKind::Check, 12.0, pal.accent_ink))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(5.0))
+                                                .bg(badge_bg)
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(badge_fg)
+                                                .child(badge_text),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(pal.muted)
+                                                .child(summary),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(pal.text)
+                                        .truncate()
+                                        .child(src.path.clone()),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut card = div()
+            .w(px(600.0))
+            .max_w(px(640.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border_strong)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(IconKind::Download, 18.0, pal.accent_fg))
+                            .child(
+                                div()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(t(
+                                        lang,
+                                        "Lấy dữ liệu từ thư mục Zalo cũ",
+                                        "Import data from legacy Zalo folders",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("legacy-close-x")
+                            .size(px(28.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                social_actions::close_legacy_import_modal(st_close1.clone(), cx);
+                            })
+                            .child(icon(IconKind::Close, 15.0, pal.muted)),
+                    ),
+            )
+            // Mô tả ngắn + cam kết an toàn
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Hỗ trợ cả thư mục DPZalo/Zalux cũ (tin nhắn, hội thoại, tệp) và ZaloPC / Zalo Received Files (ảnh, video, tài liệu). Chỉ sao chép & gộp sang DPZalo, không xoá dữ liệu gốc.",
+                        "Supports both legacy DPZalo/Zalux (messages, chats, files) and ZaloPC / Zalo Received Files (photos, videos, documents). Copies and merges safely without deleting originals.",
+                    )),
+            )
+            // Hàng nút quét toàn ổ cứng + chọn thư mục thủ công
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(if scanning {
+                        action_btn(
+                            "legacy-stop-scan",
+                            t(lang, "Dừng quét", "Stop scan"),
+                            false,
+                            true,
+                            pal,
+                            move |_, cx| {
+                                social_actions::cancel_legacy_operation(st_cancel.clone(), cx);
+                            },
+                        )
+                    } else {
+                        action_btn(
+                            "legacy-scan-all",
+                            t(lang, "Quét toàn ổ cứng", "Scan all drives"),
+                            true,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::start_legacy_drive_scan(st_scan.clone(), cx);
+                            },
+                        )
+                    })
+                    .child(action_btn(
+                        "legacy-pick-manual",
+                        t(lang, "Chọn thư mục...", "Browse folder..."),
+                        false,
+                        false,
+                        pal,
+                        move |_, cx| {
+                            social_actions::pick_legacy_folder_manual(st_manual.clone(), cx);
+                        },
+                    )),
+            );
+
+        // Thanh trạng thái quét / nhập
+        let active_status = if importing && !import_status.is_empty() {
+            Some(import_status.clone())
+        } else if !scan_status.is_empty() {
+            Some(scan_status.clone())
+        } else {
+            None
+        };
+        if let Some(status_line) = active_status {
+            card = card.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .text_size(px(11.5))
+                    .text_color(if scanning || importing {
+                        pal.accent_fg
+                    } else {
+                        pal.muted
+                    })
+                    .truncate()
+                    .child(status_line),
+            );
+        }
+
+        // Danh sách nguồn tìm được
+        card = card.child(list_box);
+
+        // Kết quả sau khi nhập xong
+        if let Some(rep) = report {
+            let mut rep_box = div()
+                .w_full()
+                .px(px(11.0))
+                .py(px(8.0))
+                .rounded(px(9.0))
+                .bg(hexa(0x10b981, 0.12))
+                .border_1()
+                .border_color(hexa(0x10b981, 0.35))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(gpui::rgb(0x10b981))
+                        .child(format!(
+                            "Đã nhập: {} tin nhắn · {} hội thoại · {} liên hệ · {} tệp ({}) · bỏ qua {} trùng lặp",
+                            rep.messages_imported,
+                            rep.conversations_imported,
+                            rep.contacts_imported,
+                            rep.files_copied,
+                            format_bytes(rep.bytes_copied),
+                            rep.files_skipped
+                        )),
+                );
+            for w in rep.warnings.iter().take(3) {
+                rep_box = rep_box.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(pal.muted)
+                        .truncate()
+                        .child(format!("Lưu ý: {w}")),
+                );
+            }
+            card = card.child(rep_box);
+        }
+
+        // Footer
+        card = card.child(
+            div()
+                .pt(px(8.0))
+                .border_t_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(format!("Đã chọn {selected_count}/{} nguồn", sources.len())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(action_btn(
+                            "legacy-close-btn",
+                            t(lang, "Đóng", "Close"),
+                            false,
+                            false,
+                            pal,
+                            move |_, cx| {
+                                social_actions::close_legacy_import_modal(st_close2.clone(), cx);
+                            },
+                        ))
+                        .child(if importing {
+                            let st_stop_imp = self.store.clone();
+                            action_btn(
+                                "legacy-stop-import",
+                                t(lang, "Dừng nhập", "Stop import"),
+                                false,
+                                true,
+                                pal,
+                                move |_, cx| {
+                                    social_actions::cancel_legacy_operation(
+                                        st_stop_imp.clone(),
+                                        cx,
+                                    );
+                                },
+                            )
+                        } else if selected_count > 0 && !scanning {
+                            action_btn(
+                                "legacy-run-import",
+                                t(lang, "Nhập dữ liệu đã chọn", "Import selected"),
+                                true,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    social_actions::run_legacy_import(st_import.clone(), cx);
+                                },
+                            )
+                        } else {
+                            div()
+                                .px(px(13.0))
+                                .py(px(7.0))
+                                .rounded(px(9.0))
+                                .bg(pal.surface2)
+                                .text_size(px(13.0))
+                                .text_color(pal.faint)
+                                .opacity(0.6)
+                                .child(t(lang, "Nhập dữ liệu đã chọn", "Import selected"))
+                                .into_any_element()
+                        }),
+                ),
+        );
+
+        modal_backdrop(
+            "legacy-import-backdrop",
+            pal,
+            move |_, cx| {
+                social_actions::close_legacy_import_modal(st_close3.clone(), cx);
+            },
+            card.into_any_element(),
+        )
+    }
+
     fn render_account_switcher_modal(&self, lang: Lang, pal: Palette, cx: &mut App) -> AnyElement {
         let (
             accounts,
@@ -5292,6 +5766,7 @@ impl Render for GlobalModalsView {
             logout_wipe,
             account_switcher_open,
             label_manager_open,
+            legacy_import_open,
         ) = {
             let s = self.store.read(cx);
             let fwd = if let Some(b) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
@@ -5320,6 +5795,7 @@ impl Render for GlobalModalsView {
                 s.logout_wipe,
                 s.account_switcher_open,
                 s.label_manager_open,
+                s.legacy_import_open,
             )
         };
 
@@ -5460,6 +5936,9 @@ impl Render for GlobalModalsView {
         }
         if account_switcher_open {
             layers.push(self.render_account_switcher_modal(lang, pal, cx));
+        }
+        if legacy_import_open {
+            layers.push(self.render_legacy_import_modal(lang, pal, cx));
         }
         if label_manager_open {
             layers.push(self.render_label_manager_modal(lang, pal, cx));

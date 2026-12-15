@@ -184,6 +184,15 @@ pub struct AppStore {
     pub update_state: crate::system::updater::UpdateState,
     pub sync_open: bool,
     pub storage_modal_open: bool,
+    /// Modal quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/Zalux & ZaloPC).
+    pub legacy_import_open: bool,
+    pub legacy_scanning: bool,
+    pub legacy_scan_status: String,
+    pub legacy_sources: Vec<api::DiscoveredLegacySource>,
+    pub legacy_importing: bool,
+    pub legacy_import_status: String,
+    pub legacy_import_report: Option<api::ImportReport>,
+    pub legacy_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
     pub sync_msg: String,
@@ -461,6 +470,14 @@ impl AppStore {
             update_state: crate::system::updater::UpdateState::default(),
             sync_open: false,
             storage_modal_open: false,
+            legacy_import_open: false,
+            legacy_scanning: false,
+            legacy_scan_status: String::new(),
+            legacy_sources: Vec::new(),
+            legacy_importing: false,
+            legacy_import_status: String::new(),
+            legacy_import_report: None,
+            legacy_cancel: None,
             contact_manager_open: None,
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),
@@ -1105,6 +1122,7 @@ impl AppStore {
         self.profile_modal_open = false;
         self.contact_manager_open = None;
         self.storage_modal_open = false;
+        self.legacy_import_open = false;
         self.select_mode = false;
         self.selected_msgs.clear();
         self.forward_for = None;
@@ -1426,6 +1444,7 @@ impl AppStore {
         self.settings_open = false;
         self.sync_open = false;
         self.storage_modal_open = false;
+        self.legacy_import_open = false;
         self.contact_manager_open = None;
         self.logout_confirm = false;
         self.account_switcher_open = false;

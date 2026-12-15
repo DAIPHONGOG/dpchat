@@ -650,6 +650,49 @@ pub async fn qr_cancel() -> Result<(), String> {
 }
 
 pub use zalo_app::accounts::{AccountSummary, ACCOUNT_PIN_DIGITS};
+pub use zalo_app::legacy_import::{
+    DiscoveredLegacySource, ImportProgress, ImportReport, LegacySourceKind, ScanProgress,
+};
+
+pub fn scan_legacy_zalo_drives<F>(
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: F,
+) -> Vec<DiscoveredLegacySource>
+where
+    F: FnMut(ScanProgress),
+{
+    let exclude = core().data_dir.clone();
+    zalo_app::legacy_import::scan_all_drives(Some(&exclude), cancel, on_progress)
+}
+
+pub fn inspect_legacy_folder(path: &std::path::Path) -> Option<DiscoveredLegacySource> {
+    zalo_app::legacy_import::inspect_manual_folder(path)
+}
+
+pub fn import_legacy_zalo_sources<F>(
+    sources: &[DiscoveredLegacySource],
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_progress: F,
+) -> Result<ImportReport, String>
+where
+    F: FnMut(ImportProgress),
+{
+    let c = core();
+    let uid = c
+        .ctx
+        .lock()
+        .ok()
+        .and_then(|g| g.uid.clone())
+        .unwrap_or_default();
+    zalo_app::legacy_import::import_legacy_sources(
+        sources,
+        &uid,
+        &c.data_dir,
+        &c.db,
+        cancel,
+        on_progress,
+    )
+}
 
 pub async fn logout(wipe: bool) -> Result<(), String> {
     core().logout(wipe).await

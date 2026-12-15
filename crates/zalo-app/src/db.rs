@@ -8139,6 +8139,220 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Some((before_bytes, after_bytes))
     }
 
+    /// Gộp dữ liệu từ một tệp `zalo-lite.db` cũ (DPZalo / Zalux) vào CSDL hiện tại
+    /// mà không ghi đè dữ liệu mới và chống trùng lặp tin nhắn/hội thoại/danh bạ/todo.
+    pub fn merge_legacy_db_file(
+        &self,
+        legacy_db_path: &Path,
+        fallback_uid: Option<&str>,
+    ) -> Result<crate::legacy_import::LegacyDbMergeStats, String> {
+        use rusqlite::OpenFlags;
+
+        let open_readonly = |key_hex: Option<&str>| -> Result<rusqlite::Connection, String> {
+            let conn = rusqlite::Connection::open_with_flags(
+                legacy_db_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .map_err(|e| format!("Không mở được CSDL cũ: {e}"))?;
+            if let Some(hex) = key_hex {
+                let pragma = format!("PRAGMA key = \"x'{hex}'\";");
+                let _ = conn.execute_batch(&pragma);
+            }
+            // Kiểm tra đọc được bảng sqlite_master
+            conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+                .map_err(|e| format!("CSDL cũ không đọc được (có thể mã hoá bởi máy/tài khoản khác): {e}"))?;
+            Ok(conn)
+        };
+
+        // Thử mở không khoá trước; nếu bị mã hoá SQLCipher thì thử khoá Keyring của thư mục uid hoặc tài khoản hiện tại.
+        let src_conn = open_readonly(None)
+            .or_else(|_| {
+                let parent_uid = legacy_db_path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty());
+                if let Some(uid) = parent_uid {
+                    if let Some(hex) = crate::vault::current_db_key_hex(uid) {
+                        if let Ok(c) = open_readonly(Some(&hex)) {
+                            return Ok(c);
+                        }
+                    }
+                }
+                if let Some(uid) = fallback_uid {
+                    if let Some(hex) = crate::vault::current_db_key_hex(uid) {
+                        return open_readonly(Some(&hex));
+                    }
+                }
+                Err("CSDL cũ được mã hoá SQLCipher và không có khoá giải mã trên máy này".to_string())
+            })?;
+
+        let has_table = |name: &str| -> bool {
+            src_conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+                    rusqlite::params![name],
+                    |_| Ok(()),
+                )
+                .is_ok()
+        };
+
+        let mut stats = crate::legacy_import::LegacyDbMergeStats::default();
+        let dst = self.lock()?;
+        dst.execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| format!("Không bắt đầu được transaction gộp DB: {e}"))?;
+
+        let merge_res: Result<(), String> = (|| {
+            if has_table("user_names") {
+                let mut st = src_conn
+                    .prepare("SELECT uid, name FROM user_names")
+                    .map_err(|e| e.to_string())?;
+                let mut ins = dst
+                    .prepare("INSERT OR IGNORE INTO user_names (uid, name) VALUES (?1, ?2)")
+                    .map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    if ins.execute(rusqlite::params![row.0, row.1]).unwrap_or(0) > 0 {
+                        stats.contacts_imported += 1;
+                    }
+                }
+            }
+
+            if has_table("conversations") {
+                let mut st = src_conn
+                    .prepare(
+                        "SELECT id, name, avatar, conv_type, hidden, muted, pinned, unread,
+                                last_ts, last_msg_id, last_cli_msg_id, last_text, last_msg_type, updated_at
+                         FROM conversations",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut ins = dst
+                    .prepare(
+                        "INSERT OR IGNORE INTO conversations
+                         (id, name, avatar, conv_type, hidden, muted, pinned, unread,
+                          last_ts, last_msg_id, last_cli_msg_id, last_text, last_msg_type, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1).unwrap_or_default(),
+                            r.get::<_, String>(2).unwrap_or_default(),
+                            r.get::<_, String>(3).unwrap_or_else(|_| "unknown".to_string()),
+                            r.get::<_, i64>(4).unwrap_or(0),
+                            r.get::<_, i64>(5).unwrap_or(0),
+                            r.get::<_, i64>(6).unwrap_or(0),
+                            r.get::<_, i64>(7).unwrap_or(0),
+                            r.get::<_, i64>(8).unwrap_or(0),
+                            r.get::<_, String>(9).unwrap_or_default(),
+                            r.get::<_, String>(10).unwrap_or_default(),
+                            r.get::<_, String>(11).unwrap_or_default(),
+                            r.get::<_, String>(12).unwrap_or_default(),
+                            r.get::<_, i64>(13).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    if ins
+                        .execute(rusqlite::params![
+                            row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9,
+                            row.10, row.11, row.12, row.13
+                        ])
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        stats.conversations_imported += 1;
+                    }
+                }
+            }
+
+            if has_table("local_todos") {
+                let mut st = src_conn
+                    .prepare("SELECT id, content, done, thread_id, due_ms, created_at FROM local_todos")
+                    .map_err(|e| e.to_string())?;
+                let mut ins = dst
+                    .prepare(
+                        "INSERT OR IGNORE INTO local_todos (id, content, done, thread_id, due_ms, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1).unwrap_or_default(),
+                            r.get::<_, i64>(2).unwrap_or(0),
+                            r.get::<_, String>(3).unwrap_or_default(),
+                            r.get::<_, i64>(4).unwrap_or(0),
+                            r.get::<_, i64>(5).unwrap_or(0),
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    if ins
+                        .execute(rusqlite::params![row.0, row.1, row.2, row.3, row.4, row.5])
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        stats.todos_imported += 1;
+                    }
+                }
+            }
+
+            if has_table("messages") {
+                let mut st = src_conn
+                    .prepare("SELECT thread_id, direction, sender, text, ts FROM messages")
+                    .map_err(|e| e.to_string())?;
+                let mut exists_st = dst
+                    .prepare(
+                        "SELECT 1 FROM messages WHERE thread_id = ?1 AND ts = ?2 AND direction = ?3 AND text = ?4 LIMIT 1",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let mut ins = dst
+                    .prepare(
+                        "INSERT INTO messages (thread_id, direction, sender, text, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows.flatten() {
+                    let dup = exists_st
+                        .query_row(rusqlite::params![row.0, row.4, row.1, row.3], |_| Ok(()))
+                        .is_ok();
+                    if !dup && ins.execute(rusqlite::params![row.0, row.1, row.2, row.3, row.4]).unwrap_or(0) > 0 {
+                        stats.messages_imported += 1;
+                    }
+                }
+            }
+            Ok(())
+        })();
+
+        match merge_res {
+            Ok(()) => {
+                dst.execute_batch("COMMIT")
+                    .map_err(|e| format!("Lỗi COMMIT gộp DB: {e}"))?;
+                Ok(stats)
+            }
+            Err(e) => {
+                let _ = dst.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
 #[cfg(test)]
     fn count_messages(&self, thread_id: &str) -> i64 {
         let conn = self.lock().expect("db lock");
