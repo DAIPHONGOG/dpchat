@@ -17,7 +17,12 @@ pub(crate) fn jar() -> &'static Mutex<HashMap<String, String>> {
 }
 
 pub(crate) fn absorb_cookies(headers: &reqwest::header::HeaderMap) {
-    let mut j = jar().lock().unwrap_or_else(|e| e.into_inner());
+    // Trong cùng một phản hồi (đặc biệt `waiting-confirm` / `checksession`), Zalo thường gửi
+    // nhiều header `Set-Cookie: zpw_sek=...`: một header cấp giá trị thật cho `.chat.zalo.me`
+    // và các header khác xoá `zpw_sek` cũ (giá trị rỗng / `Expires=1970` / `Max-Age=0`) trên
+    // subdomain cũ. Giá trị hợp lệ trong cùng response phải luôn thắng header xoá.
+    let mut valid_in_resp: HashMap<String, String> = HashMap::new();
+    let mut removed_in_resp: Vec<String> = Vec::new();
     for v in headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
         let mut parts = v.split(';');
         let first = parts.next().unwrap_or("");
@@ -39,17 +44,28 @@ pub(crate) fn absorb_cookies(headers: &reqwest::header::HeaderMap) {
         if let Some((k, val)) = first.split_once('=') {
             let k = k.trim();
             let val = val.trim();
-            if k.is_empty()
-                || val.is_empty()
+            if k.is_empty() {
+                continue;
+            }
+            if val.is_empty()
                 || is_expired_attr
                 || val.eq_ignore_ascii_case("EXPIRED")
                 || val.eq_ignore_ascii_case("deleted")
             {
-                j.remove(k);
+                removed_in_resp.push(k.to_string());
             } else {
-                j.insert(k.to_string(), val.to_string());
+                valid_in_resp.insert(k.to_string(), val.to_string());
             }
         }
+    }
+    let mut j = jar().lock().unwrap_or_else(|e| e.into_inner());
+    for k in removed_in_resp {
+        if !valid_in_resp.contains_key(&k) {
+            j.remove(&k);
+        }
+    }
+    for (k, val) in valid_in_resp {
+        j.insert(k, val);
     }
 }
 
@@ -917,5 +933,28 @@ mod tests {
             classify_web_scan_response(&scanned),
             WebQrStatus::Scanned { .. }
         ));
+    }
+
+    #[test]
+    fn absorb_cookies_keeps_valid_zpw_sek_when_same_response_also_clears_other_domain() {
+        let mut h = HeaderMap::new();
+        h.append(
+            SET_COOKIE,
+            HeaderValue::from_static("zpw_sek=REAL_SESSION_KEY_ABC; Domain=.chat.zalo.me; Path=/"),
+        );
+        h.append(
+            SET_COOKIE,
+            HeaderValue::from_static("zpw_sek=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Domain=id.zalo.me"),
+        );
+        h.append(
+            SET_COOKIE,
+            HeaderValue::from_static("zpw_sek=EXPIRED; Max-Age=0; Path=/"),
+        );
+        absorb_cookies(&h);
+        let j = jar().lock().unwrap();
+        assert_eq!(
+            j.get("zpw_sek").map(String::as_str),
+            Some("REAL_SESSION_KEY_ABC")
+        );
     }
 }
