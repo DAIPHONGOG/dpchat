@@ -120,6 +120,7 @@ pub enum IconKind {
     Moon,
     Globe,
     Sliders,
+    Screenshot,
 }
 
 /// Trả về dữ liệu SVG tĩnh cho từng loại biểu tượng [`IconKind`].
@@ -377,6 +378,9 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Sliders => icon_svg!(
             r#"<line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>"#
         ),
+        IconKind::Screenshot => icon_svg!(
+            r#"<path d="M4 8V6a2 2 0 0 1 2-2h2"/><path d="M16 4h2a2 2 0 0 1 2 2v2"/><path d="M20 16v2a2 2 0 0 1-2 2h-2"/><path d="M8 20H6a2 2 0 0 1-2-2v-2"/><rect x="8" y="8" width="8" height="8" rx="1.5"/>"#
+        ),
     }
 }
 
@@ -472,6 +476,7 @@ pub const fn icon_path(kind: IconKind) -> &'static str {
         IconKind::Moon => "icons/moon.svg",
         IconKind::Globe => "icons/globe.svg",
         IconKind::Sliders => "icons/sliders.svg",
+        IconKind::Screenshot => "icons/screenshot.svg",
     }
 }
 
@@ -566,6 +571,7 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
         "icons/moon.svg" => IconKind::Moon,
         "icons/globe.svg" => IconKind::Globe,
         "icons/sliders.svg" => IconKind::Sliders,
+        "icons/screenshot.svg" => IconKind::Screenshot,
         _ => return None,
     })
 }

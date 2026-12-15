@@ -3436,6 +3436,94 @@ pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Chụp ảnh màn hình (vùng chọn cục bộ, 1 màn hình hoặc tất cả màn hình),
+/// tự động sao chép vào Clipboard và đưa vào thanh xem trước chờ gửi của khung chat.
+pub fn capture_screenshot(
+    store: Entity<AppStore>,
+    mode: crate::system::screenshot::CaptureMode,
+    hide_app_window: bool,
+    cx: &mut App,
+) {
+    let lang = {
+        let s = store.read(cx);
+        if s.is_active_group_send_locked() {
+            return;
+        }
+        if s.active.is_none() {
+            return;
+        }
+        s.lang()
+    };
+    let hwnd = crate::system::screenshot::capture_active_window_hwnd();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res: Result<Result<Option<(String, bool)>, String>, _> = spawn_bg(async move {
+            match tokio::task::spawn_blocking(move || {
+                let outcome =
+                    crate::system::screenshot::capture_screen(mode, hide_app_window, hwnd)?;
+                match outcome {
+                    crate::system::screenshot::CaptureOutcome::Captured(shot) => {
+                        let copied = copy_image_to_clipboard(
+                            &[],
+                            shot.width as usize,
+                            shot.height as usize,
+                            shot.rgba,
+                        );
+                        Ok(Some((shot.path, copied)))
+                    }
+                    crate::system::screenshot::CaptureOutcome::Cancelled => Ok(None),
+                }
+            })
+            .await
+            {
+                Ok(inner) => inner,
+                Err(e) => Err(format!("Lỗi luồng chụp màn hình: {e}")),
+            }
+        })
+        .await;
+
+        match res {
+            Ok(Ok(Some((path, copied)))) => {
+                cx.update(|cx| {
+                    queue_pending_files(store.clone(), vec![path], cx);
+                    store.update(cx, |s, cx| {
+                        let msg = if copied {
+                            i18n::t(
+                                lang,
+                                "Đã chụp màn hình và sao chép vào Clipboard",
+                                "Screenshot captured and copied to clipboard",
+                            )
+                        } else {
+                            i18n::t(
+                                lang,
+                                "Đã chụp màn hình và thêm vào khung chat",
+                                "Screenshot added to composer",
+                            )
+                        };
+                        s.show_toast(msg, false, cx);
+                    });
+                });
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(&err, true, cx);
+                    });
+                });
+            }
+            Err(join_err) => {
+                let msg = format!("Lỗi luồng chụp màn hình: {join_err}");
+                cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(msg, true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
 /// Gửi nhanh biểu tượng Like 👍 khi ô soạn tin trống.
 pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, "👍".to_string(), None, cx);

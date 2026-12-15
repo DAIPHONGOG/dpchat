@@ -748,6 +748,13 @@ pub struct ComposerView {
     attach_menu_open: bool,
     attach_menu_gen: u64,
     attach_menu_closed_at: Option<Instant>,
+    /// Menu chụp ảnh màn hình mở từ nút chụp màn hình.
+    screenshot_menu_open: bool,
+    screenshot_menu_gen: u64,
+    screenshot_menu_closed_at: Option<Instant>,
+    /// `true`: ẩn cửa sổ DPZalo trước khi chụp; `false`: chụp bao gồm cửa sổ DPZalo.
+    screenshot_hide_window: bool,
+    screenshot_monitors: Vec<crate::system::screenshot::MonitorInfo>,
     suppress_change: bool,
     mention_sel_idx: usize,
     mention_last_query: String,
@@ -941,6 +948,11 @@ impl ComposerView {
             attach_menu_open: false,
             attach_menu_gen: 0,
             attach_menu_closed_at: None,
+            screenshot_menu_open: false,
+            screenshot_menu_gen: 0,
+            screenshot_menu_closed_at: None,
+            screenshot_hide_window: true,
+            screenshot_monitors: Vec::new(),
             suppress_change: false,
             mention_sel_idx: 0,
             mention_last_query: String::new(),
@@ -1287,6 +1299,12 @@ impl ComposerView {
             }
             if self.attach_menu_open {
                 self.attach_menu_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.screenshot_menu_open {
+                self.screenshot_menu_open = false;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -1805,6 +1823,7 @@ impl ComposerView {
                 }
                 this.attach_menu_open = !this.attach_menu_open;
                 if this.attach_menu_open {
+                    this.screenshot_menu_open = false;
                     this.attach_menu_gen = this.attach_menu_gen.wrapping_add(1);
                 }
                 cx.notify();
@@ -1914,6 +1933,319 @@ impl ComposerView {
                         .with_easing(gpui::ease_out_quint()),
                     |el, delta| el.opacity(0.2 + 0.8 * delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
                 );
+            wrap = wrap.child(gpui::deferred(menu).with_priority(30));
+        }
+        wrap.into_any_element()
+    }
+
+    fn render_screenshot_button(
+        &self,
+        lang: Lang,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use crate::system::screenshot::CaptureMode;
+
+        let open = self.screenshot_menu_open;
+        let gen = self.screenshot_menu_gen;
+        let hide_win = self.screenshot_hide_window;
+
+        let button = div()
+            .id("tool-screenshot")
+            .size(px(30.0))
+            .rounded(px(8.0))
+            .bg(if open {
+                pal.accent_soft
+            } else {
+                gpui::transparent_black()
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(move |s| {
+                s.bg(if open {
+                    pal.accent_soft
+                } else {
+                    pal.hover_subtle
+                })
+            })
+            .when(!open, |el| {
+                el.tooltip(move |window, cx| {
+                    Tooltip::new(t(lang, "Chụp ảnh màn hình", "Capture screenshot"))
+                        .build(window, cx)
+                })
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                if this
+                    .screenshot_menu_closed_at
+                    .take()
+                    .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+                {
+                    return;
+                }
+                this.screenshot_menu_open = !this.screenshot_menu_open;
+                if this.screenshot_menu_open {
+                    this.attach_menu_open = false;
+                    this.screenshot_monitors = crate::system::screenshot::list_monitors();
+                    this.screenshot_menu_gen = this.screenshot_menu_gen.wrapping_add(1);
+                }
+                cx.notify();
+            }))
+            .child(icon(
+                IconKind::Screenshot,
+                17.0,
+                if open { pal.accent_fg } else { pal.muted },
+            ));
+
+        let mut wrap = div().relative().flex_shrink_0().child(button);
+        if open {
+            let mode_pill = |id: &'static str,
+                             label: &'static str,
+                             selected: bool,
+                             target_hide: bool,
+                             cx: &mut Context<Self>|
+             -> AnyElement {
+                div()
+                    .id(id)
+                    .flex_1()
+                    .py(px(5.0))
+                    .px(px(6.0))
+                    .rounded(px(7.0))
+                    .bg(if selected {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .when(selected, |el| {
+                        el.border_1().border_color(pal.accent_border)
+                    })
+                    .text_size(px(11.5))
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if selected { pal.accent_fg } else { pal.muted })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            pal.accent_soft
+                        } else {
+                            pal.hover_subtle
+                        })
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.screenshot_hide_window = target_hide;
+                        cx.notify();
+                    }))
+                    .child(label)
+                    .into_any_element()
+            };
+
+            let make_action = |id: SharedString,
+                               kind: IconKind,
+                               title: String,
+                               subtitle: Option<String>,
+                               mode: CaptureMode,
+                               cx: &mut Context<Self>|
+             -> AnyElement {
+                let mut text_col = div().flex().flex_col().min_w_0().child(
+                    div()
+                        .text_size(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text)
+                        .truncate()
+                        .child(title),
+                );
+                if let Some(sub) = subtitle {
+                    text_col = text_col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.muted)
+                            .truncate()
+                            .child(sub),
+                    );
+                }
+                div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.hover_subtle))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.screenshot_menu_open = false;
+                        let hide = this.screenshot_hide_window;
+                        cx.notify();
+                        chat_actions::capture_screenshot(
+                            this.store.clone(),
+                            mode.clone(),
+                            hide,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .size(px(26.0))
+                            .flex_shrink_0()
+                            .rounded(px(7.0))
+                            .bg(pal.accent_soft)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon(kind, 15.0, pal.accent_fg)),
+                    )
+                    .child(text_col)
+                    .into_any_element()
+            };
+
+            let mut menu = div()
+                .id("screenshot-menu")
+                .absolute()
+                .left(px(-4.0))
+                .w(px(266.0))
+                .p(px(6.0))
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow(vec![BoxShadow {
+                    color: hexa(0x000000, if pal.is_dark { 0.44 } else { 0.14 }),
+                    offset: point(px(0.0), px(6.0)),
+                    blur_radius: px(22.0),
+                    spread_radius: px(0.0),
+                    inset: false,
+                }])
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    if this.screenshot_menu_open {
+                        this.screenshot_menu_open = false;
+                        this.screenshot_menu_closed_at = Some(Instant::now());
+                        cx.notify();
+                    }
+                }))
+                // Chuyển nhanh: Ẩn cửa sổ DPZalo hay chụp kèm cửa sổ DPZalo
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .p(px(3.0))
+                        .rounded(px(9.0))
+                        .bg(pal.hover_subtle)
+                        .child(mode_pill(
+                            "ss-mode-hide",
+                            t(lang, "Ẩn DPZalo", "Hide DPZalo"),
+                            hide_win,
+                            true,
+                            cx,
+                        ))
+                        .child(mode_pill(
+                            "ss-mode-include",
+                            t(lang, "Kèm DPZalo", "Include DPZalo"),
+                            !hide_win,
+                            false,
+                            cx,
+                        )),
+                )
+                .child(div().h(px(1.0)).mx(px(4.0)).my(px(2.0)).bg(pal.line_soft))
+                // 1. Chụp vùng chọn (cục bộ màn hình)
+                .child(make_action(
+                    SharedString::from("ss-region"),
+                    IconKind::Screenshot,
+                    t(lang, "Chụp vùng chọn (cục bộ)", "Capture selected area").to_string(),
+                    Some(
+                        t(lang, "Kéo chuột khoanh vùng bất kỳ", "Drag to select any area")
+                            .to_string(),
+                    ),
+                    CaptureMode::Region,
+                    cx,
+                ));
+
+            // 2. Chụp 1 màn hình cụ thể (hoặc toàn màn hình nếu chỉ có 1 màn)
+            if self.screenshot_monitors.len() <= 1 {
+                let (mode, sub) = if let Some(m) = self.screenshot_monitors.first() {
+                    (
+                        CaptureMode::Monitor {
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                        },
+                        Some(format!("{} × {} px", m.width, m.height)),
+                    )
+                } else {
+                    (CaptureMode::AllMonitors, None)
+                };
+                menu = menu.child(make_action(
+                    SharedString::from("ss-full-single"),
+                    IconKind::Monitor,
+                    t(lang, "Chụp toàn màn hình", "Capture full screen").to_string(),
+                    sub,
+                    mode,
+                    cx,
+                ));
+            } else {
+                for m in &self.screenshot_monitors {
+                    let title = if m.is_primary {
+                        if lang.is_en() {
+                            format!("Display {} (Primary)", m.index)
+                        } else {
+                            format!("Màn hình {} (Chính)", m.index)
+                        }
+                    } else if lang.is_en() {
+                        format!("Display {}", m.index)
+                    } else {
+                        format!("Màn hình {}", m.index)
+                    };
+                    let sub = Some(format!("{} × {} px", m.width, m.height));
+                    menu = menu.child(make_action(
+                        SharedString::from(format!("ss-mon-{}", m.index)),
+                        IconKind::Monitor,
+                        title,
+                        sub,
+                        CaptureMode::Monitor {
+                            x: m.x,
+                            y: m.y,
+                            width: m.width,
+                            height: m.height,
+                        },
+                        cx,
+                    ));
+                }
+                menu = menu.child(make_action(
+                    SharedString::from("ss-all-monitors"),
+                    IconKind::Maximize,
+                    t(lang, "Chụp tất cả màn hình", "Capture all displays").to_string(),
+                    Some(if lang.is_en() {
+                        format!("Combine {} displays", self.screenshot_monitors.len())
+                    } else {
+                        format!("Gộp {} màn hình", self.screenshot_monitors.len())
+                    }),
+                    CaptureMode::AllMonitors,
+                    cx,
+                ));
+            }
+
+            let menu = menu.with_animation(
+                ("composer-screenshot-menu-in", gen),
+                gpui::Animation::new(Duration::from_millis(140))
+                    .with_easing(gpui::ease_out_quint()),
+                |el, delta| el.opacity(0.2 + 0.8 * delta).bottom(px(36.0 - (1.0 - delta) * 6.0)),
+            );
             wrap = wrap.child(gpui::deferred(menu).with_priority(30));
         }
         wrap.into_any_element()
@@ -2543,6 +2875,8 @@ impl ComposerView {
                     chat_actions::pick_image(store_img.clone(), cx);
                 }),
             ))
+            // 2b. Chụp ảnh màn hình (vùng chọn / từng màn hình · ẩn hoặc kèm cửa sổ DPZalo)
+            .child(self.render_screenshot_button(lang, pal, cx))
             // 3. Gửi tệp / thư mục (menu chọn)
             .child(self.render_attach_button(lang, pal, cx))
             // 3b. Gửi danh thiếp
