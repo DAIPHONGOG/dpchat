@@ -230,6 +230,21 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
 // Đăng nhập QR / Đăng xuất / Reset phiên
 // ---------------------------------------------------------------------------
 
+fn format_qr_user_error(lang: i18n::Lang, raw_err: &str) -> (String, bool) {
+    if let Some(secs) = zalo_core::qr::extract_rate_limit_wait_secs(raw_err) {
+        let msg = match lang {
+            i18n::Lang::Vi => format!(
+                "Zalo tạm giới hạn lấy mã QR mới, vui lòng đợi khoảng {secs} giây rồi bấm “Lấy mã mới”."
+            ),
+            i18n::Lang::En => format!(
+                "Zalo temporarily rate-limited QR requests. Please wait ~{secs}s and press “New code”."
+            ),
+        };
+        return (msg, true);
+    }
+    (raw_err.to_string(), false)
+}
+
 pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
     let busy = store.update(cx, |s, cx| {
         if s.qr_busy {
@@ -263,8 +278,12 @@ pub fn start_qr(store: Entity<AppStore>, cx: &mut App) {
                     .into();
                 }
                 Err(e) => {
+                    let (msg, rate_limited) = format_qr_user_error(s.lang(), &e);
+                    if rate_limited {
+                        s.qr_auto_retries = 99;
+                    }
                     s.qr_err = true;
-                    s.qr_msg = e;
+                    s.qr_msg = msg;
                 }
             }
             s.qr_busy = false;
@@ -835,7 +854,14 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
         let lang = s.lang();
         match state {
             "waiting" => {
-                if s.qr_msg.is_empty() || refreshed {
+                if refreshed {
+                    s.qr_msg = i18n::t(
+                        lang,
+                        "Mã QR vừa được Zalo làm mới — vui lòng quét lại mã mới trên màn hình",
+                        "QR code refreshed by Zalo — please scan the new code on screen",
+                    )
+                    .into();
+                } else if s.qr_msg.is_empty() {
                     s.qr_msg = i18n::t(
                         lang,
                         "Quét mã bằng Zalo trên điện thoại",
@@ -903,11 +929,15 @@ fn handle_qr_status(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
                     "Đăng nhập lỗi, thử lại",
                     "Login failed, please try again",
                 );
-                let msg = payload
+                let raw_msg = payload
                     .get("message")
                     .and_then(|x| x.as_str())
                     .unwrap_or(fallback);
-                s.qr_msg = msg.to_string();
+                let (msg, rate_limited) = format_qr_user_error(lang, raw_msg);
+                if rate_limited {
+                    s.qr_auto_retries = 99;
+                }
+                s.qr_msg = msg;
             }
             _ => {}
         }

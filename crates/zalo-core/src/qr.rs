@@ -361,18 +361,161 @@ pub async fn poll_confirm(client: &reqwest::Client, confirm_url: &str) -> Result
     ))
 }
 
-/// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới").
-fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
-    let data = resp.get("data")?;
-    let img = data.get("base64_qr").and_then(|s| s.as_str()).unwrap_or("");
-    let scan = data.get("chk_wait_scan").and_then(|s| s.as_str()).unwrap_or("");
-    if img.is_empty() || scan.is_empty() {
+/// Chuẩn hoá chuỗi nội dung mã QR đăng nhập Zalo PC từ token `ntk`/`token_id`.
+///
+/// Ảnh PNG gốc từ `reqqr` của Zalo PC luôn mã hoá URL dạng `http://zaloapp.com/qr/l?tk=<token_82B>`.
+/// Khi server xoay mã với `regen_qr = 0`, server chỉ gửi chuỗi token mới trong trường `ntk`
+/// (`zaloqr:v2_...`, 82 ký tự) mà không render sẵn `base64_qr`.
+pub fn build_zalo_qr_login_url(token_or_url: &str) -> Option<String> {
+    let t = token_or_url.trim();
+    if t.is_empty() {
         return None;
     }
+    if t.starts_with("http://") || t.starts_with("https://") {
+        Some(t.to_string())
+    } else {
+        Some(format!("http://zaloapp.com/qr/l?tk={t}"))
+    }
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = flate2::Crc::new();
+    crc.update(chunk_type);
+    crc.update(data);
+    out.extend_from_slice(&crc.sum().to_be_bytes());
+}
+
+/// Kết xuất mã QR đăng nhập Zalo PC thành ảnh PNG 8-bit grayscale (base64, không prefix `data:`).
+pub fn render_zalo_qr_png_b64(token_or_url: &str) -> Option<String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use flate2::{write::ZlibEncoder, Compression};
+    use qrcodegen::{QrCode, QrCodeEcc};
+    use std::io::Write as _;
+
+    let qr_text = build_zalo_qr_login_url(token_or_url)?;
+    let qr = QrCode::encode_text(&qr_text, QrCodeEcc::Low).ok()?;
+    let size = qr.size();
+    let border: i32 = 3;
+    let scale: u32 = 10;
+    let modules = (size + border * 2) as u32;
+    let px_dim = modules * scale;
+
+    // Dựng raw scanlines grayscale 8-bit: mỗi hàng bắt đầu bằng filter byte `0x00`.
+    let row_len = 1 + (px_dim as usize);
+    let mut raw = Vec::with_capacity(row_len * (px_dim as usize));
+    let mut module_row = vec![0xFFu8; px_dim as usize];
+    for mr in 0..modules {
+        let qr_y = (mr as i32) - border;
+        for mc in 0..modules {
+            let qr_x = (mc as i32) - border;
+            let val = if qr.get_module(qr_x, qr_y) { 0x00u8 } else { 0xFFu8 };
+            let start = (mc * scale) as usize;
+            module_row[start..start + (scale as usize)].fill(val);
+        }
+        for _ in 0..scale {
+            raw.push(0x00);
+            raw.extend_from_slice(&module_row);
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw).ok()?;
+    let idat = enc.finish().ok()?;
+
+    let mut png = Vec::with_capacity(idat.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&px_dim.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&px_dim.to_be_bytes());
+    ihdr[8] = 8; // bit depth = 8
+    ihdr[9] = 0; // color type = 0 (grayscale)
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+
+    Some(B64.encode(&png))
+}
+
+/// Phát hiện lỗi giới hạn tần suất `error_code = 18012` (`Request rate limit exceeded`) từ `reqqr`
+/// và trích số giây cần chờ (làm tròn lên từ `data.time_left` tính bằng ms).
+pub fn extract_rate_limit_wait_secs(err_msg: &str) -> Option<u64> {
+    let low = err_msg.to_ascii_lowercase();
+    if !err_msg.contains("18012") && !low.contains("rate limit") {
+        return None;
+    }
+    if let Some(idx) = err_msg.find('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&err_msg[idx..]) {
+            if let Some(ms) = v
+                .get("data")
+                .and_then(|d| d.get("time_left"))
+                .and_then(|t| t.as_u64())
+            {
+                return Some(((ms.saturating_add(999)) / 1000).max(1));
+            }
+        }
+    }
+    Some(40)
+}
+
+/// Server đôi khi trả QR mới ngay trong poll ("Vui lòng thử lại QR mới"):
+/// - Kiểu cũ: gửi sẵn `base64_qr` + `chk_wait_scan`.
+/// - Kiểu mới (`regen_qr = 0`): không gửi `base64_qr`, chỉ gửi chuỗi token QR mới trong `ntk`
+///   (`zaloqr:v2_...`, 82 ký tự) kèm `chk_wait_scan` / `chk_wait_cfirm` mới.
+fn extract_fresh_qr(resp: &serde_json::Value) -> Option<QrStatus> {
+    let data = resp.get("data")?;
+    let scan = data
+        .get("chk_wait_scan")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    if scan.is_empty() {
+        return None;
+    }
+    let raw_img = data
+        .get("base64_qr")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim();
+    let qr_image_b64 = if !raw_img.is_empty() {
+        raw_img.to_string()
+    } else {
+        let ntk = data
+            .get("ntk")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let token_fallback = data
+            .get("token_id")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim();
+        let qr_token = if !ntk.is_empty() {
+            ntk
+        } else if token_fallback.starts_with("zaloqr:")
+            || token_fallback.starts_with("http://")
+            || token_fallback.starts_with("https://")
+        {
+            token_fallback
+        } else {
+            ""
+        };
+        if qr_token.is_empty() {
+            return None;
+        }
+        render_zalo_qr_png_b64(qr_token)?
+    };
     Some(QrStatus::NewQr {
-        qr_image_b64: img.to_string(),
+        qr_image_b64,
         scan_url: scan.to_string(),
-        confirm_url: data.get("chk_wait_cfirm").and_then(|s| s.as_str()).unwrap_or("").to_string(),
+        confirm_url: data
+            .get("chk_wait_cfirm")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
     })
 }
 
@@ -969,11 +1112,16 @@ mod tests {
         assert!(!matches!(classify_scan_response(&resp, false), QrStatus::NewQr { .. }));
     }
 
-    /// Payload thực tế từ server Zalo khi trả `-20` kèm `uid` (19 chữ số) và `regen_qr: 0`
-    /// (không có `base64_qr`): TUYỆT ĐỐI KHÔNG được phân loại nhầm thành `Scanned`!
+    /// Payload thực tế từ server Zalo khi trả `-20` kèm `uid` (19 chữ số), `regen_qr: 0`
+    /// và `ntk: "zaloqr:v2_..."` (không có `base64_qr`):
+    /// - PHẢI tự dựng ảnh PNG QR hợp lệ từ `http://zaloapp.com/qr/l?tk=<ntk>` và trả `QrStatus::NewQr`
+    ///   để tiếp tục poll trong cùng phiên (0 gọi lại `reqqr`).
+    /// - Nếu không có cả `base64_qr` lẫn `ntk`, phải rơi về `Expired` (tuyệt đối không nhầm thành `Scanned`).
     #[test]
-    fn classify_scan_response_minus_20_with_uid_and_no_base64_is_expired_not_scanned() {
-        let resp = json!({
+    fn classify_scan_response_minus_20_regen_qr_zero_synthesizes_new_qr_from_ntk() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+
+        let resp_with_ntk = json!({
             "error_code": -20,
             "error_message": "Vui lòng thử lại QR mới.",
             "data": {
@@ -981,14 +1129,69 @@ mod tests {
                 "qr_timeout": 180,
                 "uid": "1638179590741156401",
                 "regen_qr": 0,
-                "token_id": "X3552.0.123.abc",
-                "ntk": "sample-ntk",
+                "token_id": "447O2.0.1797307248.abc",
+                "ntk": "zaloqr:v2_KZ9LMZ0kC2unDpatCp0qCp4nD3CnBcCtPJKoPcLZDp8pP3anEMPZE6PXD3SuDZSsP6GoCZ0o",
                 "qr_retry": 1,
                 "chk_wait_scan": "https://qr.id.zalo.me/scan2",
                 "chk_wait_cfirm": "https://qr.id.zalo.me/confirm2"
             }
         });
-        assert!(matches!(classify_scan_response(&resp, false), QrStatus::Expired));
-        assert!(matches!(classify_confirm_response(&resp, false), QrStatus::Expired));
+        match classify_scan_response(&resp_with_ntk, false) {
+            QrStatus::NewQr {
+                qr_image_b64,
+                scan_url,
+                confirm_url,
+            } => {
+                assert_eq!(scan_url, "https://qr.id.zalo.me/scan2");
+                assert_eq!(confirm_url, "https://qr.id.zalo.me/confirm2");
+                let png_bytes = B64.decode(&qr_image_b64).expect("valid base64 PNG");
+                assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+                assert!(png_bytes.len() > 200);
+            }
+            other => panic!("expected NewQr synthesized from ntk, got {other:?}"),
+        }
+        assert!(matches!(
+            classify_confirm_response(&resp_with_ntk, false),
+            QrStatus::NewQr { .. }
+        ));
+
+        let resp_without_ntk = json!({
+            "error_code": -20,
+            "error_message": "Vui lòng thử lại QR mới.",
+            "data": {
+                "master_id": "0123456789abcdef0123456789abcdef",
+                "qr_timeout": 180,
+                "uid": "1638179590741156401",
+                "regen_qr": 0,
+                "token_id": "447O2.0.1797307248.abc",
+                "ntk": "",
+                "qr_retry": 1,
+                "chk_wait_scan": "https://qr.id.zalo.me/scan2",
+                "chk_wait_cfirm": "https://qr.id.zalo.me/confirm2"
+            }
+        });
+        assert!(matches!(
+            classify_scan_response(&resp_without_ntk, false),
+            QrStatus::Expired
+        ));
+        assert!(matches!(
+            classify_confirm_response(&resp_without_ntk, false),
+            QrStatus::Expired
+        ));
+    }
+
+    #[test]
+    fn rate_limit_18012_parser_extracts_rounded_seconds() {
+        assert_eq!(
+            build_zalo_qr_login_url("zaloqr:v2_abc"),
+            Some("http://zaloapp.com/qr/l?tk=zaloqr:v2_abc".into())
+        );
+        assert_eq!(
+            build_zalo_qr_login_url("http://zaloapp.com/qr/l?tk=zaloqr:v2_abc"),
+            Some("http://zaloapp.com/qr/l?tk=zaloqr:v2_abc".into())
+        );
+        let raw = r#"zalo api error: reqqr inner error: {"error_code":18012,"error_message":"Request rate limit exceeded","data":{"time_left":38779},"error_message_localize":""}"#;
+        assert_eq!(extract_rate_limit_wait_secs(raw), Some(39));
+        assert_eq!(extract_rate_limit_wait_secs("network timeout"), None);
     }
 }

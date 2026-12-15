@@ -1637,7 +1637,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpzalo"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "anyhow",
  "arboard",
@@ -9355,6 +9355,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "md5",
+ "qrcodegen",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "reqwest",

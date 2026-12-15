@@ -195,13 +195,10 @@ impl AppCore {
     ) -> Result<zalo_core::qr::QrBegin, String> {
         let mut work_ctx = {
             let mut ctx = Self::lock(&self.ctx).map_err(|e| e.to_string())?;
-            let preserved_imei = ctx
-                .imei
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| zalo_core::utils::new_imei(PC_USER_AGENT));
+            // Phiên QR cũ vừa chết (`18010` / `Invalid status`): cấp `imei` mới để không xung đột
+            // trạng thái phiên đang kẹt trên `qr.id.zalo.me`.
             *ctx = create_pc_context(None);
-            ctx.imei = Some(preserved_imei);
+            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
             ctx.secret_key = None;
             ctx.uid = None;
             ctx.clone()
@@ -226,13 +223,8 @@ impl AppCore {
         let client = qr::qr_http_client().map_err(|e| e.to_string())?;
         let mut work_ctx = {
             let mut ctx = Self::lock(&self.ctx)?;
-            let preserved_imei = ctx
-                .imei
-                .clone()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| zalo_core::utils::new_imei(PC_USER_AGENT));
             *ctx = create_pc_context(None);
-            ctx.imei = Some(preserved_imei);
+            ctx.imei = Some(zalo_core::utils::new_imei(PC_USER_AGENT));
             ctx.secret_key = None;
             ctx.uid = None;
             ctx.clone()
@@ -298,10 +290,11 @@ impl AppCore {
         generation: u64,
     ) {
         let mut deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
-        let mut early_confirm: Option<Value> = None;
         let mut qr_auto_restarts: u32 = 0;
+        let mut waiting_confirm = false;
+        let mut confirm_deadline = Instant::now() + Duration::from_secs(90);
 
-        loop {
+        let confirm_data = loop {
             if generation != self.current_qr_generation() {
                 return;
             }
@@ -309,117 +302,128 @@ impl AppCore {
                 self.emit_status(json!({"state": "cancelled"}));
                 return;
             }
-            if Instant::now() > deadline {
+            let active_deadline = if waiting_confirm {
+                confirm_deadline
+            } else {
+                deadline
+            };
+            if Instant::now() > active_deadline {
                 self.emit_status(json!({"state": "expired"}));
                 return;
             }
-            match qr::poll_scan(&client, &scan_url).await {
-                Ok(qr::QrStatus::NewQr {
-                    qr_image_b64,
-                    scan_url: s2,
-                    confirm_url: c2,
-                }) => {
-                    // Server xoay QR (`error_code -20`): QR MỚI trong response là mã
-                    // HỢP LỆ duy nhất (chứng minh bằng log thật — quét được trọn vẹn
-                    // scan→confirm), còn QR gốc vừa xoay là chết. Hiển thị QR mới và
-                    // poll URL mới trong cùng phiên — đúng hành vi v1.0.0 (#79).
-                    scan_url = s2;
-                    if !c2.is_empty() {
-                        confirm_url = c2;
-                    }
-                    deadline = Instant::now() + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
-                    self.emit_status(json!({
-                        "state": "waiting",
-                        "qr_image": qr_image_b64,
-                        "refreshed": true,
-                    }));
-                }
-                Ok(qr::QrStatus::Confirmed(data)) => {
-                    early_confirm = Some(data);
-                    break;
-                }
-                Ok(qr::QrStatus::Waiting) => {
-                    self.emit_status(json!({"state": "waiting"}));
-                }
-                Ok(qr::QrStatus::Scanned { avatar, name }) => {
-                    self.emit_status(json!({
-                        "state": "scanned",
-                        "avatar": avatar,
-                        "name": name,
-                    }));
-                    break;
-                }
-                Ok(qr::QrStatus::Expired) => {
-                    // Phiên chết giữa chừng (`18010 Expired` / `18012 Invalid status`):
-                    // server xoay QR với nhịp ngắn đối với client bị flag, phiên xoay
-                    // chỉ sống ~15s nếu không ai quét kịp (#79). Tự tạo phiên mới
-                    // TRONG SUỐT (không emit `expired` để UI không xoá QR/nháy lỗi —
-                    // người dùng chỉ thấy QR thay đổi và quét tiếp như thường).
-                    qr_auto_restarts = qr_auto_restarts.saturating_add(1);
-                    eprintln!(
-                        "[qr] phiên chết sau xoay, tự tạo phiên mới trong suốt lần {qr_auto_restarts}/{MAX_QR_AUTO_RESTARTS}"
-                    );
-                    if qr_auto_restarts > MAX_QR_AUTO_RESTARTS {
-                        eprintln!("[qr] tự tạo phiên quá nhiều lần -> trả quyền chủ động về người dùng");
-                        self.emit_status(json!({
-                            "state": "error",
-                            "message": "Mã QR liên tục được server làm mới. Bấm “Lấy mã mới”.",
-                        }));
-                        return;
-                    }
-                    // Trễ nhẹ có tăng dần (2s, 4s) trước khi xin QR mới để tránh bị Zalo rate-limit.
-                    tokio::time::sleep(Duration::from_secs((qr_auto_restarts as u64) * 2)).await;
-                    if generation != self.current_qr_generation() || self.cancel_flag() {
-                        return;
-                    }
-                    match Self::restart_qr_session(&self, &client).await {
-                        Ok(begun) => {
-                            scan_url = begun.scan_url;
-                            confirm_url = begun.confirm_url;
-                            deadline = Instant::now()
-                                + Duration::from_secs(begun.timeout_secs.clamp(60, 150) as u64);
-                            self.emit_status(json!({
-                                "state": "waiting",
-                                "qr_image": begun.qr_image_b64,
-                                "refreshed": true,
-                            }));
+
+            if !waiting_confirm {
+                match qr::poll_scan(&client, &scan_url).await {
+                    Ok(qr::QrStatus::NewQr {
+                        qr_image_b64,
+                        scan_url: s2,
+                        confirm_url: c2,
+                    }) => {
+                        // Server xoay QR (`error_code -20`, kể cả `regen_qr = 0` với `ntk`):
+                        // hiển thị QR mới và poll URL mới ngay trong CÙNG phiên (0 gọi lại `reqqr`).
+                        eprintln!("[qr] nhận mã QR xoay bước 2 trong cùng phiên -> cập nhật UI");
+                        scan_url = s2;
+                        if !c2.is_empty() {
+                            confirm_url = c2;
                         }
-                        Err(e) => {
-                            eprintln!("[qr] tạo lại phiên QR thất bại: {e}");
-                            self.emit_status(json!({"state": "expired"}));
+                        deadline = Instant::now()
+                            + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+                        self.emit_status(json!({
+                            "state": "waiting",
+                            "qr_image": qr_image_b64,
+                            "refreshed": true,
+                        }));
+                    }
+                    Ok(qr::QrStatus::Confirmed(data)) => {
+                        break data;
+                    }
+                    Ok(qr::QrStatus::Waiting) => {
+                        self.emit_status(json!({"state": "waiting"}));
+                    }
+                    Ok(qr::QrStatus::Scanned { avatar, name }) => {
+                        self.emit_status(json!({
+                            "state": "scanned",
+                            "avatar": avatar,
+                            "name": name,
+                        }));
+                        waiting_confirm = true;
+                        confirm_deadline = Instant::now() + Duration::from_secs(90);
+                        continue;
+                    }
+                    Ok(qr::QrStatus::Expired) => {
+                        qr_auto_restarts = qr_auto_restarts.saturating_add(1);
+                        eprintln!(
+                            "[qr] phiên chết sau xoay, tự tạo phiên mới trong suốt lần {qr_auto_restarts}/{MAX_QR_AUTO_RESTARTS}"
+                        );
+                        if qr_auto_restarts > MAX_QR_AUTO_RESTARTS {
+                            eprintln!("[qr] tự tạo phiên quá nhiều lần -> trả quyền chủ động về người dùng");
+                            self.emit_status(json!({
+                                "state": "error",
+                                "message": "Mã QR liên tục được server làm mới. Bấm “Lấy mã mới”.",
+                            }));
                             return;
                         }
+                        tokio::time::sleep(Duration::from_secs((qr_auto_restarts as u64) * 2)).await;
+                        if generation != self.current_qr_generation() || self.cancel_flag() {
+                            return;
+                        }
+                        match Self::restart_qr_session(&self, &client).await {
+                            Ok(begun) => {
+                                scan_url = begun.scan_url;
+                                confirm_url = begun.confirm_url;
+                                deadline = Instant::now()
+                                    + Duration::from_secs(begun.timeout_secs.clamp(60, 150) as u64);
+                                self.emit_status(json!({
+                                    "state": "waiting",
+                                    "qr_image": begun.qr_image_b64,
+                                    "refreshed": true,
+                                }));
+                            }
+                            Err(e) => {
+                                eprintln!("[qr] tạo lại phiên QR thất bại: {e}");
+                                if zalo_core::qr::extract_rate_limit_wait_secs(&e).is_some() {
+                                    self.emit_status(json!({
+                                        "state": "error",
+                                        "message": e,
+                                    }));
+                                } else {
+                                    self.emit_status(json!({"state": "expired"}));
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[qr] scan poll: {e}");
+                        self.emit_status(json!({"state": "waiting"}));
                     }
                 }
-                Err(e) => {
-                    eprintln!("[qr] scan poll: {e}");
-                    self.emit_status(json!({"state": "waiting"}));
-                }
-            }
-            tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
-        }
-
-        let confirm_data = if let Some(data) = early_confirm {
-            data
-        } else {
-            let confirm_deadline = Instant::now() + Duration::from_secs(90);
-            loop {
-                if generation != self.current_qr_generation() {
-                    return;
-                }
-                if self.cancel_flag() {
-                    self.emit_status(json!({"state": "cancelled"}));
-                    return;
-                }
-                if Instant::now() > confirm_deadline {
-                    self.emit_status(json!({"state": "expired"}));
-                    return;
-                }
+                tokio::time::sleep(Duration::from_secs(interval_secs.max(2) as u64)).await;
+            } else {
                 match qr::poll_confirm(&client, &confirm_url).await {
                     Ok(qr::QrStatus::Confirmed(data)) => {
                         break data;
                     }
-                    Ok(qr::QrStatus::Expired) | Ok(qr::QrStatus::NewQr { .. }) => {
+                    Ok(qr::QrStatus::NewQr {
+                        qr_image_b64,
+                        scan_url: s2,
+                        confirm_url: c2,
+                    }) => {
+                        eprintln!("[qr] server xoay QR ở bước confirm -> quay về chờ quét mã mới");
+                        waiting_confirm = false;
+                        scan_url = s2;
+                        if !c2.is_empty() {
+                            confirm_url = c2;
+                        }
+                        deadline = Instant::now()
+                            + Duration::from_secs(timeout_secs.clamp(60, 150) as u64);
+                        self.emit_status(json!({
+                            "state": "waiting",
+                            "qr_image": qr_image_b64,
+                            "refreshed": true,
+                        }));
+                    }
+                    Ok(qr::QrStatus::Expired) => {
                         self.emit_status(json!({"state": "expired"}));
                         return;
                     }
