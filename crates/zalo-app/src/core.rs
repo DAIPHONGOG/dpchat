@@ -734,7 +734,31 @@ pub fn data_dir_from(
     Ok(base.join("local.dpzalo.vault"))
 }
 
+/// Kiểm tra chế độ Portable: nếu cạnh `exe_dir` có tệp `portable.mode` thì dùng `<exe_dir>/data`.
+fn portable_data_dir_near(exe_dir: &std::path::Path) -> Option<PathBuf> {
+    if exe_dir.join("portable.mode").is_file() {
+        return Some(exe_dir.join("data"));
+    }
+    None
+}
+
 pub fn default_data_dir() -> Result<PathBuf, String> {
+    // 1. Ưu tiên biến môi trường tường minh `DPZALO_DATA_DIR` nếu người dùng cấu hình.
+    if let Some(custom) = std::env::var_os("DPZALO_DATA_DIR")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        return Ok(custom);
+    }
+    // 2. Chế độ Portable: nếu cạnh `dpzalo.exe` có `portable.mode` -> lưu toàn bộ DB/ảnh/video/log
+    //    tại thư mục `data/` ngay cạnh phần mềm (vd. `F:\DPZalo\data`).
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(portable_dir) = portable_data_dir_near(exe_dir) {
+                return Ok(portable_dir);
+            }
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         if let Some(p) = std::env::var_os("APPDATA")
@@ -774,6 +798,17 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_mode_marker_routes_data_dir_next_to_exe() {
+        let tmp = std::env::temp_dir().join(format!("dpzalo-portable-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(portable_data_dir_near(&tmp), None);
+        std::fs::write(tmp.join("portable.mode"), "1").unwrap();
+        assert_eq!(portable_data_dir_near(&tmp), Some(tmp.join("data")));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn data_dir_prefers_xdg() {

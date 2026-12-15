@@ -137,6 +137,30 @@ if ($iscc) {
     Write-Host "[build-local] Không thấy Inno Setup 6 — bỏ qua DPZalo-Setup-x64.exe." -ForegroundColor Yellow
 }
 
+$portableRoot = "F:\DPZalo"
+if (Test-Path "F:\") {
+    Write-Host "[build-local] Đồng bộ bản chạy & bộ cài DPZalo v$Version sang $portableRoot..." -ForegroundColor Cyan
+    Stop-Process -Name "dpzalo" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 400
+    New-Item -ItemType Directory -Force -Path (Join-Path $portableRoot "bin") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $portableRoot "data") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $portableRoot "releases") | Out-Null
+    if (-not (Test-Path (Join-Path $portableRoot "portable.mode"))) {
+        Set-Content -Path (Join-Path $portableRoot "portable.mode") -Value "portable=1" -Encoding Ascii
+    }
+    Copy-Item "target\release\dpzalo.exe" (Join-Path $portableRoot "dpzalo.exe") -Force
+    Copy-Item "assets\zalux.ico" (Join-Path $portableRoot "zalux.ico") -Force
+    Copy-Item "assets\zalux.png" (Join-Path $portableRoot "zalux.png") -Force
+    Copy-Item (Join-Path $BinDir "*") (Join-Path $portableRoot "bin") -Force
+    if (Test-Path $ZipOut) {
+        Copy-Item $ZipOut (Join-Path $portableRoot "releases\dpzalo-windows-x64.zip") -Force
+    }
+    $setupOut = Join-Path $RepoRoot "dist\DPZalo-Setup-x64.exe"
+    if (Test-Path $setupOut) {
+        Copy-Item $setupOut (Join-Path $portableRoot "releases\DPZalo-Setup-x64.exe") -Force
+    }
+}
+
 $localInstalled = Join-Path $env:LOCALAPPDATA "Programs\DPZalo\dpzalo.exe"
 if (Test-Path (Split-Path $localInstalled -Parent)) {
     Write-Host "[build-local] Đồng bộ dpzalo.exe v$Version vào %LOCALAPPDATA%\Programs\DPZalo..." -ForegroundColor Cyan
