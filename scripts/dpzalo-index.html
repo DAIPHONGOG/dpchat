@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DPZalo — Cổng tải &amp; cập nhật nội bộ</title>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --surface: #121c2f;
+      --surface2: #18253d;
+      --border: #253656;
+      --text: #eef3ff;
+      --muted: #93a4c4;
+      --accent: #2f81f7;
+      --accent-hover: #4793ff;
+      --ok: #22c55e;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: radial-gradient(1200px 600px at 50% -120px, #162a4d 0%, var(--bg) 60%);
+      color: var(--text);
+      min-height: 100vh;
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 40px 20px 64px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 28px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .logo {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #2563eb, #38bdf8);
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 20px;
+      color: #fff;
+      box-shadow: 0 8px 24px rgba(47, 129, 247, 0.35);
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 22px;
+      letter-spacing: -0.02em;
+    }
+    .brand p {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 13.5px;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(34, 197, 94, 0.12);
+      border: 1px solid rgba(34, 197, 94, 0.35);
+      color: #86efac;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok);
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      margin-bottom: 20px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+    }
+    .hero-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .ver-title {
+      font-size: 24px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .meta {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .notes {
+      margin: 10px 0 20px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      color: #dce7ff;
+      font-size: 14px;
+    }
+    .actions {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 11px 18px;
+      border-radius: 10px;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 14px;
+      transition: background 0.15s ease, transform 0.1s ease;
+    }
+    .btn:active { transform: translateY(1px); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary {
+      background: var(--surface2);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .btn-secondary:hover { background: #203152; }
+    .sha {
+      margin-top: 16px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 12px;
+      color: var(--muted);
+      word-break: break-all;
+    }
+    .section-title {
+      margin: 0 0 14px;
+      font-size: 15.5px;
+      font-weight: 600;
+      color: #cfe0ff;
+    }
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .rel-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .rel-info { min-width: 220px; flex: 1; }
+    .rel-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 4px;
+    }
+    .tag {
+      font-weight: 700;
+      font-size: 14.5px;
+    }
+    .date {
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    .rel-body {
+      color: #c6d4f0;
+      font-size: 13px;
+      margin: 0;
+    }
+    .rel-links {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .link-sm {
+      padding: 6px 11px;
+      border-radius: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      text-decoration: none;
+      color: var(--text);
+      background: #10192b;
+      border: 1px solid var(--border);
+    }
+    .link-sm:hover { border-color: var(--accent); color: #93c5fd; }
+    footer {
+      margin-top: 26px;
+      text-align: center;
+      color: var(--muted);
+      font-size: 12.5px;
+    }
+    footer a { color: #8cb8ff; text-decoration: none; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <div class="logo">DP</div>
+        <div>
+          <h1>DPZalo Windows x64</h1>
+          <p>Cổng tải bộ cài &amp; cập nhật tự động nội bộ</p>
+        </div>
+      </div>
+      <span class="pill"><span class="dot"></span>Đã ký Ed25519</span>
+    </header>
+
+    <section class="card" id="latest-card">
+      <div class="hero-top">
+        <h2 class="ver-title" id="latest-ver">Đang tải thông tin phiên bản…</h2>
+        <span class="meta" id="latest-meta"></span>
+      </div>
+      <div class="notes" id="latest-notes">Đang đọc latest.json…</div>
+      <div class="actions" id="latest-actions"></div>
+      <div class="sha" id="latest-sha"></div>
+    </section>
+
+    <section class="card">
+      <h3 class="section-title">Lịch sử các phiên bản</h3>
+      <div class="list" id="release-list">
+        <div class="meta">Đang tải danh sách phát hành…</div>
+      </div>
+    </section>
+
+    <footer>
+      API cập nhật: <a href="./latest.json">latest.json</a> ·
+      <a href="./releases.json">releases.json</a> ·
+      <a href="./SHA256SUMS.txt">SHA256SUMS.txt</a>
+    </footer>
+  </div>
+
+  <script>
+    const BASE = location.protocol === "file:" ? "https://khanhhuyen.store/dpzalo/" : "./";
+
+    function fmtSize(bytes) {
+      if (!bytes) return "";
+      return (bytes / (1024 * 1024)).toFixed(1) + " MB";
+    }
+
+    function fmtDate(iso) {
+      if (!iso) return "";
+      try {
+        return new Date(iso).toLocaleString("vi-VN", {
+          day: "2-digit", month: "2-digit", year: "numeric",
+          hour: "2-digit", minute: "2-digit"
+        });
+      } catch {
+        return iso;
+      }
+    }
+
+    async function load() {
+      try {
+        const [latestRes, relRes] = await Promise.all([
+          fetch(BASE + "latest.json", { cache: "no-store" }),
+          fetch(BASE + "releases.json", { cache: "no-store" })
+        ]);
+        const latest = await latestRes.json();
+        const releases = await relRes.json();
+
+        const ver = latest.version || "";
+        const tag = "v" + ver;
+        const zipInfo = latest.platforms && latest.platforms["windows-x86_64-zip"];
+        const setupUrl = BASE + tag + "/DPZalo-Setup-x64.exe";
+        const zipUrl = (zipInfo && zipInfo.url) || (BASE + tag + "/dpzalo-windows-x64.zip");
+
+        document.getElementById("latest-ver").textContent = "DPZalo " + tag;
+        document.getElementById("latest-meta").textContent =
+          "Phát hành: " + fmtDate(latest.pub_date) + (zipInfo && zipInfo.size ? " · " + fmtSize(zipInfo.size) : "");
+        document.getElementById("latest-notes").textContent = latest.notes || "Bản cập nhật mới nhất.";
+
+        document.getElementById("latest-actions").innerHTML = `
+          <a class="btn btn-primary" href="${setupUrl}">Tải bộ cài Windows (.exe)</a>
+          <a class="btn btn-secondary" href="${zipUrl}">Tải bản Portable (.zip)</a>
+        `;
+        if (zipInfo && zipInfo.sha256) {
+          document.getElementById("latest-sha").textContent = "SHA-256 (.zip): " + zipInfo.sha256;
+        }
+
+        const listEl = document.getElementById("release-list");
+        if (!Array.isArray(releases) || releases.length === 0) {
+          listEl.innerHTML = '<div class="meta">Chưa có dữ liệu phiên bản.</div>';
+          return;
+        }
+        listEl.innerHTML = releases.map(r => {
+          const t = r.tag_name || "";
+          return `
+            <div class="rel-item">
+              <div class="rel-info">
+                <div class="rel-head">
+                  <span class="tag">${r.name || t}</span>
+                  <span class="date">${fmtDate(r.published_at)}</span>
+                </div>
+                <p class="rel-body">${(r.body || "").replace(/</g, "&lt;")}</p>
+              </div>
+              <div class="rel-links">
+                <a class="link-sm" href="${BASE}${t}/DPZalo-Setup-x64.exe">Setup.exe</a>
+                <a class="link-sm" href="${BASE}${t}/dpzalo-windows-x64.zip">Portable.zip</a>
+              </div>
+            </div>
+          `;
+        }).join("");
+      } catch (err) {
+        document.getElementById("latest-ver").textContent = "Không tải được dữ liệu cập nhật";
+        document.getElementById("latest-notes").textContent = String(err);
+      }
+    }
+
+    load();
+  </script>
+</body>
+</html>

@@ -122,7 +122,11 @@ try {
         & cmd.exe /c $tarVer
         if ($LASTEXITCODE -ne 0) { throw "Đẩy thư mục phiên bản lên NUC thất bại!" }
     }
-    $metaFiles = @('SHA256SUMS.txt', 'releases.json', 'latest.json') | Where-Object { Test-Path $_ }
+    $indexTemplate = Join-Path $PSScriptRoot "dpzalo-index.html"
+    if (Test-Path $indexTemplate) {
+        Copy-Item $indexTemplate (Join-Path $StageRoot "index.html") -Force
+    }
+    $metaFiles = @('SHA256SUMS.txt', 'releases.json', 'latest.json', 'index.html') | Where-Object { Test-Path $_ }
     if ($metaFiles) {
         $tarMeta = "tar.exe -cf - $($metaFiles -join ' ') | ssh.exe -p $Port $Target `"tar -xf - -C '$RemoteDir'`""
         & cmd.exe /c $tarMeta
