@@ -6896,6 +6896,40 @@ pub fn remind_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     .detach();
 }
 
+/// Chuẩn hoá tên tệp ảnh khi tải về máy sang đuôi `.jpg` (giữ nguyên GIF động, video và tài liệu).
+/// Kết hợp với `transcode_image_file_to_target` ở backend để mọi nút tải ảnh (Save As, Lưu tất cả,
+/// Tải nhiều tin nhắn, Lightbox, Info sidebar) đều xuất ra ảnh JPEG chuẩn mở được trên mọi ứng dụng.
+fn normalize_image_download_name(raw_name: &str, force_jpg_for_image: bool) -> String {
+    let trimmed = raw_name.trim();
+    if trimmed.is_empty() {
+        return if force_jpg_for_image {
+            "image.jpg".to_string()
+        } else {
+            "file.bin".to_string()
+        };
+    }
+    let p = Path::new(trimmed);
+    let ext = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let should_jpg = matches!(
+        ext.as_str(),
+        "jxl" | "png" | "webp" | "heic" | "heif" | "avif" | "jfif" | "bmp" | "jpeg"
+    ) || (force_jpg_for_image && (ext.is_empty() || ext == "bin"));
+    if should_jpg {
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("image");
+        format!("{stem}.jpg")
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Lưu tệp ra thư mục người dùng chọn qua hộp thoại Save As gốc của OS:
 /// - Mặc định trỏ sẵn vào thư mục Download đã chọn (hoặc tự nhận diện `Downloads` của OS).
 /// - Nếu đã trùng tên trong thư mục đích, tự động gợi ý `ten (1).ext`, `ten (2).ext`…
@@ -6926,26 +6960,7 @@ pub fn download_file_save_as(store: Entity<AppStore>, url: String, name: String,
     } else {
         name.trim().to_string()
     };
-    // CDN Zalo mặc định trả ảnh JPEG XL (`.jxl`) nhưng Windows Photos không mở trực tiếp;
-    // đổi đuôi gợi ý sang `.jpg` để `export_media_to_path` tự động giải mã & lưu chuẩn JPEG.
-    let name_clean = {
-        let p = Path::new(&raw_name);
-        let is_jxl = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("jxl"))
-            .unwrap_or(false);
-        if is_jxl {
-            let stem = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("image");
-            format!("{stem}.jpg")
-        } else {
-            raw_name
-        }
-    };
+    let name_clean = normalize_image_download_name(&raw_name, false);
     let dlg_title = i18n::t(lang, "Lưu tệp về máy", "Save file as").to_string();
 
     cx.spawn(async move |cx: &mut AsyncApp| {
@@ -7080,11 +7095,12 @@ pub fn open_or_download_file(
         return;
     }
 
-    let name_clean = if name.trim().is_empty() {
+    let raw_name = if name.trim().is_empty() {
         file_name_hint("file", "", &url)
     } else {
         name.trim().to_string()
     };
+    let name_clean = normalize_image_download_name(&raw_name, false);
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let url_bg = url.clone();
@@ -7317,12 +7333,18 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             if !mm.savable || mm.url.trim().is_empty() {
                 continue;
             }
+            let is_photo = m
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.kind == "image")
+                || m.sticker.is_some();
+            let base_name = normalize_image_download_name(&mm.name, is_photo);
             let name = if seq == 0 {
-                mm.name
-            } else if let Some((stem, ext)) = mm.name.rsplit_once('.') {
+                base_name
+            } else if let Some((stem, ext)) = base_name.rsplit_once('.') {
                 format!("{stem}_{}.{ext}", seq + 1)
             } else {
-                format!("{}_{}", mm.name, seq + 1)
+                format!("{}_{}", base_name, seq + 1)
             };
             items.push((mm.url, name));
         }
@@ -7344,6 +7366,80 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         return;
     }
 
+    download_media_batch_to_downloads(store, sess_gen, tid, items, cx);
+}
+
+/// Tải xuống toàn bộ ảnh / video / tệp từ các tin nhắn đang chọn trong chế độ Chọn nhiều:
+/// - Nếu chỉ có 1 mục: mở hộp thoại Save As (ảnh mặc định `.jpg`).
+/// - Nếu có từ 2 mục trở lên: tải toàn bộ vào 1 thư mục con trong Downloads (`DPZalo <hội thoại> <ngày-giờ>/`),
+///   toàn bộ ảnh tự động chuyển sang `.jpg` chuẩn rồi mở thư mục kết quả.
+pub fn download_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
+    let (sess_gen, tid, items) = {
+        let s = store.read(cx);
+        if !s.logged_in || s.selected_msgs.is_empty() {
+            return;
+        }
+        let tid = s.active.clone().unwrap_or_default();
+        let mut indices = s.selected_msgs.clone();
+        indices.sort_unstable();
+        indices.dedup();
+        let mut seen_urls = std::collections::HashSet::<String>::new();
+        let mut items: Vec<(String, String)> = Vec::new();
+        for (seq, i) in indices.into_iter().enumerate() {
+            let Some(m) = s.messages.get(i) else { continue };
+            let Some(mm) = crate::ui::menu::media_menu_of(m) else {
+                continue;
+            };
+            if !mm.savable || mm.url.trim().is_empty() {
+                continue;
+            }
+            if !seen_urls.insert(mm.url.clone()) {
+                continue;
+            }
+            let is_photo = m
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.kind == "image")
+                || m.sticker.is_some();
+            let base_name = normalize_image_download_name(&mm.name, is_photo);
+            let name = if seq == 0 {
+                base_name
+            } else if let Some((stem, ext)) = base_name.rsplit_once('.') {
+                format!("{stem}_{}.{ext}", seq + 1)
+            } else {
+                format!("{}_{}", base_name, seq + 1)
+            };
+            items.push((mm.url, name));
+        }
+        (s.session_gen, tid, items)
+    };
+    exit_select_mode(store.clone(), cx);
+    if items.is_empty() {
+        store.update(cx, |s, cx| {
+            let msg = i18n::t(
+                s.lang(),
+                "Các tin nhắn đã chọn không có ảnh hoặc tệp để tải xuống",
+                "Selected messages have no downloadable photos or files",
+            );
+            s.show_toast(msg, true, cx);
+        });
+        return;
+    }
+    if items.len() == 1 {
+        let (url, name) = items.into_iter().next().unwrap();
+        download_file_save_as(store, url, name, cx);
+        return;
+    }
+    download_media_batch_to_downloads(store, sess_gen, tid, items, cx);
+}
+
+fn download_media_batch_to_downloads(
+    store: Entity<AppStore>,
+    sess_gen: u64,
+    tid: String,
+    items: Vec<(String, String)>,
+    cx: &mut App,
+) {
     let total = items.len();
     // Cụm media → tải vào MỘT thư mục con riêng trong thư mục tải xuống
     // (`Downloads/Zalux <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy

@@ -2062,14 +2062,24 @@ impl ChatPaneView {
     // -----------------------------------------------------------------------
 
     fn render_multi_select_bar(&self, lang: Lang, pal: Palette, cx: &App) -> AnyElement {
-        let (count, can_recall) = {
+        let (count, can_recall, downloadable_count) = {
             let s = self.store.read(cx);
             let cnt = s.selected_msgs.len();
             let recall = s
                 .selected_msgs
                 .iter()
                 .any(|i| s.messages.get(*i).map(|m| m.mine).unwrap_or(false));
-            (cnt, recall)
+            let dl_cnt = s
+                .selected_msgs
+                .iter()
+                .filter(|i| {
+                    s.messages
+                        .get(**i)
+                        .and_then(crate::ui::menu::media_menu_of)
+                        .is_some_and(|mm| mm.savable && !mm.url.trim().is_empty())
+                })
+                .count();
+            (cnt, recall, dl_cnt)
         };
 
         let sel_btn = |id: &'static str,
@@ -2121,6 +2131,7 @@ impl ChatPaneView {
                 .child(label)
         };
 
+        let st_dl = self.store.clone();
         let st_copy = self.store.clone();
         let st_fwd = self.store.clone();
         let st_rec = self.store.clone();
@@ -2169,6 +2180,14 @@ impl ChatPaneView {
                     .items_center()
                     .flex_wrap()
                     .gap(px(6.0))
+                    .child(sel_btn(
+                        "sel-download",
+                        IconKind::Download,
+                        t(lang, "Tải xuống", "Download"),
+                        false,
+                        downloadable_count > 0,
+                        Box::new(move |cx| chat_actions::download_selected_msgs(st_dl.clone(), cx)),
+                    ))
                     .child(sel_btn(
                         "sel-copy",
                         IconKind::Copy,
