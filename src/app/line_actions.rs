@@ -374,10 +374,12 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
         match res {
             Ok(Ok(list)) => {
                 let unread = line_core().db.total_unread();
+                let count = list.len();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_conversations = list;
                         s.line_unread_total = unread;
+                        s.line_status_msg = format!("Đã đồng bộ {count} hội thoại LINE");
                         cx.notify();
                     });
                 });
@@ -403,6 +405,8 @@ pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) 
     let unread = line_core().db.total_unread();
     store.update(cx, |s, cx| {
         s.line_active_chat = Some(chat_id.clone());
+        s.line_album_open = false;
+        s.line_active_album = None;
         s.line_messages = cached;
         for c in &mut s.line_conversations {
             if c.id == chat_id {
@@ -485,10 +489,550 @@ pub fn line_logout(store: Entity<AppStore>, cx: &mut App) {
         s.line_messages.clear();
         s.line_active_chat = None;
         s.line_unread_total = 0;
+        s.line_album_open = false;
+        s.line_album_loading = false;
+        s.line_albums.clear();
+        s.line_active_album = None;
+        s.line_album_photos.clear();
+        s.line_album_thumbs.clear();
+        s.line_album_downloading = false;
         s.line_status_msg = "Đã đăng xuất LINE".to_string();
         s.show_toast("Đã đăng xuất LINE", false, cx);
         cx.notify();
     });
+}
+
+/// Chọn ảnh từ máy tính và gửi thẳng vào phòng chat LINE đang mở (tối đa 5 ảnh).
+pub fn line_pick_and_send_image(store: Entity<AppStore>, cx: &mut App) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut paths = spawn_bg(async move {
+            crate::app::pick_files_native("Chọn ảnh gửi sang LINE (tối đa 5)", true, true).await
+        })
+        .await
+        .unwrap_or_default();
+        paths.truncate(5);
+        for p in paths {
+            let cid = chat_id.clone();
+            let path_clone = p.clone();
+            let res = spawn_bg(async move {
+                let bytes = std::fs::read(&path_clone)
+                    .map_err(|e| format!("Không đọc được tệp ảnh: {e}"))?;
+                let fname = std::path::Path::new(&path_clone)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("dpzalo.jpg")
+                    .to_string();
+                line_core().send_image_bytes(&cid, &bytes, &fname).await
+            })
+            .await;
+            match res {
+                Ok(Ok(msg)) => {
+                    let _ = cx.update(|cx| {
+                        store.update(cx, |s, cx| {
+                            if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
+                                s.line_messages.push(msg.clone());
+                            }
+                            if let Some(c) =
+                                s.line_conversations.iter_mut().find(|x| x.id == chat_id)
+                            {
+                                c.last_text = msg.text;
+                                c.last_ts = msg.ts;
+                            }
+                            cx.notify();
+                        });
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = cx.update(|cx| {
+                        store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                    });
+                }
+                Err(e) => {
+                    let _ = cx.update(|cx| {
+                        store.update(cx, |s, cx| {
+                            s.show_toast(format!("Lỗi gửi ảnh LINE: {e}"), true, cx);
+                        });
+                    });
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Chụp ảnh vùng chọn trên màn hình, tự copy clipboard và gửi thẳng sang phòng chat LINE đang mở.
+pub fn line_capture_and_send_screenshot(store: Entity<AppStore>, cx: &mut App) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        return;
+    };
+    let hwnd = crate::system::screenshot::capture_active_window_hwnd();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cap = spawn_bg(async move {
+            tokio::task::spawn_blocking(move || {
+                let outcome = crate::system::screenshot::capture_screen(
+                    crate::system::screenshot::CaptureMode::Region,
+                    true,
+                    hwnd,
+                )?;
+                match outcome {
+                    crate::system::screenshot::CaptureOutcome::Captured(shot) => {
+                        let _ = crate::app::copy_image_to_clipboard(
+                            &[],
+                            shot.width as usize,
+                            shot.height as usize,
+                            shot.rgba,
+                        );
+                        let bytes = std::fs::read(&shot.path)
+                            .map_err(|e| format!("Không đọc được ảnh chụp màn hình: {e}"))?;
+                        Ok::<Option<Vec<u8>>, String>(Some(bytes))
+                    }
+                    crate::system::screenshot::CaptureOutcome::Cancelled => Ok(None),
+                }
+            })
+            .await
+            .map_err(|e| format!("Lỗi luồng chụp màn hình: {e}"))?
+        })
+        .await;
+
+        let img_bytes = match cap {
+            Ok(Ok(Some(b))) => b,
+            Ok(Ok(None)) => return,
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi chụp màn hình: {e}"), true, cx);
+                    });
+                });
+                return;
+            }
+        };
+
+        let cid = chat_id.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .send_image_bytes(&cid, &img_bytes, "dpzalo-screenshot.jpg")
+                .await
+        })
+        .await;
+        match res {
+            Ok(Ok(msg)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
+                            s.line_messages.push(msg.clone());
+                        }
+                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
+                            c.last_text = msg.text;
+                            c.last_ts = msg.ts;
+                        }
+                        s.show_toast("Đã chụp màn hình (copy Clipboard) & gửi sang LINE", false, cx);
+                        cx.notify();
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi gửi ảnh chụp LINE: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Tải một ảnh trong khung chat LINE về máy ở định dạng `.jpg`.
+pub fn line_download_message_image(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let default_name = format!("line_{msg_id}.jpg");
+        let dest = spawn_bg(async move {
+            rfd::AsyncFileDialog::new()
+                .set_title("Lưu ảnh LINE (.jpg)")
+                .set_file_name(&default_name)
+                .add_filter("JPEG Image", &["jpg", "jpeg"])
+                .save_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(mut dest_path) = dest else {
+            return;
+        };
+        if dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("jpg") && !e.eq_ignore_ascii_case("jpeg"))
+            .unwrap_or(true)
+        {
+            dest_path.set_extension("jpg");
+        }
+        let d_clone = dest_path.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .download_message_image_to_jpg(&msg_id, &d_clone)
+                .await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let p_str = dest_path.to_string_lossy().to_string();
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Đã lưu ảnh LINE: {p_str}"), false, cx);
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi tải ảnh LINE: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Mở trình xem Album ảnh LINE (`all_mode = false` lọc theo phòng chat đang mở; `true` tải tất cả Album).
+pub fn line_open_albums(store: Entity<AppStore>, all_mode: bool, cx: &mut App) {
+    let filter_chat = store.update(cx, |s, cx| {
+        s.line_album_open = true;
+        s.line_album_loading = true;
+        s.line_album_all_mode = all_mode || s.line_active_chat.is_none();
+        s.line_active_album = None;
+        s.line_album_photos.clear();
+        cx.notify();
+        if s.line_album_all_mode {
+            None
+        } else {
+            s.line_active_chat.clone()
+        }
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move { line_core().list_albums(filter_chat.as_deref()).await }).await;
+        match res {
+            Ok(Ok(albums)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_loading = false;
+                        s.line_albums = albums;
+                        cx.notify();
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_loading = false;
+                        s.show_toast(err, true, cx);
+                        cx.notify();
+                    });
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_loading = false;
+                        s.show_toast(format!("Lỗi tải Album LINE: {e}"), true, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Đóng trình xem Album ảnh LINE quay lại khung chat.
+pub fn line_close_albums(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_album_open = false;
+        s.line_active_album = None;
+        s.line_album_photos.clear();
+        cx.notify();
+    });
+}
+
+/// Quay lại danh sách Album từ màn hình xem chi tiết ảnh trong 1 Album.
+pub fn line_back_to_album_list(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_active_album = None;
+        s.line_album_photos.clear();
+        cx.notify();
+    });
+}
+
+/// Mở chi tiết 1 Album ảnh LINE: tải danh sách ảnh và tải nền ảnh thumbnail `.jpg` về bộ đệm cục bộ.
+pub fn line_select_album(store: Entity<AppStore>, album: line_app::LineAlbum, cx: &mut App) {
+    let chat_id = album.chat_id.clone();
+    let album_id = album.album_id.clone();
+    store.update(cx, |s, cx| {
+        s.line_album_open = true;
+        s.line_album_loading = true;
+        s.line_active_album = Some(album);
+        s.line_album_photos.clear();
+        cx.notify();
+    });
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid_list = chat_id.clone();
+        let aid_list = album_id.clone();
+        let res = spawn_bg(async move {
+            line_core().list_album_photos(&cid_list, &aid_list).await
+        })
+        .await;
+        let photos = match res {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_loading = false;
+                        s.show_toast(err, true, cx);
+                        cx.notify();
+                    });
+                });
+                return;
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_loading = false;
+                        s.show_toast(format!("Lỗi mở Album LINE: {e}"), true, cx);
+                        cx.notify();
+                    });
+                });
+                return;
+            }
+        };
+
+        let photos_for_thumbs = photos.clone();
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.line_album_loading = false;
+                s.line_album_photos = photos;
+                cx.notify();
+            });
+        });
+
+        // Tải nền tối đa 30 ảnh đầu tiên vào cache `.jpg` để hiện lưới xem trước ngay
+        for photo in photos_for_thumbs.into_iter().filter(|p| !p.is_video).take(30) {
+            let still_same = store.read_with(cx, |s, _| {
+                s.line_active_album
+                    .as_ref()
+                    .is_some_and(|a| a.album_id == album_id)
+            });
+            if !still_same {
+                break;
+            }
+            let cid_p = chat_id.clone();
+            let aid_p = album_id.clone();
+            let oid_key = photo.oid.clone();
+            let cached = spawn_bg(async move {
+                line_core().cache_album_photo_jpg(&cid_p, &aid_p, &photo).await
+            })
+            .await;
+            if let Ok(Ok(path)) = cached {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_thumbs.insert(oid_key, path);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Lưu 1 ảnh trong Album LINE ra tệp `.jpg` người dùng chọn.
+pub fn line_save_album_photo(
+    store: Entity<AppStore>,
+    photo: line_app::LineAlbumPhoto,
+    cx: &mut App,
+) {
+    let Some(album) = store.read(cx).line_active_album.clone() else {
+        return;
+    };
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let default_name = format!("line_album_{}.jpg", photo.id);
+        let dest = spawn_bg(async move {
+            rfd::AsyncFileDialog::new()
+                .set_title("Lưu ảnh Album LINE (.jpg)")
+                .set_file_name(&default_name)
+                .add_filter("JPEG Image", &["jpg", "jpeg"])
+                .save_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(mut dest_path) = dest else {
+            return;
+        };
+        if dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("jpg") && !e.eq_ignore_ascii_case("jpeg"))
+            .unwrap_or(true)
+        {
+            dest_path.set_extension("jpg");
+        }
+        let d_clone = dest_path.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .save_album_photo_to_jpg(&album.chat_id, &album.album_id, &photo, &d_clone)
+                .await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let p_str = dest_path.to_string_lossy().to_string();
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Đã lưu ảnh Album (.jpg): {p_str}"), false, cx);
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi lưu ảnh Album: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Tải toàn bộ ảnh trong Album LINE đang mở về 1 thư mục (tất cả ở định dạng `.jpg`).
+pub fn line_download_album_all(store: Entity<AppStore>, cx: &mut App) {
+    let (album_opt, photos, busy) = {
+        let s = store.read(cx);
+        (
+            s.line_active_album.clone(),
+            s.line_album_photos.clone(),
+            s.line_album_downloading,
+        )
+    };
+    let Some(album) = album_opt else {
+        return;
+    };
+    if busy || photos.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let folder = spawn_bg(async move {
+            crate::app::pick_folder_native("Chọn thư mục lưu cả Album LINE (.jpg)", None).await
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(base_dir) = folder else {
+            return;
+        };
+        let safe_title: String = album
+            .title
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let sub_name = if safe_title.trim().is_empty() {
+            format!("Album_{}", album.album_id)
+        } else {
+            safe_title.trim().to_string()
+        };
+        let dest_dir = std::path::PathBuf::from(&base_dir).join(sub_name);
+
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.line_album_downloading = true;
+                s.show_toast("Đang tải toàn bộ ảnh Album LINE sang .jpg…", false, cx);
+                cx.notify();
+            });
+        });
+
+        let dest_clone = dest_dir.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .download_album_all_jpg(&album.chat_id, &album.album_id, &photos, &dest_clone)
+                .await
+        })
+        .await;
+
+        match res {
+            Ok(Ok(count)) => {
+                let d_str = dest_dir.to_string_lossy().to_string();
+                crate::app::open_local(&d_str);
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_downloading = false;
+                        s.show_toast(
+                            format!("Đã tải xong {count} ảnh (.jpg) vào: {d_str}"),
+                            false,
+                            cx,
+                        );
+                        cx.notify();
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_downloading = false;
+                        s.show_toast(err, true, cx);
+                        cx.notify();
+                    });
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_album_downloading = false;
+                        s.show_toast(format!("Lỗi tải cả Album LINE: {e}"), true, cx);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    })
+    .detach();
 }
 
 /// Vòng nền long-poll trực tiếp `TalkService::fetchOperations` nhận tin nhắn LINE thời gian thực.

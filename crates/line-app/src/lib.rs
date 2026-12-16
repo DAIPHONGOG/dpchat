@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use db::{LineConversation, LineDb, LineMessage, LineProfile};
-pub use protocol::{DirectQrSession, LineDirectClient, LineSession};
+pub use protocol::{
+    save_image_bytes_as_jpg, DirectQrSession, LineAlbum, LineAlbumPhoto, LineDirectClient,
+    LineSession,
+};
 
 #[derive(Clone)]
 pub struct LineCore {
@@ -54,18 +57,57 @@ impl LineCore {
         }
     }
 
-    /// Kiểm tra phiên LINE đã lưu còn hợp lệ hay không bằng `getProfile` trực tiếp.
+    /// Kiểm tra phiên LINE đã lưu còn hợp lệ hay không bằng `getProfile` trực tiếp;
+    /// tự khởi tạo mốc `last_revision` nếu chưa có và tự làm mới token khi cần.
     pub async fn restore_and_verify_session(&self) -> Option<LineSession> {
         let mut sess = self.current_session()?;
-        if let Ok(prof) = self.direct.get_profile(&sess.auth_token).await {
-            if !prof.mid.is_empty() {
-                sess.mid = prof.mid.clone();
+        let prof_res = self.direct.get_profile(&sess.auth_token).await;
+        match prof_res {
+            Ok(prof) => {
+                if !prof.mid.is_empty() {
+                    sess.mid = prof.mid.clone();
+                }
+                sess.profile = prof;
             }
-            sess.profile = prof;
-            let _ = self.save_session(sess.clone());
-            return Some(sess);
+            Err(err) if is_token_refresh_error(&err) => {
+                if let Ok((new_tok, new_ref)) = self
+                    .direct
+                    .refresh_access_token(&sess.auth_token, &sess.refresh_token)
+                    .await
+                {
+                    sess.auth_token = new_tok;
+                    sess.refresh_token = new_ref;
+                    if let Ok(prof) = self.direct.get_profile(&sess.auth_token).await {
+                        if !prof.mid.is_empty() {
+                            sess.mid = prof.mid.clone();
+                        }
+                        sess.profile = prof;
+                    }
+                }
+            }
+            Err(_) => {}
         }
+        if sess.last_revision == 0 {
+            if let Ok(rev) = self.direct.get_last_op_revision(&sess.auth_token).await {
+                sess.last_revision = rev;
+            }
+        }
+        let _ = self.save_session(sess.clone());
         Some(sess)
+    }
+
+    async fn try_refresh_current_session(&self) -> Result<LineSession, String> {
+        let mut sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let (new_tok, new_ref) = self
+            .direct
+            .refresh_access_token(&sess.auth_token, &sess.refresh_token)
+            .await?;
+        sess.auth_token = new_tok;
+        sess.refresh_token = new_ref;
+        self.save_session(sess.clone())?;
+        Ok(sess)
     }
 
     pub async fn start_qr_direct(&self) -> Result<DirectQrSession, String> {
@@ -90,7 +132,12 @@ impl LineCore {
     }
 
     pub async fn finish_qr_login(&self, qr: &DirectQrSession) -> Result<LineSession, String> {
-        let sess = self.direct.finish_qr_login(qr).await?;
+        let mut sess = self.direct.finish_qr_login(qr).await?;
+        if sess.last_revision == 0 {
+            if let Ok(rev) = self.direct.get_last_op_revision(&sess.auth_token).await {
+                sess.last_revision = rev;
+            }
+        }
         self.save_certificate(&sess.certificate);
         self.save_session(sess.clone())?;
         Ok(sess)
@@ -108,10 +155,20 @@ impl LineCore {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let list = self
+        let list = match self
             .direct
             .fetch_conversations(&sess.auth_token, &sess.mid)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if is_token_refresh_error(&err) => {
+                let refreshed = self.try_refresh_current_session().await?;
+                self.direct
+                    .fetch_conversations(&refreshed.auth_token, &refreshed.mid)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         self.db.upsert_conversations(&list);
         Ok(self.db.list_conversations())
     }
@@ -124,10 +181,20 @@ impl LineCore {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let list = self
+        let list = match self
             .direct
             .fetch_messages(&sess.auth_token, &sess.mid, chat_id, limit)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if is_token_refresh_error(&err) => {
+                let refreshed = self.try_refresh_current_session().await?;
+                self.direct
+                    .fetch_messages(&refreshed.auth_token, &refreshed.mid, chat_id, limit)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         self.db.upsert_messages(&list);
         self.db.mark_conversation_read(chat_id);
         Ok(self.db.messages_for(chat_id, limit))
@@ -145,14 +212,156 @@ impl LineCore {
         Ok(msg)
     }
 
+    /// Gửi tệp ảnh lên phòng chat LINE (chuyển đổi/đọc bytes ảnh và gửi qua OBS).
+    pub async fn send_image_bytes(
+        &self,
+        chat_id: &str,
+        img_bytes: &[u8],
+        filename: &str,
+    ) -> Result<LineMessage, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let msg = self
+            .direct
+            .upload_and_send_image(&sess.auth_token, &sess.mid, chat_id, img_bytes, filename)
+            .await?;
+        self.db.upsert_messages(std::slice::from_ref(&msg));
+        Ok(msg)
+    }
+
+    /// Tải ảnh tin nhắn LINE về máy ở định dạng `.jpg`.
+    pub async fn download_message_image_to_jpg(
+        &self,
+        message_id: &str,
+        dest: &Path,
+    ) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = self
+            .direct
+            .download_message_image(&sess.auth_token, message_id, false)
+            .await?;
+        save_image_bytes_as_jpg(&bytes, dest)
+    }
+
+    /// Lấy danh sách Album ảnh LINE (lọc theo phòng chat nếu truyền `Some(chat_id)`).
+    pub async fn list_albums(&self, chat_id: Option<&str>) -> Result<Vec<LineAlbum>, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .fetch_albums(&sess.auth_token, &sess.mid, chat_id)
+            .await
+    }
+
+    /// Lấy danh sách ảnh trong một Album LINE.
+    pub async fn list_album_photos(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+    ) -> Result<Vec<LineAlbumPhoto>, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .fetch_album_photos(&sess.auth_token, &sess.mid, chat_id, album_id)
+            .await
+    }
+
+    /// Tải ảnh Album về bộ đệm cục bộ (`<line_dir>/album-cache/{album_id}/{oid}.jpg`) để hiển thị nhanh.
+    pub async fn cache_album_photo_jpg(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        photo: &LineAlbumPhoto,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("album-cache").join(sanitize_path_seg(album_id));
+        let dest = cache_dir.join(format!("{}.jpg", sanitize_path_seg(&photo.oid)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = self
+            .direct
+            .download_album_photo(&sess.auth_token, chat_id, album_id, &photo.oid, photo.is_video)
+            .await?;
+        save_image_bytes_as_jpg(&bytes, &dest)?;
+        Ok(dest)
+    }
+
+    /// Tải 1 ảnh Album ra đường dẫn `.jpg` người dùng chọn.
+    pub async fn save_album_photo_to_jpg(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        photo: &LineAlbumPhoto,
+        dest: &Path,
+    ) -> Result<(), String> {
+        let cached = self.cache_album_photo_jpg(chat_id, album_id, photo).await?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục đích: {e}"))?;
+        }
+        std::fs::copy(&cached, dest)
+            .map(|_| ())
+            .map_err(|e| format!("Không lưu được ảnh Album: {e}"))
+    }
+
+    /// Tải toàn bộ ảnh trong một Album LINE về thư mục đích ở định dạng `.jpg`.
+    pub async fn download_album_all_jpg(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        photos: &[LineAlbumPhoto],
+        dest_dir: &Path,
+    ) -> Result<usize, String> {
+        std::fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("Không tạo được thư mục lưu Album: {e}"))?;
+        let mut saved = 0usize;
+        for (idx, p) in photos.iter().enumerate() {
+            if p.is_video {
+                continue;
+            }
+            let out_path = dest_dir.join(format!(
+                "{:03}_{}.jpg",
+                idx + 1,
+                sanitize_path_seg(&p.id)
+            ));
+            if self.save_album_photo_to_jpg(chat_id, album_id, p, &out_path).await.is_ok() {
+                saved += 1;
+            }
+        }
+        Ok(saved)
+    }
+
     pub async fn poll_operations(&self) -> Result<Vec<LineMessage>, String> {
         let mut sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let (new_rev, msgs) = self
+        if sess.last_revision == 0 {
+            if let Ok(rev) = self.direct.get_last_op_revision(&sess.auth_token).await {
+                sess.last_revision = rev;
+                let _ = self.save_session(sess.clone());
+            }
+        }
+        let (new_rev, msgs) = match self
             .direct
             .fetch_operations(&sess.auth_token, &sess.mid, sess.last_revision)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if is_token_refresh_error(&err) => {
+                let refreshed = self.try_refresh_current_session().await?;
+                self.direct
+                    .fetch_operations(&refreshed.auth_token, &refreshed.mid, refreshed.last_revision)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         if new_rev > sess.last_revision {
             sess.last_revision = new_rev;
             let _ = self.save_session(sess);
@@ -162,6 +371,20 @@ impl LineCore {
         }
         Ok(msgs)
     }
+}
+
+fn is_token_refresh_error(err: &str) -> bool {
+    let up = err.to_ascii_uppercase();
+    up.contains("MUST_REFRESH_V3_TOKEN") || up.contains("CODE=96")
+}
+
+fn sanitize_path_seg(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() { "item".into() } else { cleaned }
 }
 
 #[cfg(test)]

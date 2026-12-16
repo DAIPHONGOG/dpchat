@@ -18,12 +18,39 @@ use crate::db::{LineConversation, LineMessage, LineProfile};
 use crate::thrift::{self, TVal, CT_BINARY};
 
 pub const LINE_HOST: &str = "https://legy.line-apps.com";
+const LINE_OBS_HOST: &str = "https://obs.line-apps.com";
 const LINE_APP_HEADER: &str = "DESKTOPWIN\t9.7.0.3556\tWINDOWS\t10.0.0-NT-x64";
 const LINE_USER_AGENT: &str = "Line/9.7.0.3556";
 const PATH_SQR: &str = "/acct/lgn/sq/v1";
 const PATH_SQR_LP: &str = "/acct/lp/lgn/sq/v1";
 const PATH_TALK: &str = "/S4";
-const PATH_POLL: &str = "/P4";
+const PATH_SYNC: &str = "/SYNC4";
+const PATH_CHANNEL: &str = "/CH4";
+const PATH_TOKEN_REFRESH: &str = "/EXT/auth/tokenrefresh/v1";
+const MOA_CHANNEL_ID: &str = "1375220249";
+
+/// Thông tin một Album ảnh trên LINE (từ MoaService `/ext/album/moa/v2/albums`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAlbum {
+    pub album_id: String,
+    pub chat_id: String,
+    pub title: String,
+    pub photo_count: usize,
+    pub create_time: i64,
+    pub update_time: i64,
+}
+
+/// Thông tin một ảnh/video nằm trong Album LINE (`/ext/album/api/v6/albums/{id}/photos`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineAlbumPhoto {
+    pub id: String,
+    pub oid: String,
+    pub is_video: bool,
+    pub width: u32,
+    pub height: u32,
+    pub shot_time: i64,
+    pub owner_mid: String,
+}
 
 /// Phiên đăng nhập LINE lưu cục bộ tại `<data_dir>/platforms/line/session.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -454,17 +481,72 @@ impl LineDirectClient {
         })
     }
 
+    /// Lấy mốc revision sự kiện mới nhất trên máy chủ (`TalkService::getLastOpRevision`).
+    pub async fn get_last_op_revision(&self, auth_token: &str) -> Result<i64, String> {
+        let r = self
+            .thrift_call(
+                PATH_TALK,
+                "getLastOpRevision",
+                &BTreeMap::new(),
+                Some(auth_token),
+                None,
+            )
+            .await?;
+        r.get(&0)
+            .and_then(TVal::as_i64)
+            .ok_or_else(|| "LINE không trả về lastOpRevision".to_string())
+    }
+
+    /// Tự động làm mới `authToken` bằng `refreshToken` (`/EXT/auth/tokenrefresh/v1`).
+    pub async fn refresh_access_token(
+        &self,
+        auth_token: &str,
+        refresh_token: &str,
+    ) -> Result<(String, String), String> {
+        if refresh_token.trim().is_empty() {
+            return Err("Không có refresh_token để làm mới phiên LINE".into());
+        }
+        let mut args = BTreeMap::new();
+        args.insert(
+            1,
+            TVal::struct_from([(1, TVal::Str(refresh_token.to_string()))]),
+        );
+        let r = self
+            .thrift_call(
+                PATH_TOKEN_REFRESH,
+                "refresh",
+                &args,
+                Some(auth_token),
+                None,
+            )
+            .await?;
+        let ok = r.get(&0).ok_or("Phản hồi refresh token LINE trống")?;
+        let new_access = ok
+            .field(1)
+            .and_then(TVal::as_str)
+            .unwrap_or("")
+            .to_string();
+        let new_refresh = ok
+            .field(2)
+            .and_then(TVal::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| refresh_token.to_string());
+        if new_access.is_empty() {
+            return Err("Máy chủ LINE không cấp accessToken mới".into());
+        }
+        Ok((new_access, new_refresh))
+    }
+
     /// Tải danh sách hộp tin nhắn (1-1 & nhóm) trực tiếp từ `TalkService::getMessageBoxes`.
+    /// Đúng chuẩn Thrift: field 2 = `MessageBoxListRequest { 3: activeOnly, 4: limit, 5: withUnreadCount, 6: lastMessagesCount }`,
+    /// field 3 = `syncReason` (0).
     pub async fn fetch_conversations(
         &self,
         auth_token: &str,
         my_mid: &str,
     ) -> Result<Vec<LineConversation>, String> {
-        let mut args = BTreeMap::new();
-        args.insert(
-            1,
-            TVal::struct_from([(2, TVal::I32(50)), (3, TVal::I32(1))]),
-        );
+        let args = build_get_message_boxes_args(80, 1);
         let r = self
             .thrift_call(PATH_TALK, "getMessageBoxes", &args, Some(auth_token), None)
             .await?;
@@ -483,14 +565,27 @@ impl LineDirectClient {
             if id.is_empty() {
                 continue;
             }
-            let is_group = id.starts_with('c') || id.starts_with('r');
+            let mid_type = b.field(2).and_then(TVal::as_i64).unwrap_or(0);
+            let is_group = mid_type == 2 || id.starts_with('c') || id.starts_with('r');
             if is_group {
                 group_mids.push(id.clone());
             } else {
                 user_mids.push(id.clone());
             }
-            let unread = b.field(5).and_then(TVal::as_i64).unwrap_or(0);
-            let last_ts_box = b.field(6).and_then(TVal::as_i64).unwrap_or(0);
+            // Trong TMessageBox thực tế:
+            // field 4 = lastDeliveredMessageId { 1: deliveredTime(ms), 2: messageId }
+            // field 6 = unreadCount
+            // field 7 = lastMessages (List<Message>)
+            let last_ts_box = b
+                .field(4)
+                .and_then(|v| v.field(1))
+                .and_then(TVal::as_i64)
+                .unwrap_or(0);
+            let unread = b
+                .field(6)
+                .and_then(TVal::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 99_999);
             let last_msg = b
                 .field(7)
                 .and_then(TVal::as_list)
@@ -511,6 +606,41 @@ impl LineDirectClient {
             });
         }
 
+        // Bổ sung các nhóm thành viên (nếu có nhóm chưa nằm trong getMessageBoxes)
+        let mut gm_args = BTreeMap::new();
+        gm_args.insert(
+            1,
+            TVal::struct_from([(1, TVal::Bool(true)), (2, TVal::Bool(false))]),
+        );
+        gm_args.insert(2, TVal::I32(0));
+        if let Ok(gm_res) = self
+            .thrift_call(PATH_TALK, "getAllChatMids", &gm_args, Some(auth_token), None)
+            .await
+        {
+            if let Some(member_mids) = gm_res
+                .get(&0)
+                .and_then(|v| v.field(1))
+                .and_then(TVal::as_list)
+            {
+                for g in member_mids {
+                    if let Some(gid) = g.as_str() {
+                        if !gid.is_empty() && !parsed.iter().any(|x| x.id == gid) {
+                            group_mids.push(gid.to_string());
+                            parsed.push(LineConversation {
+                                id: gid.to_string(),
+                                name: gid.to_string(),
+                                avatar: String::new(),
+                                is_group: true,
+                                last_text: String::new(),
+                                last_ts: 0,
+                                unread: 0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
         // Bổ sung tên hiển thị cho liên hệ 1-1 (`getContacts`)
         if !user_mids.is_empty() {
             let mut c_args = BTreeMap::new();
@@ -528,8 +658,19 @@ impl LineDirectClient {
                 if let Some(list) = cr.get(&0).and_then(TVal::as_list) {
                     for c in list {
                         let mid = c.field(1).and_then(TVal::as_str).unwrap_or("");
-                        let name = c.field(22).and_then(TVal::as_str).unwrap_or("");
-                        let pic = c.field(24).and_then(TVal::as_str).unwrap_or("");
+                        let overridden = c.field(34).and_then(TVal::as_str).unwrap_or("");
+                        let display = c.field(22).and_then(TVal::as_str).unwrap_or("");
+                        let name = if !overridden.trim().is_empty() {
+                            overridden
+                        } else {
+                            display
+                        };
+                        let pic = c
+                            .field(24)
+                            .and_then(TVal::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| c.field(26).and_then(TVal::as_str))
+                            .unwrap_or("");
                         if let Some(item) = parsed.iter_mut().find(|x| x.id == mid) {
                             if !name.is_empty() {
                                 item.name = name.to_string();
@@ -586,7 +727,7 @@ impl LineDirectClient {
         Ok(parsed)
     }
 
-    /// Tải lịch sử tin nhắn của 1 hội thoại (`getPreviousMessagesV2WithRequest`).
+    /// Tải lịch sử tin nhắn gần nhất của 1 hội thoại (`getRecentMessagesV2`, 1 RPC duy nhất).
     pub async fn fetch_messages(
         &self,
         auth_token: &str,
@@ -594,42 +735,11 @@ impl LineDirectClient {
         chat_id: &str,
         limit: usize,
     ) -> Result<Vec<LineMessage>, String> {
-        let mut box_args = BTreeMap::new();
-        box_args.insert(
-            1,
-            TVal::struct_from([(2, TVal::I32(80)), (3, TVal::I32(1))]),
-        );
-        let r_box = self
-            .thrift_call(PATH_TALK, "getMessageBoxes", &box_args, Some(auth_token), None)
-            .await?;
-        let boxes = r_box
-            .get(&0)
-            .and_then(|v| v.field(1))
-            .and_then(TVal::as_list)
-            .unwrap_or(&[]);
-        let Some(target_box) = boxes
-            .iter()
-            .find(|b| b.field(1).and_then(TVal::as_str) == Some(chat_id))
-        else {
-            return Ok(Vec::new());
-        };
-        let Some(last_deliv) = target_box.field(3).cloned() else {
-            return Ok(Vec::new());
-        };
-
-        let mut args = BTreeMap::new();
-        args.insert(
-            1,
-            TVal::struct_from([
-                (1, TVal::Str(chat_id.to_string())),
-                (2, last_deliv),
-                (3, TVal::I32(limit.clamp(10, 100) as i32)),
-            ]),
-        );
+        let args = build_get_recent_messages_args(chat_id, limit);
         let r = self
             .thrift_call(
                 PATH_TALK,
-                "getPreviousMessagesV2WithRequest",
+                "getRecentMessagesV2",
                 &args,
                 Some(auth_token),
                 None,
@@ -686,7 +796,107 @@ impl LineDirectClient {
         })
     }
 
-    /// Long-poll sự kiện tin nhắn mới trực tiếp từ `TalkService::fetchOperations` (`/P4`).
+    /// Tải dữ liệu ảnh của một tin nhắn từ LINE OBS (`https://obs.line-apps.com/r/talk/m/{id}`).
+    pub async fn download_message_image(
+        &self,
+        auth_token: &str,
+        message_id: &str,
+        preview: bool,
+    ) -> Result<Vec<u8>, String> {
+        let suffix = if preview { "/preview" } else { "" };
+        let url = format!("{LINE_OBS_HOST}/r/talk/m/{message_id}{suffix}");
+        let resp = self
+            .http
+            .get(&url)
+            .header("accept", "*/*")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-line-access", auth_token)
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải ảnh LINE OBS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE OBS trả HTTP {} khi tải ảnh {message_id}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc dữ liệu ảnh LINE OBS: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Ảnh LINE OBS rỗng".into());
+        }
+        Ok(bytes.to_vec())
+    }
+
+    /// Tải ảnh lên LINE OBS và gửi thẳng vào phòng chat (`uploadObjTalk`).
+    pub async fn upload_and_send_image(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        chat_id: &str,
+        img_bytes: &[u8],
+        filename: &str,
+    ) -> Result<LineMessage, String> {
+        if img_bytes.is_empty() {
+            return Err("Tệp ảnh rỗng".into());
+        }
+        let reqseq = (now_ms() & 0x7fff_ffff) as i64;
+        let params_json = serde_json::json!({
+            "ver": "2.0",
+            "name": if filename.trim().is_empty() { "dpzalo.jpg" } else { filename },
+            "type": "image",
+            "cat": "original",
+            "oid": "reqseq",
+            "tomid": chat_id,
+            "reqseq": reqseq.to_string(),
+        });
+        let obs_params =
+            base64::engine::general_purpose::STANDARD.encode(params_json.to_string().as_bytes());
+        let url = format!("{LINE_OBS_HOST}/r/talk/m/reqseq");
+        let resp = self
+            .http
+            .post(&url)
+            .header("content-type", "application/octet-stream")
+            .header("accept", "*/*")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-lal", "vi_VN")
+            .header("x-lpv", "1")
+            .header("x-lhm", "POST")
+            .header("x-line-access", auth_token)
+            .header("x-obs-params", obs_params)
+            .body(img_bytes.to_vec())
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi gửi ảnh lên LINE OBS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE OBS từ chối tải ảnh lên (HTTP {})", resp.status()));
+        }
+        let oid = resp
+            .headers()
+            .get("x-obs-oid")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let msg_id = if oid.is_empty() {
+            format!("img_{}", now_ms())
+        } else {
+            oid
+        };
+        Ok(LineMessage {
+            id: msg_id.clone(),
+            chat_id: chat_id.to_string(),
+            sender_id: my_mid.to_string(),
+            sender_name: String::new(),
+            mine: true,
+            msg_type: "image".into(),
+            text: "[Hình ảnh]".into(),
+            media_url: format!("line-obs://{msg_id}"),
+            ts: now_ms(),
+        })
+    }
+
+    /// Đồng bộ sự kiện mới nhất trực tiếp từ `SyncService::sync` (`/SYNC4`).
     pub async fn fetch_operations(
         &self,
         auth_token: &str,
@@ -694,35 +904,311 @@ impl LineDirectClient {
         local_rev: i64,
     ) -> Result<(i64, Vec<LineMessage>), String> {
         let mut args = BTreeMap::new();
-        args.insert(2, TVal::I64(local_rev));
-        args.insert(3, TVal::I32(50));
+        args.insert(
+            1,
+            TVal::struct_from([(1, TVal::I64(local_rev)), (2, TVal::I32(50))]),
+        );
         let r = self
-            .thrift_call(
-                PATH_POLL,
-                "fetchOperations",
-                &args,
-                Some(auth_token),
-                Some(20_000),
-            )
+            .thrift_call(PATH_SYNC, "sync", &args, Some(auth_token), Some(15_000))
             .await?;
-        let ops = r.get(&0).and_then(TVal::as_list).unwrap_or(&[]);
+        let Some(ok) = r.get(&0) else {
+            return Ok((local_rev, Vec::new()));
+        };
         let mut max_rev = local_rev;
-        let mut msgs = Vec::new();
-        for op in ops {
-            if let Some(rev) = op.field(1).and_then(TVal::as_i64) {
-                if rev > max_rev {
-                    max_rev = rev;
+        // fullSyncResponse nằm ở field 2 -> nextRevision ở field 3 (hoặc field 1)
+        if let Some(full_sync) = ok.field(2) {
+            if let Some(nr) = full_sync
+                .field(3)
+                .and_then(TVal::as_i64)
+                .or_else(|| full_sync.field(1).and_then(TVal::as_i64))
+            {
+                if nr > max_rev {
+                    max_rev = nr;
                 }
             }
-            let op_type = op.field(3).and_then(TVal::as_i64).unwrap_or(0);
-            // 25 = SEND_MESSAGE, 26 = RECEIVE_MESSAGE
-            if matches!(op_type, 25 | 26) {
-                if let Some(m) = op.field(20) {
-                    msgs.push(parse_talk_message(m, my_mid, ""));
+        }
+        let mut msgs = Vec::new();
+        // operationResponse nằm ở field 1 -> operations ở field 1
+        if let Some(ops) = ok
+            .field(1)
+            .and_then(|op_resp| op_resp.field(1))
+            .and_then(TVal::as_list)
+        {
+            for op in ops {
+                if let Some(rev) = op.field(1).and_then(TVal::as_i64) {
+                    if rev > max_rev {
+                        max_rev = rev;
+                    }
+                }
+                let op_type = op.field(3).and_then(TVal::as_i64).unwrap_or(0);
+                // 25 = SEND_MESSAGE, 26 = RECEIVE_MESSAGE
+                if matches!(op_type, 25 | 26) {
+                    if let Some(m) = op.field(20) {
+                        msgs.push(parse_talk_message(m, my_mid, ""));
+                    }
                 }
             }
         }
         Ok((max_rev, msgs))
+    }
+
+    // ==================== ALBUM ẢNH LINE (MoaService) ====================
+
+    /// Cấp `X-Line-ChannelToken` (field 5) cho dịch vụ Album LINE (`channelId = 1375220249`).
+    pub async fn get_album_channel_token(&self, auth_token: &str) -> Result<String, String> {
+        let mut args = BTreeMap::new();
+        args.insert(1, TVal::Str(MOA_CHANNEL_ID.to_string()));
+        let r = self
+            .thrift_call(
+                PATH_CHANNEL,
+                "approveChannelAndIssueChannelToken",
+                &args,
+                Some(auth_token),
+                None,
+            )
+            .await?;
+        let ok = r.get(&0).ok_or("Không nhận được phản hồi ChannelToken Album")?;
+        let token = ok
+            .field(5)
+            .and_then(TVal::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| ok.field(1).and_then(TVal::as_str))
+            .unwrap_or("")
+            .to_string();
+        if token.is_empty() {
+            return Err("Không lấy được channelAccessToken cho Album LINE".into());
+        }
+        Ok(token)
+    }
+
+    /// Lấy danh sách Album ảnh LINE (`POST /ext/album/moa/v2/albums`), có thể lọc theo `chat_id`.
+    pub async fn fetch_albums(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        chat_id_filter: Option<&str>,
+    ) -> Result<Vec<LineAlbum>, String> {
+        let ch_tok = self.get_album_channel_token(auth_token).await?;
+        let url = format!("{LINE_HOST}/ext/album/moa/v2/albums?cursor=&orderBy=createTimeDesc&include=");
+        let resp = self
+            .http
+            .post(&url)
+            .header("accept", "application/json")
+            .header("content-type", "application/json; charset=UTF-8")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-lal", "vi_VN")
+            .header("x-lpv", "1")
+            .header("x-lhm", "GET")
+            .header("x-line-access", auth_token)
+            .header("x-line-channeltoken", ch_tok)
+            .header("x-line-mid", my_mid)
+            .body(Vec::new())
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải danh sách Album LINE: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE Album trả HTTP {}", resp.status()));
+        }
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc phản hồi Album LINE: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Lỗi đọc JSON Album LINE: {e}"))?;
+        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if code != 0 {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Không thể truy cập Album");
+            return Err(format!("LINE Album lỗi (code={code}): {msg}"));
+        }
+        let items = val
+            .get("result")
+            .and_then(|r| r.get("albums"))
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for a in items {
+            let album_id = json_id_str(a.get("albumId"));
+            let chat_id = a
+                .get("chatId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if album_id.is_empty() {
+                continue;
+            }
+            if let Some(filter) = chat_id_filter {
+                if !filter.is_empty() && chat_id != filter {
+                    continue;
+                }
+            }
+            let title = a
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Album không tên")
+                .to_string();
+            let photo_count = a
+                .get("photoCount")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
+            let create_time = a.get("createTime").and_then(|v| v.as_i64()).unwrap_or(0);
+            let update_time = a.get("updateTime").and_then(|v| v.as_i64()).unwrap_or(0);
+            out.push(LineAlbum {
+                album_id,
+                chat_id,
+                title,
+                photo_count,
+                create_time,
+                update_time,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Lấy danh sách ảnh trong một Album LINE cụ thể (`/ext/album/api/v6/albums/{album_id}/photos`).
+    pub async fn fetch_album_photos(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        chat_id: &str,
+        album_id: &str,
+    ) -> Result<Vec<LineAlbumPhoto>, String> {
+        let ch_tok = self.get_album_channel_token(auth_token).await?;
+        let aid_enc = url_encode_component(album_id);
+        let url = format!(
+            "{LINE_HOST}/ext/album/api/v6/albums/{aid_enc}/photos?cursor=&pageSize=100&orderBy=createTimeDesc&include=all&filterType="
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header("accept", "application/json")
+            .header("content-type", "application/json; charset=UTF-8")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-lal", "vi_VN")
+            .header("x-lpv", "1")
+            .header("x-lhm", "GET")
+            .header("x-line-access", auth_token)
+            .header("x-line-channeltoken", ch_tok)
+            .header("x-line-mid", my_mid)
+            .header("x-line-chat-id", chat_id)
+            .body(Vec::new())
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải danh sách ảnh Album LINE: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE Album photos trả HTTP {}", resp.status()));
+        }
+        let raw = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc phản hồi ảnh Album LINE: {e}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| format!("Lỗi đọc JSON ảnh Album LINE: {e}"))?;
+        let code = val.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        if code != 0 {
+            let msg = val
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Không thể mở ảnh trong Album");
+            return Err(format!("LINE Album photos lỗi (code={code}): {msg}"));
+        }
+        let items = val
+            .get("result")
+            .and_then(|r| r.get("photos"))
+            .and_then(|a| a.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for p in items {
+            let obs_res = p.get("obsResourceId");
+            let oid = p
+                .get("oid")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| obs_res.and_then(|o| o.get("oid")).and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            if oid.is_empty() {
+                continue;
+            }
+            let sid = obs_res
+                .and_then(|o| o.get("sid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("a");
+            let rtype = p
+                .get("resourceType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let is_video = sid == "v" || rtype.eq_ignore_ascii_case("VIDEO");
+            let id = json_id_str(p.get("photoId").or_else(|| p.get("id")));
+            let width = p.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let height = p.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            let shot_time = p.get("shotTime").and_then(|v| v.as_i64()).unwrap_or(0);
+            let owner_mid = p
+                .get("ownerMid")
+                .or_else(|| p.get("createUserMid"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            out.push(LineAlbumPhoto {
+                id: if id.is_empty() { oid.clone() } else { id },
+                oid,
+                is_video,
+                width,
+                height,
+                shot_time,
+                owner_mid,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Tải dữ liệu gốc một ảnh/video trong Album LINE (`/oa/r/album/{a|v}/{oid}`).
+    pub async fn download_album_photo(
+        &self,
+        auth_token: &str,
+        chat_id: &str,
+        album_id: &str,
+        oid: &str,
+        is_video: bool,
+    ) -> Result<Vec<u8>, String> {
+        let ch_tok = self.get_album_channel_token(auth_token).await?;
+        let prefix = if is_video { "album/v" } else { "album/a" };
+        let oid_enc = url_encode_component(oid);
+        let url = format!("{LINE_HOST}/oa/r/{prefix}/{oid_enc}");
+        let resp = self
+            .http
+            .post(&url)
+            .header("accept", "*/*")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-lal", "vi_VN")
+            .header("x-lpv", "1")
+            .header("x-lhm", "GET")
+            .header("x-line-access", auth_token)
+            .header("x-line-channeltoken", ch_tok)
+            .header("x-line-album", album_id)
+            .header("x-line-mid", chat_id)
+            .body(Vec::new())
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải ảnh Album LINE: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE Album OBS trả HTTP {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc dữ liệu ảnh Album LINE: {e}"))?;
+        if bytes.is_empty() {
+            return Err("Dữ liệu ảnh Album LINE rỗng".into());
+        }
+        Ok(bytes.to_vec())
     }
 }
 
@@ -752,21 +1238,57 @@ fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMes
     let ctype = v.field(15).and_then(TVal::as_i64).unwrap_or(0);
     let raw_text = v.field(10).and_then(TVal::as_str).unwrap_or("").to_string();
     let has_e2ee_chunks = v.field(20).and_then(TVal::as_list).is_some_and(|l| !l.is_empty());
+    let mut file_name = String::new();
+    let mut is_e2ee_meta = false;
+    if let Some(TVal::Map(_, _, entries)) = v.field(18) {
+        for (k, val) in entries {
+            let ks = k.as_str().unwrap_or("");
+            let vs = val.as_str().unwrap_or("");
+            if ks == "FILE_NAME" && !vs.is_empty() {
+                file_name = vs.to_string();
+            } else if ks == "e2eeVersion" && !vs.is_empty() {
+                is_e2ee_meta = true;
+            }
+        }
+    }
+    let is_e2ee = has_e2ee_chunks || is_e2ee_meta;
+    let media_url = if ctype == 1 && !id.is_empty() {
+        if is_e2ee {
+            format!("line-e2ee-obs://{id}")
+        } else {
+            format!("line-obs://{id}")
+        }
+    } else {
+        String::new()
+    };
 
     let (msg_type, text) = match ctype {
         1 => (
             "image".to_string(),
-            if raw_text.is_empty() { "[Hình ảnh]".into() } else { raw_text },
+            if !raw_text.is_empty() {
+                raw_text
+            } else if is_e2ee {
+                "[Hình ảnh (E2EE)]".into()
+            } else {
+                "[Hình ảnh]".into()
+            },
         ),
         2 => ("video".to_string(), "[Video]".into()),
         3 => ("voice".to_string(), "[Tin nhắn thoại]".into()),
         7 => ("sticker".to_string(), "[Sticker]".into()),
-        14 => ("file".to_string(), "[Tệp đính kèm]".into()),
+        14 => (
+            "file".to_string(),
+            if file_name.is_empty() {
+                "[Tệp đính kèm]".into()
+            } else {
+                format!("[Tệp] {file_name}")
+            },
+        ),
         _ => (
             "text".to_string(),
             if !raw_text.is_empty() {
                 raw_text
-            } else if has_e2ee_chunks {
+            } else if is_e2ee {
                 "[Tin nhắn mã hoá đầu cuối E2EE]".into()
             } else {
                 String::new()
@@ -782,9 +1304,60 @@ fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMes
         mine,
         msg_type,
         text,
-        media_url: String::new(),
+        media_url,
         ts,
     }
+}
+
+fn json_id_str(v: Option<&serde_json::Value>) -> String {
+    match v {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Lưu bytes ảnh bất kỳ (JPEG/PNG/WebP) ra tệp `.jpg` chuẩn chất lượng 92%.
+pub fn save_image_bytes_as_jpg(bytes: &[u8], dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Không tạo được thư mục lưu ảnh: {e}"))?;
+    }
+    // Nếu dữ liệu gốc đã là JPEG chuẩn (SOI FF D8 FF) thì ghi thẳng không suy hao chất lượng
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return std::fs::write(dest, bytes)
+            .map_err(|e| format!("Không lưu được ảnh JPG: {e}"));
+    }
+    let dyn_img = image::load_from_memory(bytes)
+        .map_err(|e| format!("Không giải mã được ảnh để lưu JPG: {e}"))?;
+    let rgb = dyn_img.to_rgb8();
+    let mut out = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92);
+    enc.encode_image(&rgb)
+        .map_err(|e| format!("Lỗi nén ảnh sang JPG: {e}"))?;
+    std::fs::write(dest, out).map_err(|e| format!("Không ghi được tệp JPG: {e}"))
+}
+
+fn build_get_message_boxes_args(limit: i32, last_msgs: i32) -> BTreeMap<i16, TVal> {
+    let mut args = BTreeMap::new();
+    args.insert(
+        2,
+        TVal::struct_from([
+            (3, TVal::Bool(true)),
+            (4, TVal::I32(limit)),
+            (5, TVal::Bool(true)),
+            (6, TVal::I32(last_msgs)),
+        ]),
+    );
+    args.insert(3, TVal::I32(0));
+    args
+}
+
+fn build_get_recent_messages_args(chat_id: &str, limit: usize) -> BTreeMap<i16, TVal> {
+    let mut args = BTreeMap::new();
+    args.insert(2, TVal::Str(chat_id.to_string()));
+    args.insert(3, TVal::I32(limit.clamp(10, 100) as i32));
+    args
 }
 
 fn format_line_avatar(picture_path: &str) -> String {
@@ -918,6 +1491,37 @@ mod tests {
         let k2 = generate_x25519_public_key();
         assert_ne!(k1, [0u8; 32]);
         assert_ne!(k1, k2);
+    }
+
+    #[test]
+    fn message_boxes_and_recent_messages_args_use_correct_field_ids() {
+        let mb = build_get_message_boxes_args(50, 1);
+        assert!(mb.get(&1).is_none());
+        let req = mb.get(&2).expect("field 2 MessageBoxListRequest");
+        assert_eq!(req.field(3).and_then(TVal::as_bool), Some(true));
+        assert_eq!(req.field(4).and_then(TVal::as_i64), Some(50));
+        assert_eq!(req.field(5).and_then(TVal::as_bool), Some(true));
+        assert_eq!(req.field(6).and_then(TVal::as_i64), Some(1));
+        assert_eq!(mb.get(&3).and_then(TVal::as_i64), Some(0));
+
+        let rm = build_get_recent_messages_args("c123", 40);
+        assert_eq!(rm.get(&2).and_then(TVal::as_str), Some("c123"));
+        assert_eq!(rm.get(&3).and_then(TVal::as_i64), Some(40));
+    }
+
+    #[test]
+    fn save_png_bytes_converts_cleanly_to_valid_jpg() {
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([6, 199, 85, 255]));
+        let mut png_buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut png_buf, image::ImageFormat::Png)
+            .unwrap();
+        let dest = std::env::temp_dir().join(format!("dpzalo_line_jpg_{}.jpg", std::process::id()));
+        save_image_bytes_as_jpg(&png_buf.into_inner(), &dest).expect("save jpg");
+        let saved = std::fs::read(&dest).unwrap();
+        assert!(saved.len() > 20);
+        assert_eq!(&saved[..3], &[0xFF, 0xD8, 0xFF]);
+        let _ = std::fs::remove_file(&dest);
     }
 
     #[test]

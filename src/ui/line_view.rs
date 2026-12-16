@@ -234,6 +234,14 @@ impl Render for LineWorkspaceView {
             convs,
             active_chat,
             msgs,
+            album_open,
+            album_loading,
+            album_all_mode,
+            albums,
+            active_album,
+            album_photos,
+            album_thumbs,
+            album_downloading,
         ) = {
             let s = self.store.read(cx);
             (
@@ -247,6 +255,14 @@ impl Render for LineWorkspaceView {
                 s.line_conversations.clone(),
                 s.line_active_chat.clone(),
                 s.line_messages.clone(),
+                s.line_album_open,
+                s.line_album_loading,
+                s.line_album_all_mode,
+                s.line_albums.clone(),
+                s.line_active_album.clone(),
+                s.line_album_photos.clone(),
+                s.line_album_thumbs.clone(),
+                s.line_album_downloading,
             )
         };
 
@@ -261,6 +277,7 @@ impl Render for LineWorkspaceView {
             .unwrap_or_else(|| "LINE".to_string());
 
         let st_refresh = self.store.clone();
+        let st_albums_all = self.store.clone();
         let st_logout = self.store.clone();
 
         // --- Cột trái: Danh sách hội thoại LINE ---
@@ -422,6 +439,39 @@ impl Render for LineWorkspaceView {
                             .gap(px(4.0))
                             .child(
                                 div()
+                                    .id("line-albums-all-btn")
+                                    .px(px(7.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .bg(if album_open {
+                                        hexa(LINE_GREEN, 0.16)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_subtle))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_open_albums(
+                                            st_albums_all.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Image, 14.0, gpui::rgb(LINE_GREEN).into()))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child("Album"),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("line-refresh-btn")
                                     .size(px(28.0))
                                     .rounded(px(7.0))
@@ -465,7 +515,410 @@ impl Render for LineWorkspaceView {
             .and_then(|cid| convs.iter().find(|c| &c.id == cid).map(|c| c.name.clone()))
             .unwrap_or_default();
 
-        let right_pane: AnyElement = if active_chat.is_none() {
+        let right_pane: AnyElement = if album_open {
+            let st_close_alb = self.store.clone();
+            let st_tab_chat = self.store.clone();
+            let st_tab_all = self.store.clone();
+            let st_back = self.store.clone();
+            let st_dl_all = self.store.clone();
+
+            let header_bar = if let Some(ref alb) = active_album {
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .bg(pal.surface)
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("line-alb-back-btn")
+                                    .px(px(8.0))
+                                    .py(px(4.5))
+                                    .rounded(px(7.0))
+                                    .bg(pal.hover_subtle)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_back_to_album_list(
+                                            st_back.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::ChevronLeft, 14.0, pal.text))
+                                    .child("Danh sách Album"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(format!(
+                                        "{} ({} ảnh)",
+                                        alb.title,
+                                        album_photos.len().max(alb.photo_count)
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("line-alb-dl-all-btn")
+                                    .px(px(11.0))
+                                    .py(px(5.5))
+                                    .rounded(px(8.0))
+                                    .bg(gpui::rgb(LINE_GREEN))
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_download_album_all(
+                                            st_dl_all.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Download, 13.5, hexa(0xffffff, 1.0)))
+                                    .child(if album_downloading {
+                                        "Đang tải…"
+                                    } else {
+                                        "Tải cả Album (.jpg)"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("line-alb-close-btn")
+                                    .size(px(28.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_subtle))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_close_albums(st_close_alb.clone(), cx);
+                                    })
+                                    .child(icon(IconKind::Close, 15.0, pal.muted)),
+                            ),
+                    )
+            } else {
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .bg(pal.surface)
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child(format!("Album ảnh LINE ({})", albums.len())),
+                            )
+                            .when(active_chat.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("line-alb-tab-chat")
+                                        .px(px(9.0))
+                                        .py(px(4.0))
+                                        .rounded(px(7.0))
+                                        .bg(if !album_all_mode {
+                                            hexa(LINE_GREEN, 0.16)
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_size(px(12.0))
+                                        .text_color(if !album_all_mode {
+                                            hexa(LINE_GREEN, 1.0)
+                                        } else {
+                                            pal.muted
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            line_actions::line_open_albums(
+                                                st_tab_chat.clone(),
+                                                false,
+                                                cx,
+                                            );
+                                        })
+                                        .child("Phòng đang mở"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("line-alb-tab-all")
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .bg(if album_all_mode {
+                                        hexa(LINE_GREEN, 0.16)
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(if album_all_mode {
+                                        hexa(LINE_GREEN, 1.0)
+                                    } else {
+                                        pal.muted
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_open_albums(st_tab_all.clone(), true, cx);
+                                    })
+                                    .child("Tất cả Album"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("line-alb-close-root")
+                            .size(px(28.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                line_actions::line_close_albums(st_close_alb.clone(), cx);
+                            })
+                            .child(icon(IconKind::Close, 15.0, pal.muted)),
+                    )
+            };
+
+            let mut body_scroll = div()
+                .id("line-alb-body-scroll")
+                .flex_1()
+                .overflow_y_scroll()
+                .p(px(16.0))
+                .flex()
+                .flex_wrap()
+                .content_start()
+                .gap(px(12.0));
+
+            if album_loading {
+                body_scroll = body_scroll.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.muted)
+                        .child("Đang tải dữ liệu Album ảnh từ máy chủ LINE…"),
+                );
+            } else if active_album.is_some() {
+                if album_photos.is_empty() {
+                    body_scroll = body_scroll.child(
+                        div()
+                            .text_size(px(13.0))
+                            .text_color(pal.muted)
+                            .child("Album này chưa có ảnh nào."),
+                    );
+                } else {
+                    for (idx, p) in album_photos.iter().enumerate() {
+                        let st_save = self.store.clone();
+                        let p_save = p.clone();
+                        let thumb_opt = album_thumbs.get(&p.oid).cloned();
+                        let preview_el: AnyElement = if let Some(path) = thumb_opt.clone() {
+                            let open_p = path.to_string_lossy().to_string();
+                            div()
+                                .id(SharedString::from(format!("line-alb-img-open-{idx}")))
+                                .size(px(148.0))
+                                .rounded(px(8.0))
+                                .overflow_hidden()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::app::open_local(&open_p);
+                                })
+                                .child(
+                                    img(ImageSource::from(path))
+                                        .size(px(148.0))
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .size(px(148.0))
+                                .rounded(px(8.0))
+                                .bg(pal.hover_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .child(if p.is_video { "Video" } else { "Đang tải ảnh…" })
+                                .into_any_element()
+                        };
+
+                        body_scroll = body_scroll.child(
+                            div()
+                                .w(px(164.0))
+                                .p(px(8.0))
+                                .rounded(px(10.0))
+                                .bg(pal.surface)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(preview_el)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(pal.muted)
+                                                .child(if p.width > 0 && p.height > 0 {
+                                                    format!("{}×{}", p.width, p.height)
+                                                } else {
+                                                    format!("#{}", idx + 1)
+                                                }),
+                                        )
+                                        .when(!p.is_video, |el| {
+                                            el.child(
+                                                div()
+                                                    .id(SharedString::from(format!(
+                                                        "line-alb-save-{idx}"
+                                                    )))
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(hexa(LINE_GREEN, 0.14))
+                                                    .text_size(px(11.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(hexa(LINE_GREEN, 1.0))
+                                                    .cursor_pointer()
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        line_actions::line_save_album_photo(
+                                                            st_save.clone(),
+                                                            p_save.clone(),
+                                                            cx,
+                                                        );
+                                                    })
+                                                    .child("Lưu .jpg"),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                }
+            } else if albums.is_empty() {
+                body_scroll = body_scroll.child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(pal.muted)
+                        .child("Không có Album ảnh nào trong phạm vi đã chọn."),
+                );
+            } else {
+                for (idx, a) in albums.iter().enumerate() {
+                    let st_open = self.store.clone();
+                    let a_open = a.clone();
+                    let chat_label = convs
+                        .iter()
+                        .find(|c| c.id == a.chat_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Nhóm / Chat LINE".to_string());
+                    body_scroll = body_scroll.child(
+                        div()
+                            .id(SharedString::from(format!("line-alb-card-{idx}")))
+                            .w(px(210.0))
+                            .p(px(12.0))
+                            .rounded(px(12.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.border_color(hexa(LINE_GREEN, 0.8)))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                line_actions::line_select_album(st_open.clone(), a_open.clone(), cx);
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(icon(IconKind::Image, 18.0, hexa(LINE_GREEN, 1.0)))
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded_full()
+                                            .bg(hexa(LINE_GREEN, 0.14))
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(hexa(LINE_GREEN, 1.0))
+                                            .child(format!("{} ảnh", a.photo_count)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(a.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(chat_label),
+                            ),
+                    );
+                }
+            }
+
+            div()
+                .flex_1()
+                .h_full()
+                .bg(pal.chat_bg)
+                .flex()
+                .flex_col()
+                .child(header_bar)
+                .child(body_scroll)
+                .into_any_element()
+        } else if active_chat.is_none() {
             div()
                 .flex_1()
                 .h_full()
@@ -494,6 +947,9 @@ impl Render for LineWorkspaceView {
                 .gap(px(8.0));
 
             for (i, m) in msgs.iter().enumerate() {
+                let st_dl_msg = self.store.clone();
+                let dl_msg_id = m.id.clone();
+                let can_dl_img = m.msg_type == "image" && m.media_url.starts_with("line-obs://");
                 let bubble = div()
                     .max_w(px(520.0))
                     .px(px(12.0))
@@ -512,7 +968,7 @@ impl Render for LineWorkspaceView {
                     })
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(4.0))
                     .when(!m.mine && !m.sender_name.is_empty(), |el| {
                         el.child(
                             div()
@@ -531,7 +987,39 @@ impl Render for LineWorkspaceView {
                                 pal.text
                             })
                             .child(m.text.clone()),
-                    );
+                    )
+                    .when(can_dl_img, |el| {
+                        el.child(
+                            div()
+                                .id(SharedString::from(format!("line-msg-dl-{i}")))
+                                .mt(px(2.0))
+                                .px(px(8.0))
+                                .py(px(3.5))
+                                .rounded(px(6.0))
+                                .bg(if m.mine {
+                                    hexa(0xffffff, 0.22)
+                                } else {
+                                    hexa(LINE_GREEN, 0.14)
+                                })
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if m.mine {
+                                    hexa(0xffffff, 1.0)
+                                } else {
+                                    hexa(LINE_GREEN, 1.0)
+                                })
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_download_message_image(
+                                        st_dl_msg.clone(),
+                                        dl_msg_id.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child("Tải ảnh .jpg"),
+                        )
+                    });
 
                 msg_scroll = msg_scroll.child(
                     div()
@@ -545,6 +1033,9 @@ impl Render for LineWorkspaceView {
             }
 
             let st_send_btn = self.store.clone();
+            let st_pick_img = self.store.clone();
+            let st_shot = self.store.clone();
+            let st_chat_alb = self.store.clone();
             let draft_ref = self.draft_input.clone();
 
             div()
@@ -556,7 +1047,7 @@ impl Render for LineWorkspaceView {
                 .child(
                     div()
                         .px(px(16.0))
-                        .py(px(12.0))
+                        .py(px(11.0))
                         .bg(pal.surface)
                         .border_b_1()
                         .border_color(pal.border)
@@ -569,6 +1060,31 @@ impl Render for LineWorkspaceView {
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(pal.text)
                                 .child(active_title),
+                        )
+                        .child(
+                            div()
+                                .id("line-chat-album-btn")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(hexa(LINE_GREEN, 0.14))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.85))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_open_albums(st_chat_alb.clone(), false, cx);
+                                })
+                                .child(icon(IconKind::Image, 14.0, hexa(LINE_GREEN, 1.0)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hexa(LINE_GREEN, 1.0))
+                                        .child("Album ảnh"),
+                                ),
                         ),
                 )
                 .child(msg_scroll)
@@ -582,6 +1098,44 @@ impl Render for LineWorkspaceView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("line-btn-pick-img")
+                                .size(px(32.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_subtle))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_pick_and_send_image(
+                                        st_pick_img.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(icon(IconKind::Image, 17.0, pal.muted)),
+                        )
+                        .child(
+                            div()
+                                .id("line-btn-screenshot")
+                                .size(px(32.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.hover_subtle))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_capture_and_send_screenshot(
+                                        st_shot.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(icon(IconKind::Camera, 17.0, pal.muted)),
+                        )
                         .child(div().flex_1().child(Input::new(&self.draft_input)))
                         .child(
                             div()
