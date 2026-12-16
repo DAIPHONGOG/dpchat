@@ -216,6 +216,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         has_update_notice,
         update_ready,
         update_version,
+        active_platform,
+        line_unread,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -251,6 +253,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             has_update_notice,
             update_ready,
             update_version,
+            s.active_platform,
+            s.line_unread_total,
         )
     };
 
@@ -637,6 +641,130 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
 
     let _ = rail_tab_label(current_tab, lang);
 
+    // Cụm chuyển nhanh nền tảng (Zalo / LINE) — gọn đẹp ngay trên thanh Rail bên trái
+    let st_plat_zalo = store.clone();
+    let st_plat_line = store.clone();
+    let is_zalo = active_platform == crate::app::store::PlatformKind::Zalo;
+    let is_line = active_platform == crate::app::store::PlatformKind::Line;
+
+    let mut btn_plat_zalo = div()
+        .id("rail-platform-zalo")
+        .relative()
+        .w(px(42.0))
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .bg(if is_zalo {
+            hexa(0x0068FF, 1.0)
+        } else {
+            pal.rail_hover
+        })
+        .border_1()
+        .border_color(if is_zalo {
+            hexa(0x3B9EFF, 1.0)
+        } else {
+            gpui::transparent_black()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(if is_zalo {
+            hexa(0xffffff, 1.0)
+        } else {
+            pal.rail_ink
+        })
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new("Zalo").build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::app::line_actions::switch_platform(
+                st_plat_zalo.clone(),
+                crate::app::store::PlatformKind::Zalo,
+                cx,
+            );
+        })
+        .child("Zalo");
+    if total_unread > 0 && !is_zalo {
+        btn_plat_zalo = btn_plat_zalo.child(
+            div()
+                .absolute()
+                .top(px(-4.0))
+                .right(px(-4.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(3.5))
+                .rounded_full()
+                .bg(gpui::rgb(0xef4444))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(gpui::rgb(0xffffff))
+                .child(format!("{}", total_unread.min(99))),
+        );
+    }
+
+    let mut btn_plat_line = div()
+        .id("rail-platform-line")
+        .relative()
+        .w(px(42.0))
+        .h(px(28.0))
+        .rounded(px(8.0))
+        .bg(if is_line {
+            hexa(0x06C755, 1.0)
+        } else {
+            pal.rail_hover
+        })
+        .border_1()
+        .border_color(if is_line {
+            hexa(0x34D399, 1.0)
+        } else {
+            gpui::transparent_black()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(if is_line {
+            hexa(0xffffff, 1.0)
+        } else {
+            pal.rail_ink
+        })
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new("LINE Cá Nhân").build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::app::line_actions::switch_platform(
+                st_plat_line.clone(),
+                crate::app::store::PlatformKind::Line,
+                cx,
+            );
+        })
+        .child("LINE");
+    if line_unread > 0 {
+        btn_plat_line = btn_plat_line.child(
+            div()
+                .absolute()
+                .top(px(-4.0))
+                .right(px(-4.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(3.5))
+                .rounded_full()
+                .bg(gpui::rgb(0xef4444))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(gpui::rgb(0xffffff))
+                .child(format!("{}", line_unread.min(99))),
+        );
+    }
+
     div()
         .id("main-rail")
         .w(px(64.0))
@@ -651,6 +779,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .py(px(12.0))
         .gap(px(5.0))
         .child(me_btn)
+        .child(btn_plat_zalo)
+        .child(btn_plat_line)
+        .child(div().w(px(32.0)).h(px(1.0)).my(px(2.0)).bg(pal.line_soft))
         .child(tab_chat)
         .child(tab_contacts)
         .child(tab_notifs)

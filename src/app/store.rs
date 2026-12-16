@@ -21,6 +21,14 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+/// Nền tảng chat đang hiển thị trên cửa sổ chính DPZalo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PlatformKind {
+    #[default]
+    Zalo,
+    Line,
+}
+
 pub struct AppStore {
     pub app_lock: super::app_lock::AppLock,
     // --- Đăng nhập / Phiên ---
@@ -193,6 +201,22 @@ pub struct AppStore {
     pub legacy_import_status: String,
     pub legacy_import_report: Option<api::ImportReport>,
     pub legacy_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    // --- Nền tảng LINE cá nhân (Pha 1 Đa nền tảng) ---
+    pub active_platform: PlatformKind,
+    pub line_bridge_url: String,
+    pub line_bridge_online: bool,
+    pub line_logged_in: bool,
+    pub line_profile: Option<line_app::LineProfile>,
+    pub line_status_msg: String,
+    pub line_qr_session: Option<String>,
+    pub line_qr_png_b64: Option<String>,
+    pub line_qr_pin: String,
+    pub line_qr_busy: bool,
+    pub line_conversations: Vec<line_app::LineConversation>,
+    pub line_active_chat: Option<String>,
+    pub line_messages: Vec<line_app::LineMessage>,
+    pub line_unread_total: i64,
+    pub line_last_event_ts: i64,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
     pub sync_msg: String,
@@ -478,6 +502,21 @@ impl AppStore {
             legacy_import_status: String::new(),
             legacy_import_report: None,
             legacy_cancel: None,
+            active_platform: PlatformKind::Zalo,
+            line_bridge_url: line_app::client::DEFAULT_BRIDGE_URL.to_string(),
+            line_bridge_online: false,
+            line_logged_in: false,
+            line_profile: None,
+            line_status_msg: String::new(),
+            line_qr_session: None,
+            line_qr_png_b64: None,
+            line_qr_pin: String::new(),
+            line_qr_busy: false,
+            line_conversations: Vec::new(),
+            line_active_chat: None,
+            line_messages: Vec::new(),
+            line_unread_total: 0,
+            line_last_event_ts: 0,
             contact_manager_open: None,
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),

@@ -1,0 +1,280 @@
+//! CSDL SQLite cục bộ độc lập cho nền tảng LINE trong DPZalo:
+//! lưu tại `<data_dir>/platforms/line/line.db` (tách biệt 100% với `data/accounts/` của Zalo).
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineProfile {
+    pub mid: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineConversation {
+    pub id: String,
+    pub name: String,
+    pub avatar: String,
+    pub is_group: bool,
+    pub last_text: String,
+    pub last_ts: i64,
+    pub unread: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineMessage {
+    pub id: String,
+    pub chat_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub mine: bool,
+    pub msg_type: String,
+    pub text: String,
+    pub media_url: String,
+    pub ts: i64,
+}
+
+#[derive(Clone)]
+pub struct LineDb {
+    conn: Arc<Mutex<Connection>>,
+    path: PathBuf,
+}
+
+impl LineDb {
+    pub fn open(line_dir: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(line_dir)
+            .map_err(|e| format!("Không tạo được thư mục dữ liệu LINE: {e}"))?;
+        let path = line_dir.join("line.db");
+        let conn = Connection::open(&path)
+            .map_err(|e| format!("Không mở được CSDL LINE ({}): {e}", path.display()))?;
+        let _ = conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        );
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS line_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS line_conversations (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT '',
+                is_group INTEGER NOT NULL DEFAULT 0,
+                last_text TEXT NOT NULL DEFAULT '',
+                last_ts INTEGER NOT NULL DEFAULT 0,
+                unread INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS line_messages (
+                id TEXT PRIMARY KEY,
+                chat_id TEXT NOT NULL,
+                sender_id TEXT NOT NULL DEFAULT '',
+                sender_name TEXT NOT NULL DEFAULT '',
+                mine INTEGER NOT NULL DEFAULT 0,
+                msg_type TEXT NOT NULL DEFAULT 'text',
+                text TEXT NOT NULL DEFAULT '',
+                media_url TEXT NOT NULL DEFAULT '',
+                ts INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_line_msgs_chat_ts ON line_messages(chat_id, ts ASC);",
+        )
+        .map_err(|e| format!("Lỗi khởi tạo schema line.db: {e}"))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            path,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn setting(&self, key: &str) -> Option<String> {
+        let g = self.conn.lock().ok()?;
+        g.query_row(
+            "SELECT value FROM line_settings WHERE key = ?1",
+            params![key],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "INSERT INTO line_settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            );
+        }
+    }
+
+    pub fn upsert_conversations(&self, items: &[LineConversation]) {
+        let Ok(mut g) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = g.transaction() else {
+            return;
+        };
+        if let Ok(mut st) = tx.prepare(
+            "INSERT INTO line_conversations (id, name, avatar, is_group, last_text, last_ts, unread)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 name = CASE WHEN trim(excluded.name) != '' THEN excluded.name ELSE line_conversations.name END,
+                 avatar = CASE WHEN trim(excluded.avatar) != '' THEN excluded.avatar ELSE line_conversations.avatar END,
+                 is_group = excluded.is_group,
+                 last_text = CASE WHEN excluded.last_ts >= line_conversations.last_ts AND trim(excluded.last_text) != '' THEN excluded.last_text ELSE line_conversations.last_text END,
+                 last_ts = MAX(line_conversations.last_ts, excluded.last_ts),
+                 unread = excluded.unread",
+        ) {
+            for c in items {
+                if c.id.trim().is_empty() {
+                    continue;
+                }
+                let _ = st.execute(params![
+                    c.id,
+                    c.name,
+                    c.avatar,
+                    if c.is_group { 1i64 } else { 0i64 },
+                    c.last_text,
+                    c.last_ts,
+                    c.unread,
+                ]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn list_conversations(&self) -> Vec<LineConversation> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT id, name, avatar, is_group, last_text, last_ts, unread
+             FROM line_conversations ORDER BY last_ts DESC, name ASC",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| {
+            Ok(LineConversation {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                avatar: r.get(2)?,
+                is_group: r.get::<_, i64>(3)? != 0,
+                last_text: r.get(4)?,
+                last_ts: r.get(5)?,
+                unread: r.get(6)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn mark_conversation_read(&self, chat_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET unread = 0 WHERE id = ?1",
+                params![chat_id],
+            );
+        }
+    }
+
+    pub fn total_unread(&self) -> i64 {
+        let Ok(g) = self.conn.lock() else {
+            return 0;
+        };
+        g.query_row(
+            "SELECT COALESCE(SUM(unread), 0) FROM line_conversations",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn upsert_messages(&self, items: &[LineMessage]) -> usize {
+        let Ok(mut g) = self.conn.lock() else {
+            return 0;
+        };
+        let Ok(tx) = g.transaction() else {
+            return 0;
+        };
+        let mut inserted = 0usize;
+        if let Ok(mut st) = tx.prepare(
+            "INSERT INTO line_messages (id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(id) DO UPDATE SET
+                 sender_name = CASE WHEN trim(excluded.sender_name) != '' THEN excluded.sender_name ELSE line_messages.sender_name END,
+                 text = CASE WHEN trim(excluded.text) != '' THEN excluded.text ELSE line_messages.text END,
+                 media_url = CASE WHEN trim(excluded.media_url) != '' THEN excluded.media_url ELSE line_messages.media_url END",
+        ) {
+            for m in items {
+                if m.id.trim().is_empty() || m.chat_id.trim().is_empty() {
+                    continue;
+                }
+                if st
+                    .execute(params![
+                        m.id,
+                        m.chat_id,
+                        m.sender_id,
+                        m.sender_name,
+                        if m.mine { 1i64 } else { 0i64 },
+                        m.msg_type,
+                        m.text,
+                        m.media_url,
+                        m.ts,
+                    ])
+                    .unwrap_or(0)
+                    > 0
+                {
+                    inserted += 1;
+                }
+            }
+        }
+        let _ = tx.commit();
+        inserted
+    }
+
+    pub fn messages_for(&self, chat_id: &str, limit: usize) -> Vec<LineMessage> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts
+             FROM (
+                 SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts
+                 FROM line_messages WHERE chat_id = ?1 ORDER BY ts DESC LIMIT ?2
+             ) ORDER BY ts ASC",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map(params![chat_id, limit as i64], |r| {
+            Ok(LineMessage {
+                id: r.get(0)?,
+                chat_id: r.get(1)?,
+                sender_id: r.get(2)?,
+                sender_name: r.get(3)?,
+                mine: r.get::<_, i64>(4)? != 0,
+                msg_type: r.get(5)?,
+                text: r.get(6)?,
+                media_url: r.get(7)?,
+                ts: r.get(8)?,
+            })
+        })
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    pub fn clear_all(&self) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute_batch(
+                "DELETE FROM line_messages;
+                 DELETE FROM line_conversations;",
+            );
+        }
+    }
+}

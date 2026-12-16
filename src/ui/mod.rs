@@ -13,6 +13,7 @@ pub mod features;
 pub mod icons;
 pub mod info;
 pub mod lightbox;
+pub mod line_view;
 pub mod login;
 pub mod media;
 pub mod menu;
@@ -71,6 +72,7 @@ pub struct RootShell {
     storage_modal: Entity<storage_modal::StorageModalView>,
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
     lightbox: Entity<lightbox::LightboxView>,
+    line_view: Entity<line_view::LineWorkspaceView>,
     modals: Entity<modals::GlobalModalsView>,
     pending_geom: Option<(f64, f64, bool)>,
     geom_save_seq: u64,
@@ -149,11 +151,15 @@ impl RootShell {
         let contact_manager =
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
+        let line_view = cx.new(|cx| line_view::LineWorkspaceView::new(store.clone(), window, cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
-            let unread = this.store.read(cx).unread_total();
+            let unread = {
+                let s = this.store.read(cx);
+                s.unread_total() + s.line_unread_total
+            };
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
                 system::SystemManager::set_unread(unread);
@@ -289,6 +295,7 @@ impl RootShell {
             storage_modal,
             contact_manager,
             lightbox,
+            line_view,
             modals,
             pending_geom: None,
             geom_save_seq: 0,
@@ -1645,6 +1652,38 @@ impl Render for RootShell {
                         .child(self.sidebar.clone()),
                 );
             body = body.child(nav_docked);
+        }
+
+        let active_platform = self.store.read(cx).active_platform;
+        if active_platform == crate::app::store::PlatformKind::Line {
+            let line_body = div()
+                .relative()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(rail::render_rail(&self.store, window, cx))
+                .child(self.line_view.clone());
+            let mut root_line = div()
+                .id("dpzalo-root-line")
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(pal.bg)
+                .text_color(pal.text)
+                .child(line_body)
+                .child(modals::render_global_modals(&self.modals));
+            if settings_open {
+                root_line = root_line.child(settings::render_settings_modal(&self.settings_modal));
+            }
+            if !toast.is_empty() {
+                root_line = root_line.child(
+                    gpui::deferred(common::toast_banner(&toast, toast_error, pal)).with_priority(75),
+                );
+            }
+            return root_line.into_any_element();
         }
 
         let mut main_stage = div()
