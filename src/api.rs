@@ -4809,6 +4809,24 @@ pub async fn sync_start_full() -> Result<Value, String> {
     zalo_app::sync::start_full(&shared().core).await
 }
 
+pub fn auto_sync_on_startup_enabled() -> bool {
+    core().db.setting("auto_sync_on_startup").as_deref() != Some("0")
+}
+
+pub fn set_auto_sync_on_startup(enabled: bool) {
+    core()
+        .db
+        .set_setting("auto_sync_on_startup", if enabled { "1" } else { "0" });
+}
+
+pub fn last_auto_sync_ts() -> i64 {
+    core()
+        .db
+        .setting("last_auto_sync_ts")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+}
+
 pub async fn sync_cancel() -> Result<Value, String> {
     zalo_app::sync::cancel(shared().core.as_ref())
         .await

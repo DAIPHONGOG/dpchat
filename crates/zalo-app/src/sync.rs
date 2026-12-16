@@ -834,8 +834,137 @@ pub fn reset_state(core: &AppCore) {
     }
 }
 
+/// Xác định có cần mở hộp thoại hỏi/chạy đồng bộ ban đầu lần đầu tiên hay không.
+/// - Nếu tài khoản đã đồng bộ lần đầu (`initial_sync_done == "1"` hoặc `"skipped"`) hoặc
+///   DB cục bộ đã có tin nhắn (`message_count > 0`) thì TUYỆT ĐỐI không hỏi lại nữa.
+pub fn should_prompt_initial_sync(
+    initial_sync_setting: Option<&str>,
+    message_count: i64,
+    mobile_intent: Option<bool>,
+) -> bool {
+    if matches!(initial_sync_setting, Some("1") | Some("skipped")) || message_count > 0 {
+        return false;
+    }
+    !matches!(mobile_intent, Some(false))
+}
+
+/// Kiểm tra tuỳ chọn tự động đồng bộ im lặng khi mở lại app (mặc định: Bật).
+pub fn is_auto_sync_on_startup_enabled(core: &AppCore) -> bool {
+    core.db.setting("auto_sync_on_startup").as_deref() != Some("0")
+}
+
+/// Kiểm tra và ghi nhận cooldown chống chạy chồng chéo cho Silent Auto-Sync (tối thiểu 12s/tài khoản).
+fn try_claim_silent_sync_slot(uid: &str, now: Instant, min_gap: Duration) -> bool {
+    static LAST_SILENT: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    let map = LAST_SILENT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let Ok(mut g) = map.lock() else {
+        return true;
+    };
+    if let Some(prev) = g.get(uid) {
+        if now.duration_since(*prev) < min_gap {
+            return false;
+        }
+    }
+    g.insert(uid.to_string(), now);
+    true
+}
+
+/// Tự động đồng bộ bù tin nhắn hoàn toàn IM LẶNG khi tắt phần mềm bật lại, chuyển tài khoản
+/// hoặc mất mạng nối lại — KHÔNG bật hộp thoại, KHÔNG làm phiền điện thoại xác nhận.
+pub fn spawn_silent_startup_sync(core: Arc<AppCore>, expected_uid: String, reason: &'static str) {
+    if expected_uid.trim().is_empty() || !is_auto_sync_on_startup_enabled(&core) {
+        return;
+    }
+    if !try_claim_silent_sync_slot(&expected_uid, Instant::now(), Duration::from_secs(12)) {
+        return;
+    }
+    tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
+                return;
+            }
+            if core.ws_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if core.current_uid().as_deref() != Some(expected_uid.as_str()) || !core.ws_ready() {
+            return;
+        }
+        // Chờ ngắn để `open_queues` đẩy xong các gói mở queue ban đầu trên WS.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
+            return;
+        }
+        if core.sync.lock().map(|s| s.running).unwrap_or(false) {
+            return;
+        }
+
+        slog(
+            &core,
+            format!("SILENT AUTO-SYNC start (reason={reason}, uid={expected_uid})"),
+        );
+
+        // 1. Kéo bù hàng đợi tin nhắn 1-1 (510), nhóm (511) và cảm xúc (610/611) không bật popup điện thoại.
+        let _ = core.request_old_messages_with_cooldown(false, Duration::ZERO);
+        let _ = core.request_old_messages_with_cooldown(true, Duration::ZERO);
+        let _ = core.request_old_reactions_with_cooldown(false, Duration::ZERO);
+        let _ = core.request_old_reactions_with_cooldown(true, Duration::ZERO);
+
+        // 2. Kéo bù lịch sử tối đa 12 nhóm hoạt động gần nhất qua `/api/group/history`.
+        let recent_groups: Vec<String> = {
+            let db = core.db.clone();
+            tokio::task::spawn_blocking(move || {
+                db.conversations()
+                    .into_iter()
+                    .filter(|c| c.conv_type == "group" && !c.hidden)
+                    .take(12)
+                    .map(|c| c.id)
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
+
+        let mut group_updated = 0usize;
+        for gid in recent_groups {
+            if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
+                return;
+            }
+            if matches!(core.sync_group_history_once(&gid, 40).await, Ok(true)) {
+                group_updated += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
+            return;
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        core.db.set_setting("last_auto_sync_ts", &now_ms.to_string());
+        slog(
+            &core,
+            format!("SILENT AUTO-SYNC done (reason={reason}, group_updated={group_updated})"),
+        );
+        core.emit(
+            "sync-postprocess-done",
+            json!({
+                "silent": true,
+                "reason": reason,
+                "group_updated": group_updated,
+                "ts": now_ms,
+            }),
+        );
+    });
+}
+
 /// Tự động chờ WS realtime sẵn sàng (tối đa 15s) rồi kích hoạt đồng bộ ban đầu
-/// ngay sau khi đăng nhập QR (khi điện thoại tick đồng bộ hoặc tài khoản mới).
+/// ngay sau khi đăng nhập QR (chỉ chạy đúng 1 lần đầu cho tài khoản chưa từng đồng bộ).
 pub fn spawn_initial_sync(
     core: Arc<AppCore>,
     expected_uid: String,
@@ -858,6 +987,10 @@ pub fn spawn_initial_sync(
         }
         if !core.ws_ready() {
             slog(&core, "AUTO-START aborted: WS not ready after 15s");
+            abort_start(
+                &core,
+                "Chưa kết nối được máy chủ realtime sau 15 giây — vui lòng thử lại trong Cài đặt.",
+            );
             return;
         }
         // Chờ ngắn để `open_queues` gửi xong các lệnh mở queue ban đầu trên WS.
@@ -4832,5 +4965,35 @@ mod tests {
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].partition, "oa/OA_GID_1", "không được ghép kép thành oneone/oa/...");
         assert_eq!(qs[1].partition, "page/PAGE_GID_2", "không được ghép kép thành oneone/page/...");
+    }
+
+    #[test]
+    fn initial_sync_prompt_runs_once_and_never_reprompts_after_first_sync() {
+        // Tài khoản mới hoàn toàn -> cho phép đồng bộ lần đầu
+        assert!(should_prompt_initial_sync(None, 0, None));
+        assert!(should_prompt_initial_sync(None, 0, Some(true)));
+        // Điện thoại chủ động tắt đồng bộ -> không hỏi
+        assert!(!should_prompt_initial_sync(None, 0, Some(false)));
+        // Đã đồng bộ lần đầu hoặc đã có tin nhắn -> không bao giờ bật modal hỏi lại nữa
+        assert!(!should_prompt_initial_sync(Some("1"), 0, Some(true)));
+        assert!(!should_prompt_initial_sync(Some("skipped"), 0, Some(true)));
+        assert!(!should_prompt_initial_sync(None, 25, Some(true)));
+    }
+
+    #[test]
+    fn silent_sync_cooldown_prevents_overlapping_bursts() {
+        let t0 = Instant::now();
+        let uid = "test_silent_cooldown_uid_999";
+        assert!(try_claim_silent_sync_slot(uid, t0, Duration::from_secs(12)));
+        assert!(!try_claim_silent_sync_slot(
+            uid,
+            t0 + Duration::from_secs(5),
+            Duration::from_secs(12)
+        ));
+        assert!(try_claim_silent_sync_slot(
+            uid,
+            t0 + Duration::from_secs(13),
+            Duration::from_secs(12)
+        ));
     }
 }

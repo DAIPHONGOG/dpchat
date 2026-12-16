@@ -1629,6 +1629,28 @@ fn handle_sync_progress(store: &Entity<AppStore>, payload: Value, cx: &mut App) 
 
     if prog.done {
         reset_last_sync_reload();
+        // Sau khi đồng bộ lần đầu hoàn tất không lỗi, tự động đóng hộp thoại gọn gàng sau 1.5s.
+        if !prog.running && prog.error.is_none() && store.read(cx).sync_open {
+            let st_auto_close = store.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1500))
+                    .await;
+                let _ = cx.update(|cx| {
+                    st_auto_close.update(cx, |s, cx| {
+                        if s.sync_open
+                            && s.sync_progress.done
+                            && !s.sync_progress.running
+                            && s.sync_progress.error.is_none()
+                        {
+                            s.sync_open = false;
+                            cx.notify();
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
     }
     let is_final = prog.done && !prog.running;
     let should_refresh = if is_final {

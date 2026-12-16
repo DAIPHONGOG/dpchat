@@ -3493,6 +3493,116 @@ impl SettingsModalView {
                             .child(t(lang, "Lấy dữ liệu Zalo cũ", "Import legacy Zalo")),
                     )
             })
+            .child({
+                let auto_sync_on = crate::api::auto_sync_on_startup_enabled();
+                let last_ts = crate::api::last_auto_sync_ts();
+                let last_sync_desc = if last_ts > 0 {
+                    let secs = last_ts / 1000;
+                    let formatted = time::OffsetDateTime::from_unix_timestamp(secs)
+                        .ok()
+                        .and_then(|dt| {
+                            let off = time::UtcOffset::current_local_offset()
+                                .unwrap_or(time::UtcOffset::UTC);
+                            let local = dt.to_offset(off);
+                            Some(format!(
+                                "{:02}:{:02} {:02}/{:02}/{}",
+                                local.hour(),
+                                local.minute(),
+                                local.day(),
+                                local.month() as u8,
+                                local.year()
+                            ))
+                        })
+                        .unwrap_or_default();
+                    if lang.is_en() {
+                        format!("Silent background sync on startup · Last synced: {formatted}")
+                    } else {
+                        format!("Chạy im lặng mỗi khi mở lại app (không hỏi lại) · Gần nhất: {formatted}")
+                    }
+                } else {
+                    t(
+                        lang,
+                        "Tự động kéo bù tin nhắn im lặng mỗi khi tắt bật lại phần mềm, không hỏi lại sau lần đầu.",
+                        "Automatically catch up missed messages silently on startup without prompting again.",
+                    )
+                    .to_string()
+                };
+                let st_toggle = self.store.clone();
+                div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(px(11.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(icon(IconKind::Sync, 16.0, pal.accent_fg))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .child(t(
+                                        lang,
+                                        "Tự động đồng bộ khi mở DPZalo",
+                                        "Auto-sync silently on startup",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(last_sync_desc),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("set-toggle-auto-sync-startup")
+                            .px(px(10.0))
+                            .py(px(4.5))
+                            .rounded(px(7.0))
+                            .bg(if auto_sync_on {
+                                pal.accent_soft
+                            } else {
+                                pal.surface3
+                            })
+                            .border_1()
+                            .border_color(if auto_sync_on {
+                                pal.accent_border
+                            } else {
+                                pal.border
+                            })
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if auto_sync_on {
+                                pal.accent_fg
+                            } else {
+                                pal.muted
+                            })
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::api::set_auto_sync_on_startup(!auto_sync_on);
+                                st_toggle.update(cx, |_, cx| cx.notify());
+                            })
+                            .child(if auto_sync_on {
+                                t(lang, "Đang bật", "Enabled")
+                            } else {
+                                t(lang, "Đang tắt", "Disabled")
+                            }),
+                    )
+            })
             .into_any_element()
     }
 

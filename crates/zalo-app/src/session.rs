@@ -719,22 +719,23 @@ impl AppCore {
                 }
 
                 let sync_intent = qr::detect_mobile_sync_intent(&confirm_data, &sess.raw_login_info);
-                let fresh_db = self.db.setting("initial_sync_done").is_none()
-                    && self.db.message_count() == 0;
-                let auto_sync = match sync_intent.enabled {
-                    Some(true) => true,
-                    Some(false) => {
-                        self.db.set_setting("initial_sync_done", "skipped");
-                        false
-                    }
-                    None => fresh_db,
-                };
+                let init_setting = self.db.setting("initial_sync_done");
+                let msg_count = self.db.message_count();
+                if matches!(sync_intent.enabled, Some(false)) && init_setting.is_none() {
+                    self.db.set_setting("initial_sync_done", "skipped");
+                }
+                let auto_sync = crate::sync::should_prompt_initial_sync(
+                    init_setting.as_deref(),
+                    msg_count,
+                    sync_intent.enabled,
+                );
                 eprintln!(
-                    "[session] qr sync intent: enabled={:?} src={:?} has_temp_key={} fresh_db={} -> auto_sync={}",
+                    "[session] qr sync intent: enabled={:?} src={:?} has_temp_key={} init={:?} msgs={} -> auto_sync={}",
                     sync_intent.enabled,
                     sync_intent.source_key,
                     sync_intent.temp_key.is_some(),
-                    fresh_db,
+                    init_setting,
+                    msg_count,
                     auto_sync
                 );
 
@@ -750,6 +751,12 @@ impl AppCore {
                         sess.uid.clone(),
                         0,
                         sync_intent.temp_key,
+                    );
+                } else {
+                    crate::sync::spawn_silent_startup_sync(
+                        core_arc,
+                        sess.uid.clone(),
+                        "qr_relogin",
                     );
                 }
     }
@@ -858,6 +865,11 @@ impl AppCore {
         // tự phát `session-expired` đưa UI về QR.
         let core_arc = Arc::new(self.clone());
         crate::live::start(Arc::clone(&core_arc));
+        crate::sync::spawn_silent_startup_sync(
+            Arc::clone(&core_arc),
+            sess.uid.clone(),
+            "startup",
+        );
         tokio::spawn(async move {
             if matches!(core_arc.validate_session().await, Some(false)) {
                 core_arc.force_logout();

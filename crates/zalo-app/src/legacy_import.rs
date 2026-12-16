@@ -651,6 +651,10 @@ where
         }
     }
 
+    if report.messages_imported > 0 || report.conversations_imported > 0 {
+        db.set_setting("initial_sync_done", "1");
+    }
+
     Ok(report)
 }
 

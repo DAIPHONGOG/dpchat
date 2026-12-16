@@ -324,6 +324,13 @@ async fn session_loop(
                             open_queues(core, conn, &v, &mut nreq, &mut pending_queues).await;
                             if is_reconnect {
                                 core.emit("chat-event", json!({ "type": "ws_reconnected" }));
+                                if let Some(uid_now) = core.current_uid() {
+                                    crate::sync::spawn_silent_startup_sync(
+                                        Arc::new(core.clone()),
+                                        uid_now,
+                                        "ws_reconnect",
+                                    );
+                                }
                             }
                         }
                         if let Some((qcmd, qsub, qbody)) =
