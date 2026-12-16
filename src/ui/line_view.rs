@@ -84,6 +84,7 @@ impl LineWorkspaceView {
         pal: crate::ui::theme::Palette,
     ) -> AnyElement {
         let st_qr = self.store.clone();
+        let has_qr = qr_b64.is_some();
         let qr_render = qr_b64.as_deref().and_then(|b| self.decode_qr_image(b));
 
         let mut card = div()
@@ -201,6 +202,8 @@ impl LineWorkspaceView {
                 })
                 .child(if qr_busy {
                     "Đang tạo mã QR…"
+                } else if has_qr {
+                    "Tạo mã QR mới"
                 } else {
                     "Tạo mã QR đăng nhập LINE"
                 }),

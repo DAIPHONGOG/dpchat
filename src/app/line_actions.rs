@@ -3,9 +3,10 @@
 //! - Hiển thị mã xác nhận 6 số E2EE trên DPZalo, lưu phiên cục bộ tại `<data_dir>/platforms/line/`.
 //! - Đồng bộ hội thoại, tin nhắn, gửi chữ và long-poll realtime đẩy thông báo Windows `[LINE]`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, AsyncApp, Entity};
 
@@ -15,6 +16,23 @@ use crate::system;
 
 static LINE_CORE: OnceLock<line_app::LineCore> = OnceLock::new();
 static LINE_POLLER_RUNNING: AtomicBool = AtomicBool::new(false);
+static LINE_QR_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn log_qr_step(msg: &str) {
+    let dir = line_core().line_dir.clone();
+    let _ = std::fs::create_dir_all(&dir);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("qr_debug.log"))
+    {
+        let _ = writeln!(f, "[{ts}] {msg}");
+    }
+}
 
 pub fn line_core() -> &'static line_app::LineCore {
     LINE_CORE.get_or_init(|| {
@@ -88,7 +106,7 @@ pub fn line_restore_session_and_sync(store: Entity<AppStore>, cx: &mut App) {
 }
 
 /// Tạo mã QR đăng nhập LINE trực tiếp từ máy chủ LINE (`legy.line-apps.com`)
-/// và tự động chờ quét → hiện mã 6 số (nếu cần) → hoàn tất đăng nhập.
+/// và tự động chờ quét → xác thực thiết bị (`verifyCertificate`) → hiện mã 6 số (nếu cần) → hoàn tất đăng nhập.
 pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
     let can_start = store.update(cx, |s, cx| {
         if s.line_qr_busy {
@@ -97,6 +115,7 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
         s.line_qr_busy = true;
         s.line_qr_pin.clear();
         s.line_qr_png_b64 = None;
+        s.line_qr_session = None;
         s.line_status_msg = "Đang kết nối trực tiếp máy chủ LINE để tạo mã QR…".to_string();
         cx.notify();
         true
@@ -105,10 +124,18 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
 
+    // Tăng thế hệ phiên QR để mọi luồng chờ quét cũ tự dừng sạch sẽ.
+    let gen = LINE_QR_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    log_qr_step(&format!("gen={gen} start_qr_direct"));
+
     cx.spawn(async move |cx: &mut AsyncApp| {
         let qr = match spawn_bg(async move { line_core().start_qr_direct().await }).await {
             Ok(Ok(q)) => q,
             Ok(Err(err)) => {
+                log_qr_step(&format!("gen={gen} start_qr_direct ERR: {err}"));
+                if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_qr_busy = false;
@@ -119,6 +146,10 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 return;
             }
             Err(e) => {
+                log_qr_step(&format!("gen={gen} start_qr_direct PANIC: {e}"));
+                if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+                    return;
+                }
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_qr_busy = false;
@@ -130,6 +161,16 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
             }
         };
 
+        if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        log_qr_step(&format!(
+            "gen={gen} qr_ready max_count={} interval_sec={} has_nonce={}",
+            qr.max_count,
+            qr.interval_sec,
+            !qr.nonce.is_empty()
+        ));
+
         let sid = qr.auth_session_id.clone();
         let _ = cx.update(|cx| {
             store.update(cx, |s, cx| {
@@ -138,7 +179,7 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 s.line_qr_session = Some(sid.clone());
                 s.line_qr_png_b64 = Some(qr.qr_png_b64.clone());
                 s.line_status_msg =
-                    "Mở app LINE trên điện thoại → Quét mã QR này để đăng nhập".to_string();
+                    "Mở app LINE trên điện thoại → Quét mã QR này và bấm Đăng nhập".to_string();
                 cx.notify();
             });
         });
@@ -146,10 +187,14 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
         // 1. Chờ người dùng quét QR trên điện thoại
         let qr_wait = qr.clone();
         let scan_res = spawn_bg(async move { line_core().wait_qr_scanned(&qr_wait).await }).await;
+        if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
         if let Err(err) = match scan_res {
             Ok(r) => r,
             Err(e) => Err(e.to_string()),
         } {
+            log_qr_step(&format!("gen={gen} wait_qr_scanned ERR: {err}"));
             let _ = cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     if s.line_qr_session.as_deref() == Some(sid.as_str()) {
@@ -164,27 +209,52 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
             return;
         }
 
-        // 2. Thử xác thực bằng certificate cũ; nếu không có thì tạo mã PIN 6 số cho người dùng nhập trên điện thoại
+        log_qr_step(&format!("gen={gen} qr_scanned OK -> verifyCertificate"));
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                if s.line_qr_session.as_deref() == Some(sid.as_str()) {
+                    s.line_status_msg = "Đã quét QR! Đang kiểm tra xác thực thiết bị…".to_string();
+                    cx.notify();
+                }
+            });
+        });
+
+        // 2. Luôn gọi verifyCertificate lên máy chủ LINE (kể cả khi chưa có cert cũ)
+        // để chuyển máy trạng thái sang bước createPinCode.
         let sid_cert = sid.clone();
         let cert_ok = spawn_bg(async move { line_core().try_verify_saved_cert(&sid_cert).await })
             .await
             .unwrap_or(false);
+        if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
+        log_qr_step(&format!("gen={gen} verifyCertificate ok={cert_ok}"));
 
         if !cert_ok {
             let sid_pin = sid.clone();
             let pin_res = spawn_bg(async move { line_core().create_pin_code(&sid_pin).await }).await;
+            if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
             let pin = match pin_res {
                 Ok(Ok(p)) => p,
                 Ok(Err(err)) => {
+                    log_qr_step(&format!("gen={gen} createPinCode ERR: {err}"));
                     let _ = cx.update(|cx| {
                         store.update(cx, |s, cx| {
-                            s.line_status_msg = err;
-                            cx.notify();
+                            if s.line_qr_session.as_deref() == Some(sid.as_str()) {
+                                s.line_qr_session = None;
+                                s.line_qr_png_b64 = None;
+                                s.line_qr_pin.clear();
+                                s.line_status_msg = err;
+                                cx.notify();
+                            }
                         });
                     });
                     return;
                 }
                 Err(e) => {
+                    log_qr_step(&format!("gen={gen} createPinCode PANIC: {e}"));
                     let _ = cx.update(|cx| {
                         store.update(cx, |s, cx| {
                             s.line_status_msg = format!("Lỗi tạo mã xác nhận 6 số: {e}");
@@ -195,6 +265,7 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 }
             };
 
+            log_qr_step(&format!("gen={gen} createPinCode OK (6 digits) -> wait_pin_verified"));
             let _ = cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     s.line_qr_pin = pin.clone();
@@ -208,28 +279,48 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
             let qr_pin_wait = qr.clone();
             let pin_wait_res =
                 spawn_bg(async move { line_core().wait_pin_verified(&qr_pin_wait).await }).await;
+            if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+                return;
+            }
             if let Err(err) = match pin_wait_res {
                 Ok(r) => r,
                 Err(e) => Err(e.to_string()),
             } {
+                log_qr_step(&format!("gen={gen} wait_pin_verified ERR: {err}"));
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
-                        s.line_qr_session = None;
-                        s.line_qr_png_b64 = None;
-                        s.line_qr_pin.clear();
-                        s.line_status_msg = err;
-                        cx.notify();
+                        if s.line_qr_session.as_deref() == Some(sid.as_str()) {
+                            s.line_qr_session = None;
+                            s.line_qr_png_b64 = None;
+                            s.line_qr_pin.clear();
+                            s.line_status_msg = err;
+                            cx.notify();
+                        }
                     });
                 });
                 return;
             }
+            log_qr_step(&format!("gen={gen} wait_pin_verified OK"));
         }
+
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                if s.line_qr_session.as_deref() == Some(sid.as_str()) {
+                    s.line_status_msg = "Đang hoàn tất đăng nhập LINE…".to_string();
+                    cx.notify();
+                }
+            });
+        });
 
         // 3. Hoàn tất đăng nhập và nhận authToken trực tiếp
         let qr_finish = qr.clone();
         let login_res = spawn_bg(async move { line_core().finish_qr_login(&qr_finish).await }).await;
+        if LINE_QR_GEN.load(Ordering::Acquire) != gen {
+            return;
+        }
         match login_res {
             Ok(Ok(sess)) => {
+                log_qr_step(&format!("gen={gen} finish_qr_login OK"));
                 let prof = sess.profile.clone();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
@@ -248,6 +339,7 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 });
             }
             Ok(Err(err)) => {
+                log_qr_step(&format!("gen={gen} finish_qr_login ERR: {err}"));
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_qr_session = None;
@@ -259,6 +351,7 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 });
             }
             Err(e) => {
+                log_qr_step(&format!("gen={gen} finish_qr_login PANIC: {e}"));
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_qr_session = None;

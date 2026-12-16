@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use qrcodegen::{QrCode, QrCodeEcc};
+use ring::agreement::{self, EphemeralPrivateKey, X25519};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
@@ -74,6 +75,7 @@ pub struct DirectQrSession {
     pub qr_url: String,
     pub qr_png_b64: String,
     pub nonce: String,
+    pub max_count: usize,
     pub interval_sec: u64,
 }
 
@@ -118,7 +120,8 @@ impl LineDirectClient {
             .header("user-agent", LINE_USER_AGENT)
             .header("x-line-application", LINE_APP_HEADER)
             .header("x-lal", "vi_VN")
-            .header("x-lpv", "1");
+            .header("x-lpv", "1")
+            .header("x-lhm", "POST");
         if let Some(tok) = access_token {
             if !tok.is_empty() {
                 req = req.header("x-line-access", tok);
@@ -127,7 +130,7 @@ impl LineDirectClient {
         if let Some(ms) = long_poll_ms {
             req = req
                 .header("x-lst", ms.to_string())
-                .timeout(Duration::from_millis(ms + 8_000));
+                .timeout(Duration::from_millis(ms + 10_000));
         }
 
         let resp = req
@@ -144,6 +147,11 @@ impl LineDirectClient {
             return Err(format!("LINE trả HTTP {status} khi gọi {method}"));
         }
         if bytes.is_empty() {
+            if long_poll_ms.is_some() {
+                return Err(format!(
+                    "LINE long-poll phản hồi rỗng ({method}, HTTP {status})"
+                ));
+            }
             return Ok(BTreeMap::new());
         }
         let (_m, msg_type, body) = thrift::decode_reply(&bytes)?;
@@ -188,7 +196,7 @@ impl LineDirectClient {
         );
 
         // Ưu tiên createQrCodeForSecure (chuẩn LINE mới), fallback createQrCode nếu cần.
-        let (callback_url, interval_sec, nonce) = match self
+        let (callback_url, max_count, interval_sec, nonce) = match self
             .thrift_call(PATH_SQR, "createQrCodeForSecure", &args, None, None)
             .await
         {
@@ -199,13 +207,22 @@ impl LineDirectClient {
                     .and_then(TVal::as_str)
                     .ok_or("Thiếu callbackUrl trong phản hồi QR LINE")?
                     .to_string();
-                let iv = ok_val.field(3).and_then(TVal::as_i64).unwrap_or(30).max(10) as u64;
+                let mc = ok_val
+                    .field(2)
+                    .and_then(TVal::as_i64)
+                    .unwrap_or(12)
+                    .clamp(1, 20) as usize;
+                let iv = ok_val
+                    .field(3)
+                    .and_then(TVal::as_i64)
+                    .unwrap_or(30)
+                    .clamp(10, 180) as u64;
                 let nonce = ok_val
                     .field(4)
                     .and_then(TVal::as_str)
                     .unwrap_or("")
                     .to_string();
-                (url, iv, nonce)
+                (url, mc, iv, nonce)
             }
             Err(_) => {
                 let r = self
@@ -217,14 +234,13 @@ impl LineDirectClient {
                     .and_then(TVal::as_str)
                     .ok_or("Thiếu callbackUrl khi gọi createQrCode")?
                     .to_string();
-                (url, 30, String::new())
+                (url, 6, 30, String::new())
             }
         };
 
-        // Gắn tham số secret X25519 (32 bytes ngẫu nhiên) theo chuẩn QR LINE hiện đại.
-        let mut secret = [0u8; 32];
-        let _ = SystemRandom::new().fill(&mut secret);
-        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(secret);
+        // Gắn khoá công khai X25519 thật (32 bytes) theo chuẩn QR LINE hiện đại.
+        let pub_key = generate_x25519_public_key();
+        let secret_b64 = base64::engine::general_purpose::STANDARD.encode(pub_key);
         let secret_enc = url_encode_component(&secret_b64);
         let sep = if callback_url.contains('?') { '&' } else { '?' };
         let full_qr_url = format!("{callback_url}{sep}secret={secret_enc}&e2eeVersion=1");
@@ -235,6 +251,7 @@ impl LineDirectClient {
             qr_url: full_qr_url,
             qr_png_b64,
             nonce,
+            max_count,
             interval_sec,
         })
     }
@@ -246,8 +263,9 @@ impl LineDirectClient {
             1,
             TVal::struct_from([(1, TVal::Str(qr.auth_session_id.clone()))]),
         );
-        let wait_ms = qr.interval_sec.clamp(15, 35) * 1000;
-        for _ in 0..4 {
+        let wait_ms = qr.interval_sec.clamp(10, 180) * 1000;
+        let attempts = qr.max_count.clamp(1, 20);
+        for _ in 0..attempts {
             match self
                 .thrift_call(
                     PATH_SQR_LP,
@@ -259,30 +277,23 @@ impl LineDirectClient {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(e) if e.contains("timed out") || e.contains("HTTP 410") => continue,
+                Err(e) if is_retryable_long_poll_err(&e) => continue,
                 Err(e) => return Err(e),
             }
         }
-        Err("Hết thời gian chờ quét mã QR LINE".into())
+        Err("Hết thời gian chờ quét mã QR LINE. Vui lòng tạo mã QR mới.".into())
     }
 
-    /// Thử xác thực bằng certificate cũ (bỏ qua bước nhập 6 số nếu đã đăng nhập trên máy này).
+    /// Xác thực bằng certificate cũ.
+    /// QUAN TRỌNG: Máy trạng thái LINE BẮT BUỘC phải gọi `verifyCertificate` ngay sau
+    /// `checkQrCodeVerified` (kể cả khi chưa có certificate cũ, chỉ gửi field 1 = authSessionId)
+    /// trước khi được phép gọi `createPinCode`, nếu bỏ qua máy chủ sẽ báo lỗi `code=100` hết hạn.
     pub async fn verify_certificate(
         &self,
         auth_session_id: &str,
         certificate: &str,
     ) -> bool {
-        if certificate.trim().is_empty() {
-            return false;
-        }
-        let mut args = BTreeMap::new();
-        args.insert(
-            1,
-            TVal::struct_from([
-                (1, TVal::Str(auth_session_id.to_string())),
-                (2, TVal::Str(certificate.to_string())),
-            ]),
-        );
+        let args = build_verify_certificate_args(auth_session_id, certificate);
         self.thrift_call(PATH_SQR, "verifyCertificate", &args, None, None)
             .await
             .is_ok()
@@ -312,8 +323,9 @@ impl LineDirectClient {
             1,
             TVal::struct_from([(1, TVal::Str(qr.auth_session_id.clone()))]),
         );
-        let wait_ms = qr.interval_sec.clamp(15, 35) * 1000;
-        for _ in 0..4 {
+        let wait_ms = qr.interval_sec.clamp(10, 180) * 1000;
+        let attempts = qr.max_count.clamp(1, 20);
+        for _ in 0..attempts {
             match self
                 .thrift_call(
                     PATH_SQR_LP,
@@ -325,7 +337,7 @@ impl LineDirectClient {
                 .await
             {
                 Ok(_) => return Ok(()),
-                Err(e) if e.contains("timed out") || e.contains("HTTP 410") => continue,
+                Err(e) if is_retryable_long_poll_err(&e) => continue,
                 Err(e) => return Err(e),
             }
         }
@@ -829,6 +841,44 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
+fn build_verify_certificate_args(auth_session_id: &str, certificate: &str) -> BTreeMap<i16, TVal> {
+    let mut fields = vec![(1, TVal::Str(auth_session_id.to_string()))];
+    let cert = certificate.trim();
+    if !cert.is_empty() {
+        fields.push((2, TVal::Str(cert.to_string())));
+    }
+    let mut args = BTreeMap::new();
+    args.insert(1, TVal::struct_from(fields));
+    args
+}
+
+fn is_retryable_long_poll_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("http 408")
+        || lower.contains("http 410")
+        || lower.contains("phản hồi rỗng")
+}
+
+fn generate_x25519_public_key() -> [u8; 32] {
+    let rng = SystemRandom::new();
+    if let Ok(priv_key) = EphemeralPrivateKey::generate(&X25519, &rng) {
+        if let Ok(pub_key) = priv_key.compute_public_key() {
+            let bytes = pub_key.as_ref();
+            if bytes.len() == 32 {
+                let mut out = [0u8; 32];
+                out.copy_from_slice(bytes);
+                return out;
+            }
+        }
+    }
+    let _ = agreement::X25519;
+    let mut fallback = [0u8; 32];
+    let _ = rng.fill(&mut fallback);
+    fallback
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -841,15 +891,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn verify_certificate_args_omits_empty_cert_and_keeps_present_cert() {
+        let empty_args = build_verify_certificate_args("SQ_TEST_1", "   ");
+        let req = empty_args.get(&1).expect("struct arg 1");
+        assert_eq!(req.field(1).and_then(TVal::as_str), Some("SQ_TEST_1"));
+        assert!(req.field(2).is_none());
+
+        let with_cert = build_verify_certificate_args("SQ_TEST_1", "CERT_ABC");
+        let req2 = with_cert.get(&1).expect("struct arg 1");
+        assert_eq!(req2.field(1).and_then(TVal::as_str), Some("SQ_TEST_1"));
+        assert_eq!(req2.field(2).and_then(TVal::as_str), Some("CERT_ABC"));
+    }
+
+    #[test]
+    fn retryable_long_poll_errors_cover_408_410_timeout_and_empty() {
+        assert!(is_retryable_long_poll_err("LINE trả HTTP 410 Gone khi gọi checkQrCodeVerified"));
+        assert!(is_retryable_long_poll_err("LINE trả HTTP 408 Request Timeout"));
+        assert!(is_retryable_long_poll_err("operation timed out"));
+        assert!(is_retryable_long_poll_err("LINE long-poll phản hồi rỗng (checkQrCodeVerified, HTTP 204)"));
+        assert!(!is_retryable_long_poll_err("LINE createPinCode lỗi (code=100): hết hạn"));
+    }
+
+    #[test]
+    fn x25519_public_key_is_nonzero_32_bytes() {
+        let k1 = generate_x25519_public_key();
+        let k2 = generate_x25519_public_key();
+        assert_ne!(k1, [0u8; 32]);
+        assert_ne!(k1, k2);
+    }
+
+    #[test]
     #[ignore = "kiểm thử kết nối thật tới https://legy.line-apps.com"]
     fn live_direct_qr_session_from_windows() {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let qr = rt
             .block_on(LineDirectClient::new().start_qr_session())
             .expect("tạo phiên QR LINE trực tiếp thất bại");
-        println!("DIRECT QR URL: {}", qr.qr_url);
-        println!("DIRECT QR PNG B64 LEN: {}", qr.qr_png_b64.len());
+        println!(
+            "DIRECT QR URL LEN: {}, max_count={}, interval_sec={}, nonce_len={}",
+            qr.qr_url.len(),
+            qr.max_count,
+            qr.interval_sec,
+            qr.nonce.len()
+        );
         assert!(qr.qr_url.starts_with("https://line.me/"));
         assert!(qr.qr_png_b64.len() > 200);
+        assert!(qr.max_count >= 1);
+        assert!(qr.interval_sec >= 10);
     }
 }
