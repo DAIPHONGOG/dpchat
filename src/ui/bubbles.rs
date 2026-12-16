@@ -538,7 +538,7 @@ pub struct BankCardInfo {
 }
 
 impl BankCardInfo {
-    /// Sinh mã QR chuyển khoản (chuẩn EMVCo NAPAS 247, gắn logo Zalux ở tâm) 100% OFFLINE
+    /// Sinh mã QR chuyển khoản (chuẩn EMVCo NAPAS 247, gắn logo DPZalo ở tâm) 100% OFFLINE
     /// thành `data:image/png;base64,...` (không gửi số tài khoản hay tên chủ thẻ ra máy chủ ngoài).
     pub fn bank_qr_url(&self) -> String {
         if self.bin.is_empty() || self.account_no.is_empty() {
@@ -6864,7 +6864,7 @@ fn build_mention_rich_html(
             } => {
                 let clickable = !*is_all && !uid.is_empty() && uid != "-1";
                 if clickable {
-                    let href = format!("zalux-mention://{uid}");
+                    let href = format!("dpzalo-mention://{uid}");
                     let member = member_index
                         .resolve(uid, label.trim_start_matches('@'))
                         .cloned()
@@ -7512,13 +7512,13 @@ mod tests {
             },
         ];
         let (html, targets) = build_mention_rich_html(&segs, &api::GroupMemberIndex::default());
-        assert!(html.contains("<a href=\"zalux-mention://1001\"><b>@Nguyễn An</b></a>"));
+        assert!(html.contains("<a href=\"dpzalo-mention://1001\"><b>@Nguyễn An</b></a>"));
         assert!(html.contains("&lt;link&gt;"));
         assert!(html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a>"));
         assert!(html.contains("<br>Dòng 2 "));
         assert!(html.contains("<b>@All</b>"));
-        assert_eq!(targets.get("zalux-mention://1001").unwrap().uid, "1001");
-        assert!(!targets.contains_key("zalux-mention://-1"));
+        assert_eq!(targets.get("dpzalo-mention://1001").unwrap().uid, "1001");
+        assert!(!targets.contains_key("dpzalo-mention://-1"));
     }
 
     #[test]

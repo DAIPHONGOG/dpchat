@@ -168,7 +168,7 @@ fn jpeg_dimensions(jpeg: &[u8]) -> (u32, u32) {
     (0, 0)
 }
 
-/// Nhận diện camera hồng ngoại (IR / Windows Hello / Depth / cảm biến đơn sắc) giống Zalux.
+/// Nhận diện camera hồng ngoại (IR / Windows Hello / Depth / cảm biến đơn sắc) giống DPZalo.
 pub fn is_ir_camera_label(label: &str) -> bool {
     let low = label.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -439,10 +439,10 @@ pub fn list_video_devices() -> Vec<VideoDeviceInfo> {
     }
 }
 
-/// Camera mặc định thông minh: ưu tiên `ZALUX_CAMERA`, kế tiếp chọn camera màu (tự loại bỏ camera IR),
+/// Camera mặc định thông minh: ưu tiên `DPZALO_CAMERA`, kế tiếp chọn camera màu (tự loại bỏ camera IR),
 /// fallback `/dev/video0`.
 pub fn camera_device() -> String {
-    if let Ok(env_cam) = std::env::var("ZALUX_CAMERA") {
+    if let Ok(env_cam) = std::env::var("DPZALO_CAMERA") {
         if !env_cam.trim().is_empty() {
             return env_cam;
         }
@@ -1868,7 +1868,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ir_camera_label_detection_matches_zalux_rules() {
+    fn ir_camera_label_detection_matches_dpzaloules() {
         assert!(is_ir_camera_label("Integrated IR Camera"));
         assert!(is_ir_camera_label("Intel RealSense Depth Camera"));
         assert!(is_ir_camera_label("Windows Hello Camera"));

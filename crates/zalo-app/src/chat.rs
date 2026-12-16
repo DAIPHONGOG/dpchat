@@ -1874,7 +1874,7 @@ impl AppCore {
                 }
             }
         }
-        if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+        if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
             let preview: String = resp.to_string().chars().take(320).collect();
             eprintln!(
                 "[chat] getStatusMsg({tid}, group={is_group}) entries={parsed_entries:?} raw={preview}"
@@ -2564,12 +2564,12 @@ impl AppCore {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             .collect();
         let fname = if clean_name.is_empty() {
-            format!("zalux-cloud-{}.jpg", now_millis())
+            format!("dpzalo-cloud-{}.jpg", now_millis())
         } else {
             // Giữ tên gốc — "My Documents" hiển thị đúng tên file người dùng gửi.
             clean_name
         };
-        let tmp_dir = crate::media::create_private_temp_dir("zalux-cloud-upload")?;
+        let tmp_dir = crate::media::create_private_temp_dir("dpzalo-cloud-upload")?;
         let saved = match self.save_original_to_dir(url, &fname, &tmp_dir).await {
             Ok(p) => p,
             Err(e) => {
@@ -7262,7 +7262,7 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
         .unwrap_or("")
         .to_string();
-    if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+    if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
         let keys: Vec<&str> = info
             .as_object()
             .map(|o| o.keys().map(String::as_str).collect())
@@ -10384,7 +10384,7 @@ mod tests {
     fn missing_group_name_ids_detects_fallbacks_only() {
         let out = vec![
             // Nhóm với tên thật → không cần backfill.
-            json!({"id": "g1", "name": "Dự án Zalux", "group": true}),
+            json!({"id": "g1", "name": "Dự án DPZalo", "group": true}),
             // Nhóm fallback "Nhóm <id>" (derived registry) → cần backfill.
             json!({"id": "2000000000000000001", "name": "Nhóm 2000000000000000001", "group": true}),
             // Nhóm từ getlg thất bại tên = id → cần backfill.
@@ -10768,7 +10768,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "zalux-merge-{tag}-{}-{n}",
+            "dpzalo-merge-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10791,7 +10791,7 @@ mod tests {
         // registry hội thoại phải giữ tên/avatar/sĩ số đã persist qua
         // getlg/v3 + getmg-v2, `threads()` render đúng ngay từ lượt đầu.
         let (db, dir) = temp_db("group-identity");
-        db.remember_group("2000000000000000001", "Dự án Zalux", "https://avt/z.png", 7);
+        db.remember_group("2000000000000000001", "Dự án DPZalo", "https://avt/z.png", 7);
         db.update_conversation_last(
             "2000000000000000001",
             "group",
@@ -10819,7 +10819,7 @@ mod tests {
             .find(|t| t["id"] == "2000000000000000001")
             .expect("nhóm phải hiện trong threads");
         assert_eq!(t["group"], true);
-        assert_eq!(t["name"], "Dự án Zalux");
+        assert_eq!(t["name"], "Dự án DPZalo");
         assert_eq!(t["avatar"], "https://avt/z.png");
         assert_eq!(t["member"], 7);
         assert_eq!(t["last"], "họp lúc 9h");
@@ -11858,7 +11858,7 @@ mod group_info_tests {
     #[test]
     fn collect_getlg_groups_leaves_last_empty_and_extracts_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-getlg-{}-{}",
+            "dpzalo-getlg-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -11924,7 +11924,7 @@ mod group_info_tests {
     #[test]
     fn friend_rows_and_merge_set_is_friend_and_overlay_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-isfriend-{}-{}",
+            "dpzalo-isfriend-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -12434,7 +12434,7 @@ mod live_debug_tests {
             let cid = cloud_t["id"].as_str().unwrap_or("");
             println!("[smoke] testing write/quote/react/recall on self-cloud thread={cid}");
             let s1 = core
-                .send_text(cid, "[zalux-smoke] ping")
+                .send_text(cid, "[dpzalo-smoke] ping")
                 .await
                 .expect("send_text on self-cloud");
             let ec1 = s1.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);
@@ -12464,10 +12464,10 @@ mod live_debug_tests {
                 "cliMsgId": cli1,
                 "cliMsgType": "webchat",
                 "ts": now_millis(),
-                "msg": "[zalux-smoke] ping",
+                "msg": "[dpzalo-smoke] ping",
             });
             let s2 = core
-                .send_text_with(cid, "[zalux-smoke] quote reply", Some(q_obj), None)
+                .send_text_with(cid, "[dpzalo-smoke] quote reply", Some(q_obj), None)
                 .await
                 .expect("send_text_with quote on self-cloud");
             let ec2 = s2.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);

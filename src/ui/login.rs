@@ -1,7 +1,7 @@
 //! Màn hình đăng nhập QR thuần GPUI (400×640).
 //!
 //! Giao diện đăng nhập mã QR trên GPUI:
-//! - Thương hiệu Zalux (`media_cache::zalux_logo()`) + tiêu đề & mô tả song ngữ.
+//! - Thương hiệu DPZalo (`media_cache::dpzalo_logo()`) + tiêu đề & mô tả song ngữ.
 //! - Hiển thị mã QR giải mã trực tiếp từ `data:image/png;base64,...` qua `media_cache::request_image`.
 //! - Khung xem trước tài khoản khi người dùng đã quét mã trên điện thoại (`qr_avatar` + `qr_name`).
 //! - Trạng thái / thông báo lỗi (`qr_msg` / `qr_err`), nút Huỷ (`cancel_qr`) và Lấy mã mới (`start_qr`).
@@ -78,9 +78,9 @@ pub fn render_login(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App
     let qr_render_img = qr_raw
         .as_deref()
         .and_then(|raw| decode_qr_image(store, raw, cx));
-    let logo_img = media_cache::zalux_logo();
+    let logo_img = media_cache::dpzalo_logo();
 
-    // Header thương hiệu Zalux + nút đổi ngôn ngữ gọn góc phải.
+    // Header thương hiệu DPZalo + nút đổi ngôn ngữ gọn góc phải.
     let logo_el: AnyElement = if let Some(logo) = logo_img {
         div()
             .size(px(38.0))

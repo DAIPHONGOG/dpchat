@@ -2,10 +2,10 @@
   "use strict";
 
   const REPO_LATEST_JSON =
-    "https://github.com/todo-laterx/zalux-r/releases/latest/download/latest.json";
+    "https://github.com/todo-laterx/dpzalo/releases/latest/download/latest.json";
   const GITHUB_API_LATEST =
-    "https://api.github.com/repos/todo-laterx/zalux-r/releases/latest";
-  const RELEASES_PAGE = "https://github.com/todo-laterx/zalux-r/releases";
+    "https://api.github.com/repos/todo-laterx/dpzalo/releases/latest";
+  const RELEASES_PAGE = "https://github.com/todo-laterx/dpzalo/releases";
 
   // 6 plateau midpoints along the normalized [0..1] GSAP master timeline (duration 5.75)
   const SLIDE_ANCHORS = [0.0, 0.257, 0.431, 0.605, 0.779, 0.953];
@@ -450,7 +450,7 @@
       badge: "Pure Rust · Opus · H.264 · SRTP",
       src: "./assets/calls/call_group.webp",
       srcset: "./assets/calls/call_group_sm.webp 880w, ./assets/calls/call_group.webp 1320w",
-      alt: "Cửa sổ gọi nhóm và chia sẻ màn hình thuần Rust của Zalux",
+      alt: "Cửa sổ gọi nhóm và chia sẻ màn hình thuần Rust của DPZalo",
       desc: "Hỗ trợ trọn vẹn gọi thoại, gọi video 1:1 và hội thoại nhóm nhiều người kèm chia sẻ màn hình 1080p, chọn thiết bị âm thanh/camera ngay trong cuộc gọi."
     },
     incoming: {
@@ -466,7 +466,7 @@
       badge: "Neo mép phải · Kéo thả tự do",
       src: "./assets/calls/call_pill_chat.webp",
       srcset: "./assets/calls/call_pill_chat_sm.webp 880w, ./assets/calls/call_pill_chat.webp 1320w",
-      alt: "Tab nổi cuộc gọi gọn neo mép phải trên khung chat thật của Zalux kèm bong bóng lịch sử cuộc gọi",
+      alt: "Tab nổi cuộc gọi gọn neo mép phải trên khung chat thật của DPZalo kèm bong bóng lịch sử cuộc gọi",
       desc: "Khi quay lại cửa sổ chat, tab nổi cuộc gọi neo gọn ở mép phải cho phép kéo lên/xuống và rê chuột mở nhanh nút Mời thêm người, tắt Micro hoặc Kết thúc."
     },
     setup: {
@@ -475,7 +475,7 @@
       src: "./assets/calls/call_setup.webp",
       srcset: "./assets/calls/call_setup_sm.webp 900w, ./assets/calls/call_setup.webp 1260w",
       alt: "Ảnh chụp thật thiết lập Phản hồi nhanh khi từ chối cuộc gọi và kho 12 nhạc chuông, 14 âm thông báo",
-      desc: "Tùy biến tối đa 5 câu trả lời mẫu khi bận và chọn riêng trong kho 12 nhạc chuông cuộc gọi, 14 âm thông báo tích hợp sẵn ngay trong Thiết lập Zalux."
+      desc: "Tùy biến tối đa 5 câu trả lời mẫu khi bận và chọn riêng trong kho 12 nhạc chuông cuộc gọi, 14 âm thông báo tích hợp sẵn ngay trong Thiết lập DPZalo."
     }
   };
 
@@ -515,35 +515,35 @@
       title: "Quản lý dữ liệu & dung lượng",
       src: "./assets/gallery/gal_storage.webp",
       srcset: "./assets/gallery/gal_storage_sm.webp 640w, ./assets/gallery/gal_storage.webp 773w",
-      alt: "Ảnh chụp thật giao diện Quản lý dữ liệu và dung lượng của Zalux",
+      alt: "Ảnh chụp thật giao diện Quản lý dữ liệu và dung lượng của DPZalo",
       desc: "Phân tách rõ dung lượng tệp hội thoại, cache ảnh xem trước và cơ sở dữ liệu tin nhắn. Dọn sạch hàng GB bộ nhớ đệm mà không ảnh hưởng lịch sử trò chuyện hay tệp đã tải về máy."
     },
     groups: {
       title: "Quản lý nhóm & rời nhóm im lặng",
       src: "./assets/gallery/gal_groups.webp",
       srcset: "./assets/gallery/gal_groups_sm.webp 680w, ./assets/gallery/gal_groups.webp 960w",
-      alt: "Ảnh chụp thật giao diện Quản lý nhóm và rời nhóm trong im lặng của Zalux",
+      alt: "Ảnh chụp thật giao diện Quản lý nhóm và rời nhóm trong im lặng của DPZalo",
       desc: "Lọc nhanh các nhóm im ắng hơn 3 tháng, 6 tháng, 1 năm hoặc nhóm bạn chưa từng nhắn, sau đó chọn rời nhiều nhóm trong im lặng chỉ trong một lượt."
     },
     friends: {
       title: "Quản lý bạn bè & tương tác",
       src: "./assets/gallery/gal_friends.webp",
       srcset: "./assets/gallery/gal_friends_sm.webp 680w, ./assets/gallery/gal_friends.webp 960w",
-      alt: "Ảnh chụp thật giao diện Quản lý bạn bè và tương tác của Zalux",
+      alt: "Ảnh chụp thật giao diện Quản lý bạn bè và tương tác của DPZalo",
       desc: "Thống kê trực quan số bạn bè chưa từng nhắn hoặc lâu không tương tác, hỗ trợ lọc theo nhãn phân loại màu sắc để dọn gọn danh bạ nhanh chóng."
     },
     polls: {
       title: "Tạo bình chọn tương tự 1 click",
       src: "./assets/gallery/gal_polls.webp",
       srcset: "./assets/gallery/gal_polls_sm.webp 540w, ./assets/gallery/gal_polls.webp 630w",
-      alt: "Ảnh chụp thật menu Tạo bình chọn tương tự và danh sách tin ghim của Zalux",
+      alt: "Ảnh chụp thật menu Tạo bình chọn tương tự và danh sách tin ghim của DPZalo",
       desc: "Nhân bản nhanh các bình chọn lặp lại hằng tuần như đặt cơm văn phòng, lịch họp nhóm ngay từ khung Thông tin nhóm mà không phải gõ lại từng phương án."
     },
     lightbox: {
       title: "Trình xem ảnh toàn màn hình",
       src: "./assets/gallery/gal_lightbox.webp",
       srcset: "./assets/gallery/gal_lightbox_sm.webp 740w, ./assets/gallery/gal_lightbox.webp 999w",
-      alt: "Ảnh chụp thật trình xem ảnh Lightbox toàn màn hình của Zalux",
+      alt: "Ảnh chụp thật trình xem ảnh Lightbox toàn màn hình của DPZalo",
       desc: "Xem trọn bộ ảnh trong hội thoại với dải thumbnail cuộn nhanh phía dưới, hỗ trợ thu phóng 100%, xoay ảnh, sao chép và lưu về máy tức thì."
     }
   };

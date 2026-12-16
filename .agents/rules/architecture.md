@@ -1,5 +1,5 @@
 ---
-description: Core architecture, GPUI UI-thread isolation, RAM/media discipline, and cross-platform boundaries for zalux-r.
+description: Core architecture, GPUI UI-thread isolation, RAM/media discipline, and cross-platform boundaries for dpzalo.
 ---
 
 # Architecture & Cross-Platform Rules

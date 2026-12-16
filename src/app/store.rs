@@ -1,4 +1,4 @@
-//! `AppStore` — thực thể trạng thái trung tâm của Zalux trên GPUI.
+//! `AppStore` — thực thể trạng thái trung tâm của DPZalo trên GPUI.
 //!
 //! Lưu trữ tập trung toàn bộ trạng thái phiên, hội thoại, tin nhắn và điều hướng UI,
 //! cộng với các hàm thuần thao tác dữ liệu (dedupe, trim, tìm kiếm, dựng
@@ -184,7 +184,7 @@ pub struct AppStore {
     pub update_state: crate::system::updater::UpdateState,
     pub sync_open: bool,
     pub storage_modal_open: bool,
-    /// Modal quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/Zalux & ZaloPC).
+    /// Modal quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/DPZalo & ZaloPC).
     pub legacy_import_open: bool,
     pub legacy_scanning: bool,
     pub legacy_scan_status: String,

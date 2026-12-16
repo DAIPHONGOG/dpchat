@@ -10,7 +10,7 @@ exclude = [
 
 [package]
 name = "dpzalo"
-version = "1.1.3"
+version = "1.1.4"
 edition = "2021"
 description = "DPZalo - native desktop client for Zalo"
 license = "GPL-3.0-only"
@@ -83,31 +83,31 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3.0"
 
 [package.metadata.deb]
-name = "zalux-r"
-maintainer = "Zalux Contributors"
+name = "dpzalo"
+maintainer = "DPZalo Contributors"
 section = "net"
 priority = "optional"
 depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
 recommends = "ffmpeg"
 extended-description = """\
-Zalux Rush is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
+DPZalo is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
 supporting smooth native rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [
-    ["target/release/zalux-r", "usr/bin/zalux-r", "755"],
-    ["packaging/linux/zalux-r.desktop", "usr/share/applications/zalux-r.desktop", "644"],
-    ["packaging/linux/io.zalux.ZaluxR.metainfo.xml", "usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", "644"],
-    ["packaging/linux/io.zalux.ZaluxR.policy", "usr/share/polkit-1/actions/io.zalux.ZaluxR.policy", "644"],
-    ["assets/zalux.png", "usr/share/icons/hicolor/256x256/apps/zalux-r.png", "644"],
+    ["target/release/dpzalo", "usr/bin/dpzalo", "755"],
+    ["packaging/linux/dpzalo.desktop", "usr/share/applications/dpzalo.desktop", "644"],
+    ["packaging/linux/local.dpzalo.DPZalo.metainfo.xml", "usr/share/metainfo/local.dpzalo.DPZalo.metainfo.xml", "644"],
+    ["packaging/linux/local.dpzalo.DPZalo.policy", "usr/share/polkit-1/actions/local.dpzalo.DPZalo.policy", "644"],
+    ["assets/dpzalo.png", "usr/share/icons/hicolor/256x256/apps/dpzalo.png", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
-    { source = "target/release/zalux-r", dest = "/usr/bin/zalux-r", mode = "755" },
-    { source = "packaging/linux/zalux-r.desktop", dest = "/usr/share/applications/zalux-r.desktop", mode = "644" },
-    { source = "packaging/linux/io.zalux.ZaluxR.metainfo.xml", dest = "/usr/share/metainfo/io.zalux.ZaluxR.metainfo.xml", mode = "644" },
-    { source = "packaging/linux/io.zalux.ZaluxR.policy", dest = "/usr/share/polkit-1/actions/io.zalux.ZaluxR.policy", mode = "644" },
-    { source = "assets/zalux.png", dest = "/usr/share/icons/hicolor/256x256/apps/zalux-r.png", mode = "644" },
+    { source = "target/release/dpzalo", dest = "/usr/bin/dpzalo", mode = "755" },
+    { source = "packaging/linux/dpzalo.desktop", dest = "/usr/share/applications/dpzalo.desktop", mode = "644" },
+    { source = "packaging/linux/local.dpzalo.DPZalo.metainfo.xml", dest = "/usr/share/metainfo/local.dpzalo.DPZalo.metainfo.xml", mode = "644" },
+    { source = "packaging/linux/local.dpzalo.DPZalo.policy", dest = "/usr/share/polkit-1/actions/local.dpzalo.DPZalo.policy", mode = "644" },
+    { source = "assets/dpzalo.png", dest = "/usr/share/icons/hicolor/256x256/apps/dpzalo.png", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

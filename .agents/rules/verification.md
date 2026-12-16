@@ -1,5 +1,5 @@
 ---
-description: Mandatory build, test, clippy verification gate and release hygiene for zalux-r.
+description: Mandatory build, test, clippy verification gate and release hygiene for dpzalo.
 ---
 
 # Verification & Release Standards
@@ -11,7 +11,7 @@ Before considering any code change complete, run and verify zero new errors acro
 cargo check
 cargo test
 cargo test -p zalo-app
-cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
+cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
 When modifying Python release scripts (`scripts/generate-latest-json.py`), also verify syntax with `python3 -m py_compile`.

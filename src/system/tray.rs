@@ -283,7 +283,7 @@ pub const WINDOW_ICON_SIZE: usize = 64;
 pub const TRAY_ARTWORK_RATIO: f32 = 0.92;
 
 pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
-    let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
+    let img = image::load_from_memory(include_bytes!("../../assets/dpzalo.png"))
         .ok()?
         .to_rgba8();
     let resized = image::imageops::resize(
@@ -300,7 +300,7 @@ pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
 /// chuẩn hình thể nhất quán với Dock macOS (#88).
 pub fn tray_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
     let art = ((size as f32 * TRAY_ARTWORK_RATIO).round() as usize).clamp(8, size);
-    let img = image::load_from_memory(include_bytes!("../../assets/zalux.png"))
+    let img = image::load_from_memory(include_bytes!("../../assets/dpzalo.png"))
         .ok()?
         .to_rgba8();
     let resized = image::imageops::resize(
@@ -361,14 +361,14 @@ mod platform {
         argb
     }
 
-    struct ZaluxTray {
+    struct DPZaloTray {
         base_rgba: Vec<u8>,
         size: usize,
         unread: i64,
         event_tx: EventTx,
     }
 
-    impl ZaluxTray {
+    impl DPZaloTray {
         fn emit(&self, payload: serde_json::Value) {
             if menu_event_is_echo(crate::system::unix_ms()) {
                 return;
@@ -379,9 +379,9 @@ mod platform {
         }
     }
 
-    impl ksni::Tray for ZaluxTray {
+    impl ksni::Tray for DPZaloTray {
         fn id(&self) -> String {
-            "zalux-r".to_string()
+            "dpzalo".to_string()
         }
 
         fn title(&self) -> String {
@@ -464,7 +464,7 @@ mod platform {
         let Some((base_rgba, size)) = tray_icon_rgba(TRAY_ICON_SIZE) else {
             return;
         };
-        let tray = ZaluxTray {
+        let tray = DPZaloTray {
             base_rgba,
             size,
             unread: unread_total(),
@@ -711,7 +711,7 @@ mod platform {
             return;
         };
         let _ = std::thread::Builder::new()
-            .name("zalux-win32-tray".into())
+            .name("dpzalo-win32-tray".into())
             .spawn(move || unsafe {
                 let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("DPZaloTrayMessageWindow");
                 let wc = WNDCLASSW {
@@ -965,7 +965,7 @@ mod tests {
     #[test]
     fn base_icon_sizes_and_badge_bake() {
         for size in [TRAY_ICON_SIZE, WINDOW_ICON_SIZE, 128] {
-            let (rgba, s) = base_icon_rgba(size).expect("decode zalux.png");
+            let (rgba, s) = base_icon_rgba(size).expect("decode dpzalo.png");
             assert_eq!(s, size);
             assert_eq!(rgba.len(), size * size * 4);
             assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));

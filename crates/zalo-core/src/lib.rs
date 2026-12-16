@@ -1,4 +1,4 @@
-//! `zalo-core` — giao thức mạng, mã hoá gói tin, đăng nhập QR, WebSocket, sync-v2 và VoIP cho Zalux.
+//! `zalo-core` — giao thức mạng, mã hoá gói tin, đăng nhập QR, WebSocket, sync-v2 và VoIP cho DPZalo.
 
 pub mod api;
 pub mod call;

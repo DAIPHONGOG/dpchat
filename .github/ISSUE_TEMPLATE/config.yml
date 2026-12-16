@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Báo cáo lỗ hổng bảo mật (Private)
-    url: https://github.com/todo-laterx/zalux-r/security/advisories/new
+    url: https://github.com/todo-laterx/dpzalo/security/advisories/new
     about: Báo cáo riêng tư các vấn đề liên quan tới mã hoá, phiên đăng nhập hoặc auto-updater
-  - name: Tải phiên bản Zalux mới nhất
-    url: https://github.com/todo-laterx/zalux-r/releases
+  - name: Tải phiên bản DPZalo mới nhất
+    url: https://github.com/todo-laterx/dpzalo/releases
     about: Kiểm tra bản phát hành mới nhất trước khi mở báo lỗi

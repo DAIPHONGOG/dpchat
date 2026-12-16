@@ -408,7 +408,7 @@ fn build_name() -> Vec<u8> {
     let entries: &[(u16, &str)] = &[
         (1, FAMILY_NAME),
         (2, SUBFAMILY_NAME),
-        (3, "Zalux:ZaloEmoji:2.0"),
+        (3, "DPZalo:ZaloEmoji:2.0"),
         (4, FAMILY_NAME),
         (5, "Version 2.0"),
         (6, POSTSCRIPT_NAME),

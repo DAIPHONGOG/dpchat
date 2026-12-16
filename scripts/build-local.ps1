@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
   Build & đóng gói DPZalo Windows x64 ngay trên PC (MSVC x64 + Rust + Inno Setup 6).
-  - Tự nạp vcvars64.bat, Strawberry Perl, NASM, CMake và ZALUX_UPDATER_PUBKEY (~/.dpzalo-updater.pub).
+  - Tự nạp vcvars64.bat, Strawberry Perl, NASM, CMake và DPZALO_UPDATER_PUBKEY (~/.dpzalo-updater.pub).
   - Chạy `cargo build --release --bin dpzalo` + `cargo test --release`.
   - Tái sử dụng bin/ffmpeg.exe + bin/ffprobe.exe từ dist\ (hoặc tự tải bản ghim SHA-256 nếu chưa có).
   - Xuất dist\dpzalo-windows-x64.zip và dist\DPZalo-Setup-x64.exe.
@@ -48,12 +48,12 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 
 # 3. Nạp khoá công khai Ed25519 để nhúng vào dpzalo.exe
-if ([string]::IsNullOrWhiteSpace($env:ZALUX_UPDATER_PUBKEY)) {
+if ([string]::IsNullOrWhiteSpace($env:DPZALO_UPDATER_PUBKEY)) {
     $pubFile = Join-Path $env:USERPROFILE ".dpzalo-updater.pub"
     if (Test-Path $pubFile) {
-        $env:ZALUX_UPDATER_PUBKEY = (Get-Content -Raw $pubFile).Trim()
+        $env:DPZALO_UPDATER_PUBKEY = (Get-Content -Raw $pubFile).Trim()
     } else {
-        throw "Không tìm thấy $pubFile và ZALUX_UPDATER_PUBKEY đang rỗng!"
+        throw "Không tìm thấy $pubFile và DPZALO_UPDATER_PUBKEY đang rỗng!"
     }
 }
 
@@ -117,9 +117,11 @@ if (-not (Test-Path (Join-Path $BinDir "ffmpeg.exe")) -or -not (Test-Path (Join-
 
 # 5. Đóng gói Portable .zip (đủ FFmpeg), gói Auto-Update nhẹ (~28 MB) & Installer Setup.exe
 Write-Host "[build-local] Đóng gói dist\dpzalo-windows-x64.zip (đầy đủ FFmpeg)..." -ForegroundColor Cyan
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PkgDir "dpzalo.ico"), (Join-Path $PkgDir "dpzalo.png")
 Copy-Item "target\release\dpzalo.exe" (Join-Path $PkgDir "dpzalo.exe") -Force
-Copy-Item "assets\zalux.ico" (Join-Path $PkgDir "zalux.ico") -Force
-Copy-Item "assets\zalux.png" (Join-Path $PkgDir "zalux.png") -Force
+Copy-Item "assets\dpzalo.ico" (Join-Path $PkgDir "dpzalo.ico") -Force
+Copy-Item "assets\dpzalo.png" (Join-Path $PkgDir "dpzalo.png") -Force
+Set-Content -Path (Join-Path $PkgDir "portable.mode") -Value "portable=1" -Encoding Ascii
 $ZipOut = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipOut -Force
@@ -129,8 +131,9 @@ $UpdateZipOut = Join-Path $RepoRoot "dist\dpzalo-update-windows-x64.zip"
 if (Test-Path $UpdateZipOut) { Remove-Item -Force $UpdateZipOut }
 Compress-Archive -Path @(
     (Join-Path $PkgDir "dpzalo.exe"),
-    (Join-Path $PkgDir "zalux.ico"),
-    (Join-Path $PkgDir "zalux.png")
+    (Join-Path $PkgDir "dpzalo.ico"),
+    (Join-Path $PkgDir "dpzalo.png"),
+    (Join-Path $PkgDir "portable.mode")
 ) -DestinationPath $UpdateZipOut -Force
 
 $iscc = @(
@@ -140,7 +143,7 @@ $iscc = @(
 ) | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($iscc) {
     Write-Host "[build-local] Đóng gói dist\DPZalo-Setup-x64.exe (Inno Setup 6)..." -ForegroundColor Cyan
-    & $iscc "/DMyAppVersion=$Version" "packaging\windows\zalux.iss"
+    & $iscc "/DMyAppVersion=$Version" "packaging\windows\dpzalo.iss"
     if ($LASTEXITCODE -ne 0) { throw "Inno Setup đóng gói thất bại" }
 } else {
     Write-Host "[build-local] Không thấy Inno Setup 6 — bỏ qua DPZalo-Setup-x64.exe." -ForegroundColor Yellow
@@ -157,9 +160,10 @@ if (Test-Path "F:\") {
     if (-not (Test-Path (Join-Path $portableRoot "portable.mode"))) {
         Set-Content -Path (Join-Path $portableRoot "portable.mode") -Value "portable=1" -Encoding Ascii
     }
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $portableRoot "dpzalo.ico"), (Join-Path $portableRoot "dpzalo.png"), (Join-Path $portableRoot "data\dpzalo.png")
     Copy-Item "target\release\dpzalo.exe" (Join-Path $portableRoot "dpzalo.exe") -Force
-    Copy-Item "assets\zalux.ico" (Join-Path $portableRoot "zalux.ico") -Force
-    Copy-Item "assets\zalux.png" (Join-Path $portableRoot "zalux.png") -Force
+    Copy-Item "assets\dpzalo.ico" (Join-Path $portableRoot "dpzalo.ico") -Force
+    Copy-Item "assets\dpzalo.png" (Join-Path $portableRoot "dpzalo.png") -Force
     Copy-Item (Join-Path $BinDir "*") (Join-Path $portableRoot "bin") -Force
     if (Test-Path $ZipOut) {
         Copy-Item $ZipOut (Join-Path $portableRoot "releases\dpzalo-windows-x64.zip") -Force
@@ -175,7 +179,12 @@ if (Test-Path (Split-Path $localInstalled -Parent)) {
     Write-Host "[build-local] Đồng bộ dpzalo.exe v$Version vào %LOCALAPPDATA%\Programs\DPZalo..." -ForegroundColor Cyan
     Stop-Process -Name "dpzalo" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
+    $localDir = Split-Path $localInstalled -Parent
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $localDir "dpzalo.ico"), (Join-Path $localDir "dpzalo.png")
     Copy-Item "target\release\dpzalo.exe" $localInstalled -Force
+    Copy-Item "assets\dpzalo.ico" (Join-Path $localDir "dpzalo.ico") -Force
+    Copy-Item "assets\dpzalo.png" (Join-Path $localDir "dpzalo.png") -Force
+    Set-Content -Path (Join-Path $localDir "portable.mode") -Value "portable=1" -Encoding Ascii
 }
 
 Write-Host "[build-local] HOÀN TẤT BUILD DPZalo v$Version!" -ForegroundColor Green

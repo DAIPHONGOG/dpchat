@@ -415,7 +415,7 @@ fn show(req: &NotificationRequest) {
         .hint(Hint::DesktopEntry("dpzalo".to_string()))
         .id(req.dbus_id)
         // Đăng ký cả "default" (click trực tiếp vào body notification) và "open-thread"
-        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi Zalux lên trước.
+        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi DPZalo lên trước.
         .action("default", open_lbl)
         .action("open-thread", open_lbl);
 
@@ -436,13 +436,13 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-/// AppUserModelID cố định của Zalux trên Windows (dùng chung cho HKCU registry,
+/// AppUserModelID cố định của DPZalo trên Windows (dùng chung cho HKCU registry,
 /// shortcut Start Menu Inno Setup và Windows Toast notifications).
 #[cfg(target_os = "windows")]
 pub const WINDOWS_AUMID: &str = "local.dpzalo.desktop";
 
-/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.zalux.desktop`)
-/// với `DisplayName = "Zalux"` + `IconUri` trỏ tới `zalux.png` và gọi
+/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.dpzalo.desktop`)
+/// với `DisplayName = "DPZalo"` + `IconUri` trỏ tới `dpzalo.png` và gọi
 /// `SetCurrentProcessExplicitAppUserModelID`. Không cần quyền quản trị, hoạt động cho cả
 /// bản cài đặt Setup lẫn bản Portable `.zip`.
 #[cfg(target_os = "windows")]
@@ -459,9 +459,9 @@ pub fn ensure_windows_aumid_registered() {
 
     let data_dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let icon_path = data_dir.join("zalux.png");
+    let icon_path = data_dir.join("dpzalo.png");
     if !icon_path.is_file() {
-        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/zalux.png"));
+        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/dpzalo.png"));
     }
 
     let subkey = to_wide(&format!(

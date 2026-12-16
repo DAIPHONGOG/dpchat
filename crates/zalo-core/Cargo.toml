@@ -2,7 +2,7 @@
 name = "zalo-core"
 version = "0.1.0"
 edition = "2021"
-description = "Core protocol, cryptography, WebSocket, sync-v2, and VoIP transport primitives for Zalux."
+description = "Core protocol, cryptography, WebSocket, sync-v2, and VoIP transport primitives for DPZalo."
 license = "GPL-3.0-only"
 
 [dependencies]

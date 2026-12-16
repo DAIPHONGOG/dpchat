@@ -1,11 +1,11 @@
 //! Cơ chế chống mở trùng ứng dụng (single-instance guard) thuần Rust đa nền tảng:
-//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/zalux-r.sock`).
+//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/dpzalo.sock`).
 //!   Instance thứ 2 gửi lệnh `SHOW` rồi thoát êm; instance chính nhận lệnh và nổi cửa sổ chính lên trước.
-//! - **Windows:** Win32 Named Mutex (`Local\ZaluxSingleInstanceMutex`) + auto-reset Named Event
-//!   (`Local\ZaluxShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
+//! - **Windows:** Win32 Named Mutex (`Local\DPZaloSingleInstanceMutex`) + auto-reset Named Event
+//!   (`Local\DPZaloShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
 //!   instance chính gọi `tray::request_show_main()`.
 //!
-//! Có thể tắt khi test/debug nhiều bản song song bằng `ZALUX_ALLOW_MULTI_INSTANCE=1`.
+//! Có thể tắt khi test/debug nhiều bản song song bằng `DPZALO_ALLOW_MULTI_INSTANCE=1`.
 
 use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "windows")]
@@ -99,7 +99,7 @@ impl Drop for InstanceGuard {
 /// - `None`: đã có một instance DPZalo khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
 ///   caller nên thoát tiến trình hiện tại với mã 0.
 pub fn acquire_or_activate() -> Option<InstanceGuard> {
-    if std::env::var("ZALUX_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
+    if std::env::var("DPZALO_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
         || crate::selftest::is_headless_self_test()
     {
         return Some(InstanceGuard {
@@ -175,7 +175,7 @@ fn acquire_unix() -> Option<InstanceGuard> {
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
 
     std::thread::Builder::new()
-        .name("zalux-single-instance".into())
+        .name("dpzalo-single-instance".into())
         .spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(mut stream) = incoming else {

@@ -737,9 +737,9 @@ enum MsgBucket {
 
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
 fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
-    // Debug push thô: ZALUX_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
+    // Debug push thô: DPZALO_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
     // để soi vì sao push nhóm/khác không tới.
-    if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+    if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
         let data = v.get("data");
         let mut keys: Vec<String> = data
             .and_then(|d| d.as_object())
@@ -938,7 +938,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 continue;
             }
             if act_type != "file_done" {
-                if std::env::var("ZALUX_WS_DEBUG").as_deref() == Ok("1") && !act_type.is_empty() {
+                if std::env::var("DPZALO_WS_DEBUG").as_deref() == Ok("1") && !act_type.is_empty() {
                     eprintln!("[ws-control] unhandled act_type={act_type} content={content}");
                 }
                 continue;
@@ -1584,7 +1584,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     //   trả `idTo = me_uid` & `uidFrom = <partner>` khiến logic cũ bắt nhầm thread là chính mình!).
     let hdr_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
     let hdr_sub = v.get("subCmd").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-    let ws_debug = std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1");
+    let ws_debug = std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1");
     let frame_is_seen = matches!((hdr_cmd, hdr_sub), (502, 2 | 3) | (522, 2 | 3) | (503, _));
     let frame_is_receipt = matches!(hdr_cmd, 502 | 503 | 522 | 523);
 

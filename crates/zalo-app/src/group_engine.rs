@@ -2028,7 +2028,7 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
             let _ = ss_payload;
             emit(core);
             broadcast_media(core).await;
-            // Lưu ý kiến trúc ZRTC 1-SSRC: Zalux thay luồng màn hình trực tiếp lên track video chính
+            // Lưu ý kiến trúc ZRTC 1-SSRC: DPZalo thay luồng màn hình trực tiếp lên track video chính
             // (`my_ssrc`). Không gửi `12044 group/sharescreen` vì SFU Zalo sẽ tạo thêm 1 thành viên
             // share-screen ảo (SSRC riêng không có gói nào gửi vào) khiến đầu nhận thấy màn hình đen
             // và khung gọi nhóm hiện dư 1 ô trống từ `12097 ping`.

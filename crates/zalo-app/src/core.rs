@@ -1,4 +1,4 @@
-//! `AppCore` — trạng thái trung tâm của phiên làm việc Zalux.
+//! `AppCore` — trạng thái trung tâm của phiên làm việc DPZalo.
 //!
 //! Bố cục thư mục dữ liệu:
 //! - `$XDG_DATA_HOME/local.dpzalo.vault` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
@@ -750,12 +750,30 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
     {
         return Ok(custom);
     }
-    // 2. Chế độ Portable: nếu cạnh `dpzalo.exe` có `portable.mode` -> lưu toàn bộ DB/ảnh/video/log
-    //    tại thư mục `data/` ngay cạnh phần mềm (vd. `F:\DPZalo\data`).
+    // 2. Chế độ Portable / lưu dữ liệu đồng bộ ngay cùng thư mục cài đặt:
+    //    - Luôn ưu tiên `data/` cạnh `dpzalo.exe` khi có `portable.mode`.
+    //    - Trên Windows, kể cả khi cài bằng bộ cài Setup (không có `portable.mode`),
+    //      nếu thư mục cài đặt cho phép ghi (và không phải thư mục build `target\...`)
+    //      thì tự động lưu toàn bộ dữ liệu đồng bộ vào `<thư_mục_cài>\data`.
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(exe_dir) = exe_path.parent() {
             if let Some(portable_dir) = portable_data_dir_near(exe_dir) {
                 return Ok(portable_dir);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let dir_lower = exe_dir.to_string_lossy().to_ascii_lowercase();
+                let is_cargo_build_dir = dir_lower.contains("\\target\\debug")
+                    || dir_lower.contains("\\target\\release")
+                    || dir_lower.contains("\\target\\fast")
+                    || dir_lower.contains("\\deps");
+                let is_system_program_files = dir_lower.starts_with("c:\\program files");
+                if !is_cargo_build_dir && !is_system_program_files {
+                    let local_data = exe_dir.join("data");
+                    if local_data.is_dir() || std::fs::create_dir_all(&local_data).is_ok() {
+                        return Ok(local_data);
+                    }
+                }
             }
         }
     }

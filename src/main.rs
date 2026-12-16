@@ -1,4 +1,4 @@
-//! Zalux Rush — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! DPZalo — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -31,7 +31,7 @@ use gpui::{
 use gpui_component::Root;
 
 #[cfg(target_os = "macos")]
-gpui::actions!(zalux, [AppQuit, OpenSettings, CloseActiveWindow]);
+gpui::actions!(dpzalo, [AppQuit, OpenSettings, CloseActiveWindow]);
 
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
@@ -173,7 +173,7 @@ fn configure_vulkan_icd() {
     if std::env::args_os().any(|arg| arg == "--lavapipe") {
         let Some(path) = lavapipe_icd(&VULKAN_ICD_DIRS) else {
             eprintln!(
-                "Zalux: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
+                "DPZalo: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
                  Hãy cài driver Vulkan của Mesa hoặc chạy lại không kèm --lavapipe."
             );
             std::process::exit(1);
@@ -242,7 +242,7 @@ fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
 /// Bỏ qua `SIGPIPE` và chuyển hướng `stdout`/`stderr` sang tệp log quay vòng an toàn
 /// (`~/.local/share/me.zalo.lite.unofficial/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
 /// Tránh tuyệt đối lỗi `EIO` / `EPIPE` làm `eprintln!` panic chết task WS/sync khi
-/// terminal hoặc PTY mẹ bị đóng. Đặt `ZALUX_STDERR=1` để giữ nguyên đầu ra terminal.
+/// terminal hoặc PTY mẹ bị đóng. Đặt `DPZALO_STDERR=1` để giữ nguyên đầu ra terminal.
 #[cfg(unix)]
 fn configure_safe_stdio_log() {
     use std::io::Write as _;
@@ -259,7 +259,7 @@ fn configure_safe_stdio_log() {
         let _ = signal(SIGPIPE, SIG_IGN);
     }
 
-    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+    if std::env::var("DPZALO_STDERR").ok().as_deref() == Some("1")
         || selftest::is_headless_self_test()
     {
         return;
@@ -302,12 +302,12 @@ fn configure_safe_stdio_log() {
 /// Parity Windows với `configure_safe_stdio_log` (#79): với `windows_subsystem = "windows"`
 /// stderr/stdout không gắn đâu cả, mọi `eprintln!` chẩn đoán (luồng QR, sync, call) đều
 /// mất trắng. Chuyển hướng cả hai handle sang `<data_dir>/app.log` (quay vòng 2 MB),
-/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `ZALUX_STDERR=1` để giữ terminal.
+/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `DPZALO_STDERR=1` để giữ terminal.
 #[cfg(target_os = "windows")]
 fn configure_safe_stdio_log_windows() {
     use std::os::windows::io::AsRawHandle;
 
-    if std::env::var("ZALUX_STDERR").ok().as_deref() == Some("1")
+    if std::env::var("DPZALO_STDERR").ok().as_deref() == Some("1")
         || selftest::is_headless_self_test()
     {
         return;
@@ -339,7 +339,7 @@ fn configure_safe_stdio_log_windows() {
 
 fn main() {
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
-    // hoặc `ZALUX_API_CHECK=1` / `ZALUX_API_WATCH=60`).
+    // hoặc `DPZALO_API_CHECK=1` / `DPZALO_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
@@ -367,12 +367,12 @@ fn main() {
 
     // Khởi tạo hệ thống ghi log (`tracing-subscriber`).
     // Trên Windows GUI (`windows_subsystem = "windows"`), ghi trực tiếp vào `<data_dir>/app.log`
-    // quay vòng 2 MB (trừ khi đặt `ZALUX_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
+    // quay vòng 2 MB (trừ khi đặt `DPZALO_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn"));
     #[cfg(target_os = "windows")]
     {
-        let use_file = std::env::var("ZALUX_STDERR").ok().as_deref() != Some("1")
+        let use_file = std::env::var("DPZALO_STDERR").ok().as_deref() != Some("1")
             && !selftest::is_headless_self_test();
         let file_writer = if use_file {
             zalo_app::default_data_dir().ok().and_then(|dir| {
@@ -431,15 +431,15 @@ fn main() {
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
-    let app_icon = image::load_from_memory(include_bytes!("../assets/zalux.png"))
+    let app_icon = image::load_from_memory(include_bytes!("../assets/dpzalo.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
-    // cửa sổ cuối cùng — Zalux mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
+    // cửa sổ cuối cùng — DPZalo mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(ui::icons::ZaluxAssets)
+        .with_assets(ui::icons::DPZaloAssets)
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
 
@@ -816,7 +816,7 @@ fn main() {
 #[test]
 fn lavapipe_selects_only_native_or_unqualified_manifest() {
     let dir = std::env::temp_dir().join(format!(
-        "zalux-lvp-{}-{}",
+        "dpzalo-lvp-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -845,7 +845,7 @@ mod stdio_log_tests {
     #[test]
     fn rotate_log_moves_oversized_file_to_old_and_keeps_small_file() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-log-rot-test-{}-{}",
+            "dpzalo-log-rot-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

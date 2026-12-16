@@ -120,7 +120,7 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 }
 
 /// Spawn `wl-copy`/`xclip`/`xsel` (Linux) — process độc lập giữ clipboard ngay cả
-/// sau khi Zalux thoát hoặc arboard bị drop. Trả `true` khi tool đã thực sự nhận
+/// sau khi DPZalo thoát hoặc arboard bị drop. Trả `true` khi tool đã thực sự nhận
 /// selection (không chỉ `spawn` thành công).
 #[cfg(target_os = "linux")]
 fn copy_text_via_clip_tool(text: &str) -> bool {
@@ -194,7 +194,7 @@ fn copy_text_via_clip_tool(text: &str) -> bool {
         let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(child)));
         let slot_bg = std::sync::Arc::clone(&slot);
         let spawned = std::thread::Builder::new()
-            .name(format!("zalux-clip-{bin}"))
+            .name(format!("dpzalo-clip-{bin}"))
             .spawn(move || {
                 let mut child = slot_bg.lock().ok().and_then(|mut g| g.take());
                 if let Some(child) = child.as_mut() {
@@ -318,9 +318,9 @@ fn write_paste_file(png: &[u8]) -> Option<std::path::PathBuf> {
     let ts = crate::system::unix_ms();
     for n in 0..16u32 {
         let name = if n == 0 {
-            format!("zalux-paste-{ts}.png")
+            format!("dpzalo-paste-{ts}.png")
         } else {
-            format!("zalux-paste-{ts}-{n}.png")
+            format!("dpzalo-paste-{ts}-{n}.png")
         };
         let path = dir.join(name);
         let mut opts = std::fs::OpenOptions::new();

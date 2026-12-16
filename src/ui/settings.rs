@@ -1,4 +1,4 @@
-//! Hộp thoại Thiết lập Zalux trên GPUI (5 tab:
+//! Hộp thoại Thiết lập DPZalo trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 use std::cell::Cell;
@@ -4539,7 +4539,7 @@ impl SettingsModalView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let logo_el: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        let logo_el: AnyElement = if let Some(logo) = media_cache::dpzalo_logo() {
             div()
                 .size(px(40.0))
                 .rounded(px(10.0))
@@ -5150,7 +5150,7 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát Zalux thừa)
+        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát DPZalo thừa)
         let shortcuts_card = div()
             .w_full()
             .p(px(10.0))
@@ -5845,7 +5845,7 @@ impl Render for SettingsModalView {
             this.close(cx);
         });
 
-        let header_logo: AnyElement = if let Some(logo) = media_cache::zalux_logo() {
+        let header_logo: AnyElement = if let Some(logo) = media_cache::dpzalo_logo() {
             img(ImageSource::Render(logo))
                 .size(px(28.0))
                 .rounded(px(7.0))

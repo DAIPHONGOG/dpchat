@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>io.zalux.ZaluxR</id>
-  <name>Zalux</name>
+  <id>local.dpzalo.DPZalo</id>
+  <name>DPZalo</name>
   <summary>Lightweight native Rust desktop client for Zalo</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
-      Zalux Rush is a native 120Hz GPU-accelerated Rust desktop client for Zalo
+      DPZalo is a native 120Hz GPU-accelerated Rust desktop client for Zalo
       built on GPUI, featuring 1-1 and group audio/video calls, full sync-v2
       history synchronization, ZStyle/RTF rendering, interactive group polls, and
       floating incoming call alerts.
     </p>
   </description>
-  <launchable type="desktop-id">zalux-r.desktop</launchable>
+  <launchable type="desktop-id">dpzalo.desktop</launchable>
   <provides>
-    <binary>zalux-r</binary>
+    <binary>dpzalo</binary>
   </provides>
   <categories>
     <category>Network</category>

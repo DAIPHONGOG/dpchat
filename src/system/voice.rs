@@ -139,7 +139,7 @@ impl VoiceSource {
             .fill(&mut random)
             .map_err(|_| "Không tạo được tệp phát tin thoại")?;
         let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("zalux-voice-{name}.{ext}"));
+        let path = std::env::temp_dir().join(format!("dpzalo-voice-{name}.{ext}"));
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -239,7 +239,7 @@ mod tests {
         let (url, encrypted, plain) = encrypted_voice();
         let source = VoiceSource::parse(&url).unwrap();
         let cached =
-            std::env::temp_dir().join(format!("zalux-voice-test-{}.aac", std::process::id()));
+            std::env::temp_dir().join(format!("dpzalo-voice-test-{}.aac", std::process::id()));
         fs::write(&cached, &encrypted).unwrap();
         let clip = source.prepare(&cached).unwrap();
         let path = clip.path().to_path_buf();

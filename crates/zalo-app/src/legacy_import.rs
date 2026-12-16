@@ -1,5 +1,5 @@
 //! Tự động quét toàn ổ cứng và nhập dữ liệu từ thư mục Zalo cũ vào DPZalo:
-//! - Hỗ trợ cả thư mục DPZalo / Zalux cũ (`zalo-lite.db`, `files\`, `thumbs\`)
+//! - Hỗ trợ cả thư mục DPZalo / DPZalo cũ (`zalo-lite.db`, `files\`, `thumbs\`)
 //!   lẫn thư mục Zalo PC chính thức (`Zalo Received Files`, `ZaloPC`, `ZaloData`).
 //! - An toàn tuyệt đối: chỉ sao chép & gộp sang thư mục dữ liệu DPZalo hiện tại,
 //!   không xoá hay chỉnh sửa dữ liệu gốc; có chống trùng lặp theo tên + kích thước.
@@ -15,7 +15,7 @@ use crate::db::{Db, LocalFileRow};
 /// Phân loại nguồn dữ liệu Zalo cũ phát hiện được.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacySourceKind {
-    /// Thư mục dữ liệu DPZalo hoặc Zalux cũ (có `zalo-lite.db`, `files\`, `thumbs\`).
+    /// Thư mục dữ liệu DPZalo hoặc DPZalo cũ (có `zalo-lite.db`, `files\`, `thumbs\`).
     DpZaloData,
     /// Thư mục `Zalo Received Files` (hoặc thư mục chứa ảnh/video/tài liệu Zalo cũ).
     ZaloReceivedFiles,
@@ -202,19 +202,19 @@ pub fn list_scannable_drives() -> Vec<PathBuf> {
     }
 }
 
-/// Các thư mục mặc định phổ biến của Zalo PC và DPZalo/Zalux cũ (ưu tiên quét trước).
+/// Các thư mục mặc định phổ biến của Zalo PC và DPZalo/DPZalo cũ (ưu tiên quét trước).
 fn well_known_legacy_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let b = PathBuf::from(local);
         out.push(b.join("ZaloPC"));
-        out.push(b.join("zalux-r"));
+        out.push(b.join("dpzalo"));
         out.push(b.join("DPZalo"));
     }
     if let Ok(roaming) = std::env::var("APPDATA") {
         let b = PathBuf::from(roaming);
         out.push(b.join("ZaloData"));
-        out.push(b.join("zalux-r"));
+        out.push(b.join("dpzalo"));
         out.push(b.join("DPZalo"));
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
@@ -231,7 +231,7 @@ fn detect_source_kind(dir: &Path) -> Option<LegacySourceKind> {
     if !dir.is_dir() {
         return None;
     }
-    // 1. Thư mục DPZalo / Zalux cũ: có `zalo-lite.db` trực tiếp hoặc `accounts/<uid>/zalo-lite.db`.
+    // 1. Thư mục DPZalo / DPZalo cũ: có `zalo-lite.db` trực tiếp hoặc `accounts/<uid>/zalo-lite.db`.
     if dir.join("zalo-lite.db").is_file() {
         return Some(LegacySourceKind::DpZaloData);
     }
@@ -418,7 +418,7 @@ where
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut dirs_scanned = 0usize;
 
-    // Pha 1: Kiểm tra tức thì các vị trí chuẩn của Zalo PC & DPZalo/Zalux
+    // Pha 1: Kiểm tra tức thì các vị trí chuẩn của Zalo PC & DPZalo/DPZalo
     for p in well_known_legacy_paths() {
         if cancel.load(Ordering::Relaxed) {
             return found;
@@ -561,7 +561,7 @@ where
 
         match src.kind {
             LegacySourceKind::DpZaloData => {
-                // 1. Gộp toàn bộ `zalo-lite.db` tìm thấy trong nguồn DPZalo/Zalux cũ
+                // 1. Gộp toàn bộ `zalo-lite.db` tìm thấy trong nguồn DPZalo/DPZalo cũ
                 for db_path_str in &src.db_files {
                     if cancel.load(Ordering::Relaxed) {
                         break;

@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! signal com.canonical.Unity.LauncherEntry.Update(s app_uri, a{sv} props)
-//!   app_uri = "application://zalux-r.desktop"
+//!   app_uri = "application://dpzalo.desktop"
 //!   props   = { "count": int64, "count-visible": bool }   (count != 0 → true)
 //!   path    = /com/canonical/unity/launcherentry/<pid>    (AppArmor snap-safe)
 //! ```
@@ -22,8 +22,8 @@
 //! (`appIconIndicators.js:756 lookupById(app.id)`); Plasma cũng match theo
 //! desktop id. Vì thế **app phải có .desktop** (window-backed app của GNOME có
 //! id `window:<n>`, không match được): `crate::system::appicon` cài
-//! `zalux-r.desktop` + icon hicolor khi chạy, id trùng WM_CLASS/app_id
-//! (`zalux-r`, tên binary) → shell gắn đúng icon.
+//! `dpzalo.desktop` + icon hicolor khi chạy, id trùng WM_CLASS/app_id
+//! (`dpzalo`, tên binary) → shell gắn đúng icon.
 //!
 //! Độ bền:
 //! - publisher poll `tray::unread_total()` (nguồn única, cùng static với bake
@@ -44,8 +44,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Nhận diện app — phải trùng id `.desktop`, `StartupWMClass` và WM_CLASS/app_id
-/// cửa sổ (binary name `zalux-r`). Sửa một chỗ nào đó phải sửa cả `appicon.rs`.
-pub const DESKTOP_ID: &str = "zalux-r.desktop";
+/// cửa sổ (binary name `dpzalo`). Sửa một chỗ nào đó phải sửa cả `appicon.rs`.
+pub const DESKTOP_ID: &str = "dpzalo.desktop";
 /// Tên bus mà dock (Dash-to-Dock/Ubuntu Dock) tự own khi sống; owner change
 /// của nó = dock (re)start → re-emit.
 pub const UNITY_NAME: &str = "com.canonical.Unity";
@@ -319,9 +319,9 @@ mod tests {
 
     #[test]
     fn app_uri_matches_desktop_id() {
-        assert_eq!(app_uri(), "application://zalux-r.desktop");
+        assert_eq!(app_uri(), "application://dpzalo.desktop");
         // Dash-to-dock strip scheme: `appUri.replace(/(^\w+:|^)\/\//, '')`
-        // → key = "zalux-r.desktop" — phải khớp DESKTOP_ID.
+        // → key = "dpzalo.desktop" — phải khớp DESKTOP_ID.
         let key = app_uri().replace("application://", "");
         assert_eq!(key, DESKTOP_ID);
     }

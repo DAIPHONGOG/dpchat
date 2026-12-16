@@ -473,7 +473,7 @@ fn merge_zinstant_giu_fallback_cuc_bo() {
 
 #[test]
 fn cache_sidecar_roundtrip() {
-    let dir = std::env::temp_dir().join(format!("zalux-rich-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dpzaloich-test-{}", std::process::id()));
     let url = "https://w.zalonydn.com/zinstant/data/1?data=html";
     assert_eq!(
         cache_path_for(&dir, url).file_name().unwrap().to_string_lossy(),
@@ -507,7 +507,7 @@ async fn hydrate_loi_mang_bao_err_giu_fallback() {
         source: RichSource::ZinstantLocal,
         ..Default::default()
     };
-    let dir = std::env::temp_dir().join(format!("zalux-rich-hydrate-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("dpzaloich-hydrate-{}", std::process::id()));
     let out = hydrate(&local, &dir).await;
     assert!(out.is_err(), "fetch lỗi phải trả Err để UI tắt nhãn chờ");
     assert!(out.err().unwrap().contains("fetch lỗi"), "lỗi phải từ fetch");

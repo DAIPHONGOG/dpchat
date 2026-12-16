@@ -7544,7 +7544,7 @@ fn download_media_batch_to_downloads(
 ) {
     let total = items.len();
     // Cụm media → tải vào MỘT thư mục con riêng trong thư mục tải xuống
-    // (`Downloads/Zalux <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy
+    // (`Downloads/DPZalo <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy
     // nguyên cụm một chỗ, không rải từng ảnh giữa các file tải khác.
     let thread_name = store
         .read(cx)

@@ -1063,7 +1063,7 @@ impl AppCore {
                     "group.log",
                     "ui.log",
                     "app.log.old",
-                    "zalux-packs.json",
+                    "dpzalo-packs.json",
                 ] {
                     if is_isolated_account_dir {
                         let removed = std::fs::remove_file(acct_dir.join(name));

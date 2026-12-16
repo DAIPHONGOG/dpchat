@@ -1,6 +1,6 @@
-# Cross-Platform Build & Packaging Guide (Zalux Rush — GPUI)
+# Cross-Platform Build & Packaging Guide (DPZalo — GPUI)
 
-Zalux (`zalux-r`) uses **GPUI** (`gpui-pre` + `gpui-component`) with pure Rust native GPU rendering across **Linux** (Wayland/X11 + Vulkan), **Windows** (Win32 + DirectX), and **macOS** (AppKit + Metal), sharing `crates/zalo-core`, `crates/zalo-app`, and `crates/zalo-media` with zero WebView or GTK dependencies.
+DPZalo (`dpzalo`) uses **GPUI** (`gpui-pre` + `gpui-component`) with pure Rust native GPU rendering across **Linux** (Wayland/X11 + Vulkan), **Windows** (Win32 + DirectX), and **macOS** (AppKit + Metal), sharing `crates/zalo-core`, `crates/zalo-app`, and `crates/zalo-media` with zero WebView or GTK dependencies.
 
 ## Platform Architecture Summary
 
@@ -8,7 +8,7 @@ Zalux (`zalux-r`) uses **GPUI** (`gpui-pre` + `gpui-component`) with pure Rust n
 | :--- | :--- | :--- | :--- |
 | UI Engine | GPUI (Wayland / X11 + Vulkan) | GPUI (Win32 + DirectX, `windows_subsystem = "windows"`) | GPUI (AppKit + Metal) |
 | System Tray | `ksni` (pure DBus StatusNotifierItem + 32px pixel badge) | Pure Win32 `Shell_NotifyIconW` (`windows-sys` + 32px DIB pixel badge) | App window lifecycle (`NSStatusItem` optional) |
-| Autostart | `~/.config/autostart/zalux-r.desktop` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/io.zalux.ZaluxR.plist` |
+| Autostart | `~/.config/autostart/dpzalo.desktop` | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | `~/Library/LaunchAgents/local.dpzalo.DPZalo.plist` |
 | Keyring | `sync-secret-service` (D-Bus) | `windows-native` (Credential Manager) | `apple-native` (Keychain) |
 | Data Dir | `$XDG_DATA_HOME/me.zalo.lite.unofficial` | `%APPDATA%\me.zalo.lite.unofficial` | `~/Library/Application Support/me.zalo.lite.unofficial` |
 | Camera Capture | `ffmpeg -f v4l2` (auto IR filter via sysfs/v4l2) | `ffmpeg -f dshow` (auto IR filter + UVC resolution scaling) | `ffmpeg -f avfoundation` |
@@ -43,22 +43,22 @@ sudo apt install -y libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x
 ```
 
 ### Windows (`x86_64-pc-windows-msvc`)
-1. Install **Visual Studio Build Tools** (Desktop development with C++), **CMake** (for `opus-sys`), **Strawberry Perl** + **NASM** (for `bundled-sqlcipher-vendored-openssl`), and **Inno Setup 6** (for `Zalux-Setup-x64.exe`).
+1. Install **Visual Studio Build Tools** (Desktop development with C++), **CMake** (for `opus-sys`), **Strawberry Perl** + **NASM** (for `bundled-sqlcipher-vendored-openssl`), and **Inno Setup 6** (for `DPZalo-Setup-x64.exe`).
 2. Install `ffmpeg` (`winget install Gyan.FFmpeg`) at runtime if using video calls / screen sharing.
-3. Build (`build.rs` embeds `assets/zalux.ico` into `zalux-r.exe` automatically via `embed-resource`):
+3. Build (`build.rs` embeds `assets/dpzalo.ico` into `dpzalo.exe` automatically via `embed-resource`):
    ```powershell
-   cargo build --release --bin zalux-r
-   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "packaging\windows\zalux.iss"
+   cargo build --release --bin dpzalo
+   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "packaging\windows\dpzalo.iss"
    ```
-   CI produces **both** `Zalux-Setup-x64.exe` (user-level install into `%LOCALAPPDATA%\Programs\Zalux` with Start Menu/Desktop shortcuts & Uninstaller — zero UAC) **and** `zalux-r-windows-x64.zip` (Portable + Auto-Updater payload).
+   CI produces **both** `DPZalo-Setup-x64.exe` (user-level install into `%LOCALAPPDATA%\Programs\DPZalo` with Start Menu/Desktop shortcuts & Uninstaller — zero UAC) **and** `dpzalo-windows-x64.zip` (Portable + Auto-Updater payload).
 
 ### macOS (`aarch64-apple-darwin` / `x86_64-apple-darwin`)
 1. Install Xcode Command Line Tools and `brew install opus pkg-config`.
 2. Build:
    ```bash
-   cargo build --release --bin zalux-r
+   cargo build --release --bin dpzalo
    ```
-   *(CI automatically converts `assets/zalux.png` into a Retina `Zalux.icns`, bundles `libopus.dylib` into `Zalux.app/Contents/Frameworks/`, ad-hoc signs the bundle, and produces both `Zalux-macos-<arch>.dmg` with an `/Applications` drag-and-drop shortcut and `Zalux-macos-<arch>.app.tar.gz` for in-app Auto-Updates).*
+   *(CI automatically converts `assets/dpzalo.png` into a Retina `DPZalo.icns`, bundles `libopus.dylib` into `DPZalo.app/Contents/Frameworks/`, ad-hoc signs the bundle, and produces both `DPZalo-macos-<arch>.dmg` with an `/Applications` drag-and-drop shortcut and `DPZalo-macos-<arch>.app.tar.gz` for in-app Auto-Updates).*
 
 ---
 

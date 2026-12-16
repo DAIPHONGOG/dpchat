@@ -4378,8 +4378,8 @@ impl GlobalModalsView {
                             } else {
                                 t(
                                     lang,
-                                    "Bấm \"Quét toàn ổ cứng\" để tự động tìm thư mục DPZalo/Zalux cũ, Zalo Received Files và ZaloPC, hoặc chọn thư mục thủ công.",
-                                    "Click \"Scan all drives\" to auto-discover legacy DPZalo/Zalux, Zalo Received Files and ZaloPC folders, or pick manually.",
+                                    "Bấm \"Quét toàn ổ cứng\" để tự động tìm thư mục DPZalo/DPZalo cũ, Zalo Received Files và ZaloPC, hoặc chọn thư mục thủ công.",
+                                    "Click \"Scan all drives\" to auto-discover legacy DPZalo/DPZalo, Zalo Received Files and ZaloPC folders, or pick manually.",
                                 )
                             }),
                     ),
@@ -4390,7 +4390,7 @@ impl GlobalModalsView {
                 let id_toggle = src.id.clone();
                 let (badge_text, badge_bg, badge_fg) = match src.kind {
                     api::LegacySourceKind::DpZaloData => (
-                        "DPZalo / Zalux",
+                        "DPZalo / DPZalo",
                         hexa(0x10b981, 0.16),
                         gpui::rgb(0x10b981),
                     ),
@@ -4577,8 +4577,8 @@ impl GlobalModalsView {
                     .text_color(pal.muted)
                     .child(t(
                         lang,
-                        "Hỗ trợ cả thư mục DPZalo/Zalux cũ (tin nhắn, hội thoại, tệp) và ZaloPC / Zalo Received Files (ảnh, video, tài liệu). Chỉ sao chép & gộp sang DPZalo, không xoá dữ liệu gốc.",
-                        "Supports both legacy DPZalo/Zalux (messages, chats, files) and ZaloPC / Zalo Received Files (photos, videos, documents). Copies and merges safely without deleting originals.",
+                        "Hỗ trợ cả thư mục DPZalo/DPZalo cũ (tin nhắn, hội thoại, tệp) và ZaloPC / Zalo Received Files (ảnh, video, tài liệu). Chỉ sao chép & gộp sang DPZalo, không xoá dữ liệu gốc.",
+                        "Supports both legacy DPZalo/DPZalo (messages, chats, files) and ZaloPC / Zalo Received Files (photos, videos, documents). Copies and merges safely without deleting originals.",
                     )),
             )
             // Hàng nút quét toàn ổ cứng + chọn thư mục thủ công

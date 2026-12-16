@@ -1,4 +1,4 @@
-//! Widget & hàm định dạng dùng chung cho toàn bộ giao diện GPUI của Zalux:
+//! Widget & hàm định dạng dùng chung cho toàn bộ giao diện GPUI của DPZalo:
 //! - Định dạng thời gian, kích thước tệp, thời lượng, chữ cái đầu avatar, màu avatar theo seed.
 //! - Phân tách `@mention` chuẩn UTF-16 & bộ phân tách URL + mã emoji Zalo.
 //! - Thành phần GPUI tái sử dụng: `render_avatar`, `render_async_img`, `render_sticker_img`,

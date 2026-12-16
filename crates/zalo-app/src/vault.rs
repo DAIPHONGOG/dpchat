@@ -55,7 +55,7 @@ pub fn allow_unencrypted_storage() -> bool {
         return true;
     }
     #[cfg(not(test))]
-    if std::env::var("ZALUX_ALLOW_UNENCRYPTED_STORAGE")
+    if std::env::var("DPZALO_ALLOW_UNENCRYPTED_STORAGE")
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false)
     {

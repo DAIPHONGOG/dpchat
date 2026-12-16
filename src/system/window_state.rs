@@ -78,7 +78,7 @@ pub fn position_is_sane(x: i32, y: i32, monitors: &[Rect]) -> bool {
     })
 }
 
-/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống Zalux Studio).
+/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống DPZalo Studio).
 pub fn default_quick_replies() -> Vec<String> {
     vec![
         "Anh/em đang bận chút, lát gọi lại nhé!".into(),
@@ -88,7 +88,7 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
-/// Tuỳ chọn shell + Thiết lập Zalux — file `shell-settings.json`.
+/// Tuỳ chọn shell + Thiết lập DPZalo — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
@@ -106,13 +106,13 @@ pub struct ShellSettings {
     pub notifications: bool,
     /// Ẩn nội dung tin nhắn trên thông báo hệ thống (chỉ hiện "Bạn có tin nhắn mới").
     pub notify_hide_preview: bool,
-    /// Hiện thông báo desktop ngay cả khi cửa sổ Zalux đang mở/focus.
+    /// Hiện thông báo desktop ngay cả khi cửa sổ DPZalo đang mở/focus.
     pub notify_when_focused: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
     /// Chỉ khởi động ẩn khi còn phiên và khay hệ thống khả dụng.
     pub start_minimized: bool,
-    /// Tự khởi động Zalux cùng phiên đăng nhập Linux (XDG autostart).
+    /// Tự khởi động DPZalo cùng phiên đăng nhập Linux (XDG autostart).
     pub autostart: bool,
     /// Tự động kiểm tra bản cập nhật mới từ GitHub Releases ở nền.
     pub auto_check_updates: bool,
@@ -124,13 +124,13 @@ pub struct ShellSettings {
     pub noti_sound: String,
     /// Tên file ringtone trong sounds dir ("" = ringtone mặc định).
     pub ringtone: String,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
+    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
     pub hide_typing: bool,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
+    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
     pub hide_delivered: bool,
-    /// Zalux Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
+    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
-    /// Zalux Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
+    /// DPZalo Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
     pub quick_replies: Vec<String>,
@@ -650,7 +650,7 @@ pub fn settings() -> ShellSettings {
         .unwrap_or_default()
 }
 
-/// Đồng bộ file XDG autostart (`~/.config/autostart/zalux-r.desktop`) trên Linux.
+/// Đồng bộ file XDG autostart (`~/.config/autostart/dpzalo.desktop`) trên Linux.
 #[cfg(target_os = "linux")]
 pub fn sync_autostart(enabled: bool) {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -676,7 +676,7 @@ pub fn sync_autostart(enabled: bool) {
     }
 }
 
-/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\Zalux` có đang tồn tại không.
+/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\DPZalo` có đang tồn tại không.
 #[cfg(target_os = "windows")]
 fn query_windows_autostart_enabled() -> Option<bool> {
     use std::os::windows::process::CommandExt as _;
@@ -718,7 +718,7 @@ pub fn sync_autostart(enabled: bool) {
     let _ = cmd.status();
 }
 
-/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/io.zalux.ZaluxR.plist`.
+/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/local.dpzalo.DPZalo.plist`.
 #[cfg(target_os = "macos")]
 pub fn sync_autostart(enabled: bool) {
     let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
@@ -775,7 +775,7 @@ fn persist_settings_tx() -> &'static std::sync::mpsc::Sender<PersistSettingsJob>
     TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<PersistSettingsJob>();
         let _ = std::thread::Builder::new()
-            .name("zalux-settings-io".to_string())
+            .name("dpzalo-settings-io".to_string())
             .spawn(move || {
                 while let Ok(mut job) = rx.recv() {
                     // Coalesce burst liên tiếp (vd bấm nút +/- liên tục) nhưng vẫn giữ mọi cờ sync
@@ -886,7 +886,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "zalux-shell-ws-{tag}-{}-{}",
+            "dpzalo-shell-ws-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

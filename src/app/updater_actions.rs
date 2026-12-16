@@ -254,7 +254,7 @@ pub fn start_download_update(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Áp dụng gói đã tải (atomic swap) và khởi động lại Zalux.
+/// Áp dụng gói đã tải (atomic swap) và khởi động lại DPZalo.
 pub fn apply_staged_update_and_restart(store: Entity<AppStore>, cx: &mut App) {
     let (release, staged_path, install_kind) = {
         let s = store.read(cx);

@@ -1,13 +1,13 @@
 name: Đề xuất tính năng (Feature Request)
-description: Đề xuất tính năng mới hoặc cải tiến giao diện/trải nghiệm sử dụng Zalux
+description: Đề xuất tính năng mới hoặc cải tiến giao diện/trải nghiệm sử dụng DPZalo
 title: "[Feature]: "
 labels: ["enhancement"]
 body:
   - type: markdown
     attributes:
       value: |
-        Cảm ơn bạn đã góp ý cho Zalux!
-        Vui lòng đọc [Quy chuẩn quyền riêng tư & phạm vi không tiếp nhận](https://github.com/todo-laterx/zalux-r/blob/main/CONTRIBUTING.md) trước khi gửi.
+        Cảm ơn bạn đã góp ý cho DPZalo!
+        Vui lòng đọc [Quy chuẩn quyền riêng tư & phạm vi không tiếp nhận](https://github.com/todo-laterx/dpzalo/blob/main/CONTRIBUTING.md) trước khi gửi.
         Dự án **không tiếp nhận** các yêu cầu vượt quyền riêng tư của người dùng khác (tìm tài khoản đã ẩn, vượt chặn kết bạn/nhắn tin, xem thông tin bị giới hạn) cũng như các tính năng spam, gửi tin hàng loạt hoặc nuôi tài khoản.
 
   - type: textarea
@@ -15,7 +15,7 @@ body:
     attributes:
       label: Vấn đề hoặc nhu cầu thực tế
       description: Tính năng này giúp giải quyết bất tiện nào trong quá trình sử dụng hằng ngày của bạn?
-      placeholder: "Ví dụ: Khi bật tự khởi động cùng máy, tôi muốn Zalux chỉ nằm gọn dưới khay hệ thống..."
+      placeholder: "Ví dụ: Khi bật tự khởi động cùng máy, tôi muốn DPZalo chỉ nằm gọn dưới khay hệ thống..."
     validations:
       required: true
 

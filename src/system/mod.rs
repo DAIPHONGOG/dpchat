@@ -276,7 +276,7 @@ mod tests {
     #[test]
     fn bundled_emoji_assets_extract_cleanly_to_fresh_dir() {
         let dir = std::env::temp_dir().join(format!(
-            "zalux-emoji-extract-test-{}-{}",
+            "dpzalo-emoji-extract-test-{}-{}",
             std::process::id(),
             unix_ms()
         ));

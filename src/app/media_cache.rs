@@ -735,10 +735,10 @@ pub fn decode_sprite_sticker(
     }
 }
 
-/// Logo Zalux nhúng sẵn dạng `Arc<RenderImage>`.
-pub fn zalux_logo() -> Option<Arc<RenderImage>> {
+/// Logo DPZalo nhúng sẵn dạng `Arc<RenderImage>`.
+pub fn dpzalo_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
-        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/zalux.png"), 0))
+        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/dpzalo.png"), 0))
         .clone()
 }
 

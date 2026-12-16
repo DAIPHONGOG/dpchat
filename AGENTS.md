@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Chuẩn kỹ thuật và quy ước phát triển cho **Zalux** (`zalux-r`). Tài liệu này áp dụng chung cho cả lập trình viên và công cụ hỗ trợ lập trình (AI coding agents) làm việc trên repository.
+Chuẩn kỹ thuật và quy ước phát triển cho **DPZalo** (`dpzalo`). Tài liệu này áp dụng chung cho cả lập trình viên và công cụ hỗ trợ lập trình (AI coding agents) làm việc trên repository.
 
 Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/`:
 - `.agents/rules/architecture.md` — Kiến trúc Pure Rust + GPUI, tách luồng UI, tối ưu RAM/media và đa nền tảng.
@@ -19,5 +19,5 @@ Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/`:
    cargo check
    cargo test
    cargo test -p zalo-app
-   cargo clippy --bin zalux-r -- -D clippy::correctness -D clippy::let_underscore_future
+   cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_future
    ```

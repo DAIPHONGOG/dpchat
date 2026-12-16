@@ -3258,7 +3258,7 @@ pub fn todo_from_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 }
 
 // ============================================================================
-// Quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/Zalux & ZaloPC)
+// Quét toàn ổ cứng & nhập dữ liệu từ thư mục Zalo cũ (DPZalo/DPZalo & ZaloPC)
 // ============================================================================
 
 pub fn open_legacy_import_modal(store: Entity<AppStore>, cx: &mut App) {
@@ -3435,7 +3435,7 @@ pub fn pick_legacy_folder_manual(store: Entity<AppStore>, cx: &mut App) {
     };
     let title = t(
         lang,
-        "Chọn thư mục dữ liệu Zalo cũ (DPZalo / Zalux / Zalo Received Files / ZaloPC)",
+        "Chọn thư mục dữ liệu Zalo cũ (DPZalo / DPZalo / Zalo Received Files / ZaloPC)",
         "Choose legacy Zalo data folder",
     )
     .to_string();
