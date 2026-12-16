@@ -1,13 +1,19 @@
 [package]
 name = "line-app"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "DPZalo LINE personal platform engine (SQLite cache + NUC bridge client)"
+description = "DPZalo Pure Rust LINE personal platform engine (direct Thrift Compact + SQLite)"
 license = "GPL-3.0-only"
 
 [dependencies]
 base64 = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+qrcodegen = "1.8"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip"] }
+ring = "0.17"
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

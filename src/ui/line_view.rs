@@ -1,11 +1,11 @@
-//! Giao diện LINE cá nhân Native GPUI bên trong DPZalo:
-//! - Khi chưa đăng nhập: màn hình quét QR LINE + hiển thị mã PIN 6 số E2EE + cấu hình NUC Bridge.
-//! - Khi đã đăng nhập: 2 cột Danh sách hội thoại LINE + Khung chat LINE + nút Gửi ảnh & Chụp màn hình.
+//! Giao diện LINE cá nhân Native GPUI kết nối TRỰC TIẾP (hoạt động từ bất cứ đâu giống Zalo):
+//! - Khi chưa đăng nhập: màn hình quét QR LINE trực tiếp + hiển thị mã PIN 6 số E2EE.
+//! - Khi đã đăng nhập: 2 cột Danh sách hội thoại LINE + Khung chat LINE.
 
 use base64::Engine as _;
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, AnyElement, App, Context, Entity, FontWeight, ImageSource, ObjectFit, Render,
+    div, img, px, AnyElement, Context, Entity, FontWeight, ImageSource, ObjectFit, Render,
     SharedString, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -20,7 +20,6 @@ const LINE_GREEN: u32 = 0x06C755;
 pub struct LineWorkspaceView {
     store: Entity<AppStore>,
     draft_input: Entity<InputState>,
-    bridge_input: Entity<InputState>,
     qr_cache_b64: String,
     qr_cache_img: Option<std::sync::Arc<gpui::RenderImage>>,
     _subs: Vec<Subscription>,
@@ -30,20 +29,6 @@ impl LineWorkspaceView {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Nhập tin nhắn LINE… (Enter để gửi)")
-        });
-        let initial_url = {
-            let s = store.read(cx);
-            if s.line_bridge_url.trim().is_empty() {
-                line_app::client::DEFAULT_BRIDGE_URL.to_string()
-            } else {
-                s.line_bridge_url.clone()
-            }
-        };
-        let bridge_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx)
-                .placeholder("http://192.168.5.200:8788");
-            st.set_value(initial_url, window, cx);
-            st
         });
 
         let mut subs = Vec::new();
@@ -67,7 +52,6 @@ impl LineWorkspaceView {
         Self {
             store,
             draft_input,
-            bridge_input,
             qr_cache_b64: String::new(),
             qr_cache_img: None,
             _subs: subs,
@@ -81,7 +65,6 @@ impl LineWorkspaceView {
         let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
         let dyn_img = image::load_from_memory(&raw).ok()?;
         let mut rgba = dyn_img.to_rgba8();
-        // GPUI RenderImage dùng định dạng BGRA
         for px_chunk in rgba.chunks_exact_mut(4) {
             px_chunk.swap(0, 2);
         }
@@ -94,7 +77,6 @@ impl LineWorkspaceView {
 
     fn render_login_screen(
         &mut self,
-        bridge_online: bool,
         status_msg: String,
         qr_b64: Option<String>,
         qr_pin: String,
@@ -102,15 +84,11 @@ impl LineWorkspaceView {
         pal: crate::ui::theme::Palette,
     ) -> AnyElement {
         let st_qr = self.store.clone();
-        let st_retry = self.store.clone();
-        let st_save = self.store.clone();
-        let bridge_inp = self.bridge_input.clone();
-
         let qr_render = qr_b64.as_deref().and_then(|b| self.decode_qr_image(b));
 
         let mut card = div()
-            .w(px(460.0))
-            .p(px(24.0))
+            .w(px(440.0))
+            .p(px(26.0))
             .rounded(px(16.0))
             .bg(pal.surface)
             .border_1()
@@ -119,7 +97,6 @@ impl LineWorkspaceView {
             .flex_col()
             .items_center()
             .gap(px(14.0))
-            // Logo LINE
             .child(
                 div()
                     .size(px(56.0))
@@ -142,22 +119,20 @@ impl LineWorkspaceView {
             )
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(if bridge_online {
-                        hexa(LINE_GREEN, 0.14)
-                    } else {
-                        hexa(0xf59e0b, 0.14)
-                    })
                     .text_size(px(12.0))
-                    .text_color(if bridge_online {
-                        gpui::rgb(LINE_GREEN)
-                    } else {
-                        gpui::rgb(0xf59e0b)
-                    })
+                    .text_color(pal.muted)
+                    .child("Kết nối trực tiếp máy chủ LINE · Hoạt động từ bất cứ đâu giống Zalo"),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(8.0))
+                    .bg(hexa(LINE_GREEN, 0.14))
+                    .text_size(px(12.0))
+                    .text_color(gpui::rgb(LINE_GREEN))
                     .child(if status_msg.is_empty() {
-                        "Sẵn sàng kết nối NUC LINE Bridge".to_string()
+                        "Bấm Tạo mã QR rồi quét bằng app LINE trên điện thoại".to_string()
                     } else {
                         status_msg
                     }),
@@ -173,7 +148,7 @@ impl LineWorkspaceView {
                     .border_color(pal.border)
                     .child(
                         img(ImageSource::Render(qr_img))
-                            .size(px(210.0))
+                            .size(px(216.0))
                             .object_fit(ObjectFit::Contain),
                     ),
             );
@@ -208,99 +183,28 @@ impl LineWorkspaceView {
             );
         }
 
-        card = card
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("line-btn-qr-start")
-                            .px(px(16.0))
-                            .py(px(9.0))
-                            .rounded(px(10.0))
-                            .bg(gpui::rgb(LINE_GREEN))
-                            .text_size(px(13.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(0xffffff))
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                line_actions::line_start_qr(st_qr.clone(), cx);
-                            })
-                            .child(if qr_busy {
-                                "Đang tạo mã QR…"
-                            } else {
-                                "Tạo mã QR đăng nhập LINE"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("line-btn-check-bridge")
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .rounded(px(10.0))
-                            .bg(pal.surface2)
-                            .border_1()
-                            .border_color(pal.border)
-                            .text_size(px(12.5))
-                            .text_color(pal.text)
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(pal.hover_subtle))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                line_actions::line_check_health_and_sync(st_retry.clone(), cx);
-                            })
-                            .child("Kiểm tra NUC"),
-                    ),
-            )
-            // Cấu hình địa chỉ NUC Bridge
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(10.0))
-                    .border_t_1()
-                    .border_color(pal.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(pal.muted)
-                            .child("Địa chỉ cầu nối NUC LINE Bridge:"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().child(Input::new(&self.bridge_input)))
-                            .child(
-                                div()
-                                    .id("line-save-bridge-url")
-                                    .px(px(11.0))
-                                    .py(px(7.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface2)
-                                    .border_1()
-                                    .border_color(pal.border)
-                                    .text_size(px(12.0))
-                                    .text_color(pal.text)
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.hover_subtle))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        let u = bridge_inp.read(cx).value().to_string();
-                                        line_actions::line_save_bridge_url(st_save.clone(), u, cx);
-                                    })
-                                    .child("Lưu"),
-                            ),
-                    ),
-            );
+        card = card.child(
+            div()
+                .id("line-btn-qr-start")
+                .px(px(18.0))
+                .py(px(9.5))
+                .rounded(px(10.0))
+                .bg(gpui::rgb(LINE_GREEN))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(gpui::rgb(0xffffff))
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.9))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    line_actions::line_start_qr(st_qr.clone(), cx);
+                })
+                .child(if qr_busy {
+                    "Đang tạo mã QR…"
+                } else {
+                    "Tạo mã QR đăng nhập LINE"
+                }),
+        );
 
         div()
             .flex_1()
@@ -318,7 +222,6 @@ impl Render for LineWorkspaceView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             pal,
-            bridge_online,
             logged_in,
             profile,
             status_msg,
@@ -332,7 +235,6 @@ impl Render for LineWorkspaceView {
             let s = self.store.read(cx);
             (
                 palette(&s.shell_settings.theme),
-                s.line_bridge_online,
                 s.line_logged_in,
                 s.line_profile.clone(),
                 s.line_status_msg.clone(),
@@ -346,14 +248,7 @@ impl Render for LineWorkspaceView {
         };
 
         if !logged_in {
-            return self.render_login_screen(
-                bridge_online,
-                status_msg,
-                qr_b64,
-                qr_pin,
-                qr_busy,
-                pal,
-            );
+            return self.render_login_screen(status_msg, qr_b64, qr_pin, qr_busy, pal);
         }
 
         let my_name = profile
@@ -381,7 +276,7 @@ impl Render for LineWorkspaceView {
                     .p(px(18.0))
                     .text_size(px(12.5))
                     .text_color(pal.muted)
-                    .child("Chưa có hội thoại LINE nào. Bấm Làm mới để đồng bộ từ NUC."),
+                    .child("Chưa có hội thoại LINE nào. Bấm Làm mới để đồng bộ trực tiếp."),
             );
         } else {
             for (idx, c) in convs.iter().enumerate() {
@@ -646,8 +541,6 @@ impl Render for LineWorkspaceView {
                 );
             }
 
-            let st_img = self.store.clone();
-            let st_ss = self.store.clone();
             let st_send_btn = self.store.clone();
             let draft_ref = self.draft_input.clone();
 
@@ -686,38 +579,6 @@ impl Render for LineWorkspaceView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("line-btn-img")
-                                .size(px(32.0))
-                                .rounded(px(8.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(pal.hover_subtle))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    line_actions::line_pick_and_send_image(st_img.clone(), cx);
-                                })
-                                .child(icon(IconKind::Image, 17.0, pal.muted)),
-                        )
-                        .child(
-                            div()
-                                .id("line-btn-screenshot")
-                                .size(px(32.0))
-                                .rounded(px(8.0))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(pal.hover_subtle))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    line_actions::line_screenshot_and_send(st_ss.clone(), true, cx);
-                                })
-                                .child(icon(IconKind::Screenshot, 17.0, pal.muted)),
-                        )
                         .child(div().flex_1().child(Input::new(&self.draft_input)))
                         .child(
                             div()

@@ -503,7 +503,7 @@ impl AppStore {
             legacy_import_report: None,
             legacy_cancel: None,
             active_platform: PlatformKind::Zalo,
-            line_bridge_url: line_app::client::DEFAULT_BRIDGE_URL.to_string(),
+            line_bridge_url: String::new(),
             line_bridge_online: false,
             line_logged_in: false,
             line_profile: None,
