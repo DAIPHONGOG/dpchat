@@ -653,7 +653,7 @@ impl LineDirectClient {
             }
         }
 
-        // Bổ sung tên hiển thị cho liên hệ 1-1 (`getContacts`)
+        // Bổ sung tên hiển thị cho liên hệ 1-1 (`getContacts`) và lưu cache `line_contacts`
         if !user_mids.is_empty() {
             let mut c_args = BTreeMap::new();
             c_args.insert(
@@ -668,6 +668,7 @@ impl LineDirectClient {
                 .await
             {
                 if let Some(list) = cr.get(&0).and_then(TVal::as_list) {
+                    let mut cached_contacts = Vec::new();
                     for c in list {
                         let mid = c.field(1).and_then(TVal::as_str).unwrap_or("");
                         let overridden = c.field(34).and_then(TVal::as_str).unwrap_or("");
@@ -683,13 +684,22 @@ impl LineDirectClient {
                             .filter(|s| !s.is_empty())
                             .or_else(|| c.field(26).and_then(TVal::as_str))
                             .unwrap_or("");
+                        let avatar = format_line_avatar(pic);
+                        if !mid.is_empty() && (!name.is_empty() || !avatar.is_empty()) {
+                            cached_contacts.push((
+                                mid.to_string(),
+                                name.to_string(),
+                                avatar.clone(),
+                            ));
+                        }
                         if let Some(item) = parsed.iter_mut().find(|x| x.id == mid) {
                             if !name.is_empty() {
                                 item.name = name.to_string();
                             }
-                            item.avatar = format_line_avatar(pic);
+                            item.avatar = avatar;
                         }
                     }
+                    db.upsert_contacts(&cached_contacts);
                 }
             }
         }
@@ -766,6 +776,8 @@ impl LineDirectClient {
                 .await;
             out.push(raw.msg);
         }
+        self.populate_sender_names(auth_token, my_mid, db, &mut out)
+            .await;
         out.sort_by_key(|m| m.ts);
         Ok(out)
     }
@@ -1203,6 +1215,25 @@ impl LineDirectClient {
                         raw.msg.text = "[Hình ảnh]".to_string();
                     }
                 }
+            } else if raw.content_type == 2 {
+                if let Some(km) = val.get("keyMaterial").and_then(|v| v.as_str()) {
+                    if !km.is_empty() && !raw.obs_oid.is_empty() {
+                        let sid = if raw.obs_sid.is_empty() {
+                            "emv"
+                        } else {
+                            raw.obs_sid.as_str()
+                        };
+                        raw.msg.media_url = format!(
+                            "line-e2ee-vid://{}|{}|{}|{}",
+                            sid, raw.obs_oid, raw.msg.id, km
+                        );
+                        raw.msg.text = if raw.duration_ms > 0 {
+                            format!("[Video {}]", format_duration_ms(raw.duration_ms))
+                        } else {
+                            "[Video]".to_string()
+                        };
+                    }
+                }
             } else if raw.content_type == 14 {
                 if let Some(fname) = val.get("fileName").and_then(|v| v.as_str()) {
                     if !fname.is_empty() {
@@ -1213,7 +1244,74 @@ impl LineDirectClient {
         }
     }
 
-    /// Tải và giải mã ảnh E2EE từ LINE OBS bằng `keyMaterial` + `X-Talk-Meta`.
+    /// Điền tên người gửi (`sender_name`) cho tin nhắn (đặc biệt hữu ích trong nhóm chat)
+    /// từ bảng `line_contacts`, tự gọi `getContacts` 1 lượt cho các MID chưa có cache.
+    async fn populate_sender_names(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        db: &LineDb,
+        msgs: &mut [LineMessage],
+    ) {
+        let mut missing = Vec::new();
+        for m in msgs.iter() {
+            if m.mine || m.sender_id.is_empty() || m.sender_id == my_mid || !m.sender_name.is_empty() {
+                continue;
+            }
+            if db.get_contact_name(&m.sender_id).is_none()
+                && !missing.iter().any(|x| x == &m.sender_id)
+            {
+                missing.push(m.sender_id.clone());
+            }
+        }
+        if !missing.is_empty() {
+            let mut c_args = BTreeMap::new();
+            c_args.insert(
+                2,
+                TVal::List(
+                    CT_BINARY,
+                    missing.into_iter().take(50).map(TVal::Str).collect(),
+                ),
+            );
+            if let Ok(cr) = self
+                .thrift_call(PATH_TALK, "getContacts", &c_args, Some(auth_token), None)
+                .await
+            {
+                if let Some(list) = cr.get(&0).and_then(TVal::as_list) {
+                    let mut rows = Vec::new();
+                    for c in list {
+                        let mid = c.field(1).and_then(TVal::as_str).unwrap_or("");
+                        let overridden = c.field(34).and_then(TVal::as_str).unwrap_or("");
+                        let display = c.field(22).and_then(TVal::as_str).unwrap_or("");
+                        let name = if !overridden.trim().is_empty() {
+                            overridden
+                        } else {
+                            display
+                        };
+                        let pic = c
+                            .field(24)
+                            .and_then(TVal::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| c.field(26).and_then(TVal::as_str))
+                            .unwrap_or("");
+                        if !mid.is_empty() && !name.is_empty() {
+                            rows.push((mid.to_string(), name.to_string(), format_line_avatar(pic)));
+                        }
+                    }
+                    db.upsert_contacts(&rows);
+                }
+            }
+        }
+        for m in msgs.iter_mut() {
+            if !m.mine && m.sender_name.is_empty() && !m.sender_id.is_empty() {
+                if let Some(name) = db.get_contact_name(&m.sender_id) {
+                    m.sender_name = name;
+                }
+            }
+        }
+    }
+
+    /// Tải và giải mã media E2EE (ảnh/video/preview) từ LINE OBS bằng `keyMaterial` + `X-Talk-Meta`.
     pub async fn download_e2ee_obs_media(
         &self,
         auth_token: &str,
@@ -1221,23 +1319,28 @@ impl LineDirectClient {
         sid: &str,
         oid: &str,
         key_material_b64: &str,
+        preview: bool,
     ) -> Result<Vec<u8>, String> {
-        // Đóng gói TBinaryProtocol struct { field 4 (STRING): msg_id, field 27 (LIST<STRUCT>): [] }
         let mut bin = Vec::with_capacity(msg_id.len() + 20);
-        bin.push(11); // TType::STRING
+        bin.push(11);
         bin.extend_from_slice(&4i16.to_be_bytes());
         bin.extend_from_slice(&(msg_id.len() as i32).to_be_bytes());
         bin.extend_from_slice(msg_id.as_bytes());
-        bin.push(15); // TType::LIST
+        bin.push(15);
         bin.extend_from_slice(&27i16.to_be_bytes());
-        bin.push(12); // elem TType::STRUCT
+        bin.push(12);
         bin.extend_from_slice(&0i32.to_be_bytes());
-        bin.push(0); // STOP
+        bin.push(0);
         let msg_b64 = base64::engine::general_purpose::STANDARD.encode(bin);
         let talk_meta_json = serde_json::json!({ "message": msg_b64 }).to_string();
         let talk_meta = base64::engine::general_purpose::STANDARD.encode(talk_meta_json.as_bytes());
 
-        let url = format!("{LINE_OBS_HOST}/r/talk/{sid}/{oid}");
+        let oid_path = if preview {
+            format!("{oid}__ud-preview")
+        } else {
+            oid.to_string()
+        };
+        let url = format!("{LINE_OBS_HOST}/r/talk/{sid}/{oid_path}");
         let resp = self
             .http
             .get(&url)
@@ -1251,15 +1354,64 @@ impl LineDirectClient {
             .header("x-talk-meta", talk_meta)
             .send()
             .await
-            .map_err(|e| format!("Lỗi tải ảnh E2EE từ LINE OBS: {e}"))?;
+            .map_err(|e| format!("Lỗi tải media E2EE từ LINE OBS: {e}"))?;
         if !resp.status().is_success() {
             return Err(format!("LINE OBS E2EE trả HTTP {}", resp.status()));
         }
         let enc_bytes = resp
             .bytes()
             .await
-            .map_err(|e| format!("Lỗi đọc dữ liệu ảnh E2EE: {e}"))?;
+            .map_err(|e| format!("Lỗi đọc dữ liệu media E2EE: {e}"))?;
         e2ee::decrypt_media_by_key_material(&enc_bytes, key_material_b64)
+    }
+
+    /// Tải hình Sticker PNG thật từ CDN LINE theo `STKID`.
+    pub async fn download_sticker_png(&self, stkid: &str) -> Result<Vec<u8>, String> {
+        let clean: String = stkid.chars().filter(|c| c.is_ascii_digit()).collect();
+        if clean.is_empty() {
+            return Err("STKID không hợp lệ".into());
+        }
+        let urls = [
+            format!("https://stickershop.line-scdn.net/stickershop/v1/sticker/{clean}/android/sticker.png"),
+            format!("https://stickershop.line-scdn.net/stickershop/v1/sticker/{clean}/iPhone/sticker@2x.png"),
+        ];
+        for u in urls {
+            if let Ok(resp) = self.http.get(&u).send().await {
+                if resp.status().is_success() {
+                    if let Ok(bytes) = resp.bytes().await {
+                        if bytes.len() > 64 {
+                            return Ok(bytes.to_vec());
+                        }
+                    }
+                }
+            }
+        }
+        Err(format!("Không tải được Sticker LINE #{clean}"))
+    }
+
+    /// Tải ảnh đại diện (Avatar) liên hệ hoặc nhóm LINE từ `obs.line-scdn.net`.
+    pub async fn download_avatar_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        if !url.starts_with("http") {
+            return Err("URL avatar không hợp lệ".into());
+        }
+        let resp = self
+            .http
+            .get(url)
+            .header("user-agent", LINE_USER_AGENT)
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải avatar LINE: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Avatar LINE trả HTTP {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc avatar LINE: {e}"))?;
+        if bytes.len() < 64 {
+            return Err("Avatar LINE rỗng".into());
+        }
+        Ok(bytes.to_vec())
     }
 
     /// Tải dữ liệu ảnh của một tin nhắn từ LINE OBS (`https://obs.line-apps.com/r/talk/m/{id}`).
@@ -1419,6 +1571,8 @@ impl LineDirectClient {
                 }
             }
         }
+        self.populate_sender_names(auth_token, my_mid, db, &mut msgs)
+            .await;
         Ok((max_rev, msgs))
     }
 
@@ -1698,6 +1852,14 @@ struct RawTalkMessage {
     chunks: Vec<Vec<u8>>,
     obs_oid: String,
     obs_sid: String,
+    duration_ms: i64,
+}
+
+fn format_duration_ms(ms: i64) -> String {
+    let total_sec = (ms / 1000).max(0);
+    let m = total_sec / 60;
+    let s = total_sec % 60;
+    format!("{m:02}:{s:02}")
 }
 
 fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMessage {
@@ -1739,6 +1901,8 @@ fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> Raw
     let mut spec_version = 2i32;
     let mut obs_oid = String::new();
     let mut obs_sid = String::new();
+    let mut stkid = String::new();
+    let mut duration_ms = 0i64;
     if let Some(TVal::Map(_, _, entries)) = v.field(18) {
         for (k, val) in entries {
             let ks = k.as_str().unwrap_or("");
@@ -1747,6 +1911,12 @@ fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> Raw
                 "FILE_NAME" if !vs.is_empty() => file_name = vs.to_string(),
                 "OID" if !vs.is_empty() => obs_oid = vs.to_string(),
                 "SID" if !vs.is_empty() => obs_sid = vs.to_string(),
+                "STKID" if !vs.is_empty() => stkid = vs.to_string(),
+                "DURATION" if !vs.is_empty() => {
+                    if let Ok(d) = vs.parse::<i64>() {
+                        duration_ms = d;
+                    }
+                }
                 "e2eeVersion" if !vs.is_empty() => {
                     is_e2ee_meta = true;
                     if let Ok(sv) = vs.parse::<i32>() {
@@ -1758,14 +1928,23 @@ fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> Raw
         }
     }
     let is_e2ee = has_e2ee_chunks || is_e2ee_meta;
-    let media_url = if ctype == 1 && !id.is_empty() {
-        if is_e2ee {
-            format!("line-e2ee-obs://{id}")
-        } else {
-            format!("line-obs://{id}")
+    let media_url = match ctype {
+        1 if !id.is_empty() => {
+            if is_e2ee {
+                format!("line-e2ee-obs://{id}")
+            } else {
+                format!("line-obs://{id}")
+            }
         }
-    } else {
-        String::new()
+        2 if !id.is_empty() => {
+            if is_e2ee {
+                format!("line-e2ee-obs-vid://{id}")
+            } else {
+                format!("line-obs-vid://{id}")
+            }
+        }
+        7 if !stkid.is_empty() => format!("line-stk://{stkid}"),
+        _ => String::new(),
     };
 
     let (msg_type, text) = match ctype {
@@ -1779,7 +1958,14 @@ fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> Raw
                 "[Hình ảnh]".into()
             },
         ),
-        2 => ("video".to_string(), "[Video]".into()),
+        2 => (
+            "video".to_string(),
+            if duration_ms > 0 {
+                format!("[Video {}]", format_duration_ms(duration_ms))
+            } else {
+                "[Video]".into()
+            },
+        ),
         3 => ("voice".to_string(), "[Tin nhắn thoại]".into()),
         7 => ("sticker".to_string(), "[Sticker]".into()),
         14 => (
@@ -1824,6 +2010,7 @@ fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> Raw
         chunks,
         obs_oid,
         obs_sid,
+        duration_ms,
     }
 }
 
@@ -1996,6 +2183,7 @@ fn is_retryable_long_poll_err(err: &str) -> bool {
         || lower.contains("phản hồi rỗng")
 }
 
+#[cfg(test)]
 fn generate_x25519_public_key() -> [u8; 32] {
     e2ee::generate_x25519_keypair().1
 }

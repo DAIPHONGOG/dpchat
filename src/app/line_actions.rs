@@ -392,6 +392,11 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
             Ok(Ok(list)) => {
                 let unread = line_core().db.total_unread();
                 let count = list.len();
+                let avatars: Vec<(String, String)> = list
+                    .iter()
+                    .filter(|c| !c.avatar.is_empty())
+                    .map(|c| (c.id.clone(), c.avatar.clone()))
+                    .collect();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_conversations = list;
@@ -399,6 +404,7 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
                         s.line_status_msg = format!("Đã đồng bộ {count} hội thoại LINE");
                         cx.notify();
                     });
+                    prefetch_line_avatars(store.clone(), avatars, cx);
                 });
             }
             Ok(Err(err)) => {
@@ -415,15 +421,18 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Chọn 1 hội thoại LINE: hiện ngay tin nhắn cục bộ trong `line.db` rồi đồng bộ trực tiếp từ LINE.
+/// Chọn 1 hội thoại LINE: hiện ngay tin nhắn cục bộ trong `line.db`, đồng bộ trực tiếp từ LINE
+/// và tự động tải/giải mã nền hình ảnh, thumbnail video & sticker để hiển thị trực tiếp trong khung chat.
 pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) {
     let cached = line_core().db.messages_for(&chat_id, 60);
     line_core().db.mark_conversation_read(&chat_id);
     let unread = line_core().db.total_unread();
+    let cached_for_media = cached.clone();
     store.update(cx, |s, cx| {
         s.line_active_chat = Some(chat_id.clone());
         s.line_album_open = false;
         s.line_active_album = None;
+        s.line_selected_imgs.clear();
         s.line_messages = cached;
         for c in &mut s.line_conversations {
             if c.id == chat_id {
@@ -433,11 +442,13 @@ pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) 
         s.line_unread_total = unread;
         cx.notify();
     });
+    prefetch_line_chat_media(store.clone(), chat_id.clone(), cached_for_media, cx);
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let cid = chat_id.clone();
         let res = spawn_bg(async move { line_core().sync_messages(&cid, 60).await }).await;
         if let Ok(Ok(msgs)) = res {
+            let msgs_for_media = msgs.clone();
             let _ = cx.update(|cx| {
                 store.update(cx, |s, cx| {
                     if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
@@ -445,7 +456,374 @@ pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) 
                         cx.notify();
                     }
                 });
+                prefetch_line_chat_media(store.clone(), chat_id, msgs_for_media, cx);
             });
+        }
+    })
+    .detach();
+}
+
+/// Tải nền ảnh đại diện (Avatar) của danh sách hội thoại LINE vào `media-cache/`.
+fn prefetch_line_avatars(
+    store: Entity<AppStore>,
+    avatars: Vec<(String, String)>,
+    cx: &mut App,
+) {
+    if avatars.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        for (cid, url) in avatars.into_iter().take(40) {
+            let key = format!("av:{cid}");
+            let already = store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
+            if already {
+                continue;
+            }
+            let cid_c = cid.clone();
+            let url_c = url.clone();
+            if let Ok(Ok(path)) = spawn_bg(async move {
+                line_core().cache_avatar_jpg(&cid_c, &url_c).await
+            })
+            .await
+            {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_media_thumbs.insert(key, path);
+                        cx.notify();
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Tải & giải mã nền hình ảnh, ảnh bìa video và sticker cho phòng chat LINE đang mở.
+pub fn prefetch_line_chat_media(
+    store: Entity<AppStore>,
+    chat_id: String,
+    msgs: Vec<line_app::LineMessage>,
+    cx: &mut App,
+) {
+    if msgs.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        // Ưu tiên tải từ tin mới nhất ngược lên (tối đa 40 mục media/lần mở phòng)
+        for m in msgs.into_iter().rev().take(60) {
+            let still_active = store.read_with(cx, |s, _| {
+                s.line_active_chat.as_deref() == Some(chat_id.as_str())
+            });
+            if !still_active {
+                break;
+            }
+            if m.msg_type == "image"
+                && (m.media_url.starts_with("line-e2ee-img://")
+                    || m.media_url.starts_with("line-obs://"))
+            {
+                let key = m.id.clone();
+                let already = store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
+                if already {
+                    continue;
+                }
+                let mid = m.id.clone();
+                let murl = m.media_url.clone();
+                if let Ok(Ok(path)) = spawn_bg(async move {
+                    line_core()
+                        .cache_message_image_preview_jpg(&mid, &murl)
+                        .await
+                })
+                .await
+                {
+                    let _ = cx.update(|cx| {
+                        store.update(cx, |s, cx| {
+                            s.line_media_thumbs.insert(key, path);
+                            cx.notify();
+                        });
+                    });
+                }
+            } else if m.msg_type == "video"
+                && (m.media_url.starts_with("line-e2ee-vid://")
+                    || m.media_url.starts_with("line-obs-vid://"))
+            {
+                let key = m.id.clone();
+                let already = store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
+                if already {
+                    continue;
+                }
+                let mid = m.id.clone();
+                let murl = m.media_url.clone();
+                if let Ok(Ok(path)) = spawn_bg(async move {
+                    line_core().cache_video_thumb_jpg(&mid, &murl).await
+                })
+                .await
+                {
+                    let _ = cx.update(|cx| {
+                        store.update(cx, |s, cx| {
+                            s.line_media_thumbs.insert(key, path);
+                            cx.notify();
+                        });
+                    });
+                }
+            } else if m.msg_type == "sticker" {
+                if let Some(stkid) = m.media_url.strip_prefix("line-stk://") {
+                    let key = format!("stk:{stkid}");
+                    let already =
+                        store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
+                    if already {
+                        continue;
+                    }
+                    let stk_owned = stkid.to_string();
+                    if let Ok(Ok(path)) = spawn_bg(async move {
+                        line_core().cache_sticker_png(&stk_owned).await
+                    })
+                    .await
+                    {
+                        let _ = cx.update(|cx| {
+                            store.update(cx, |s, cx| {
+                                s.line_media_thumbs.insert(key, path);
+                                cx.notify();
+                            });
+                        });
+                    }
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+/// Mở xem ảnh LINE ở độ phân giải gốc (tải bản gốc `.jpg` vào cache rồi mở bằng trình xem ảnh hệ thống).
+pub fn line_open_message_image_full(
+    store: Entity<AppStore>,
+    msg_id: String,
+    media_url: String,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mid = msg_id.clone();
+        let murl = media_url.clone();
+        let res = spawn_bg(async move {
+            line_core().cache_message_image_full_jpg(&mid, &murl).await
+        })
+        .await;
+        match res {
+            Ok(Ok(path)) => {
+                crate::app::open_local(&path.to_string_lossy());
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi mở ảnh LINE: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Tải & giải mã tệp Video `.mp4` từ LINE rồi mở phát ngay.
+pub fn line_play_video(
+    store: Entity<AppStore>,
+    msg_id: String,
+    media_url: String,
+    cx: &mut App,
+) {
+    let already = store.update(cx, |s, cx| {
+        if s.line_video_loading.contains(&msg_id) {
+            return true;
+        }
+        s.line_video_loading.insert(msg_id.clone());
+        s.show_toast("Đang tải & giải mã video LINE (.mp4)…", false, cx);
+        cx.notify();
+        false
+    });
+    if already {
+        return;
+    }
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mid = msg_id.clone();
+        let murl = media_url.clone();
+        let res = spawn_bg(async move { line_core().cache_video_mp4(&mid, &murl).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.line_video_loading.remove(&msg_id);
+                cx.notify();
+            });
+        });
+        match res {
+            Ok(Ok(path)) => {
+                crate::app::open_local(&path.to_string_lossy());
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi tải video LINE: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Lưu Video LINE ra tệp `.mp4` người dùng chọn.
+pub fn line_save_video_mp4(
+    store: Entity<AppStore>,
+    msg_id: String,
+    media_url: String,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let default_name = format!("line_video_{msg_id}.mp4");
+        let dest = spawn_bg(async move {
+            rfd::AsyncFileDialog::new()
+                .set_title("Lưu video LINE (.mp4)")
+                .set_file_name(&default_name)
+                .add_filter("MP4 Video", &["mp4"])
+                .save_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(mut dest_path) = dest else {
+            return;
+        };
+        if dest_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|e| !e.eq_ignore_ascii_case("mp4"))
+            .unwrap_or(true)
+        {
+            dest_path.set_extension("mp4");
+        }
+        let d_clone = dest_path.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .save_video_to_mp4(&msg_id, &media_url, &d_clone)
+                .await
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {
+                let p_str = dest_path.to_string_lossy().to_string();
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Đã lưu video LINE: {p_str}"), false, cx);
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi lưu video LINE: {e}"), true, cx);
+                    });
+                });
+            }
+        }
+    })
+    .detach();
+}
+
+/// Bật/tắt chọn 1 ảnh trong khung chat LINE để tải `.jpg` hàng loạt.
+pub fn line_toggle_select_img(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if !s.line_selected_imgs.remove(&msg_id) {
+            s.line_selected_imgs.insert(msg_id);
+        }
+        cx.notify();
+    });
+}
+
+/// Bỏ chọn toàn bộ ảnh đang chọn trên khung chat LINE.
+pub fn line_clear_selected_imgs(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_selected_imgs.clear();
+        cx.notify();
+    });
+}
+
+/// Tải toàn bộ các ảnh đã chọn trong khung chat LINE vào 1 thư mục ở định dạng `.jpg`.
+pub fn line_download_selected_images(store: Entity<AppStore>, cx: &mut App) {
+    let items: Vec<(String, String)> = {
+        let s = store.read(cx);
+        s.line_messages
+            .iter()
+            .filter(|m| s.line_selected_imgs.contains(&m.id))
+            .map(|m| (m.id.clone(), m.media_url.clone()))
+            .collect()
+    };
+    if items.is_empty() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let folder = spawn_bg(async move {
+            crate::app::pick_folder_native("Chọn thư mục lưu các ảnh LINE đã chọn (.jpg)", None)
+                .await
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(dir) = folder else {
+            return;
+        };
+        let dest = std::path::PathBuf::from(&dir);
+        let dest_c = dest.clone();
+        let count_req = items.len();
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.show_toast(format!("Đang tải {count_req} ảnh LINE sang .jpg…"), false, cx);
+            });
+        });
+        let res = spawn_bg(async move {
+            line_core()
+                .download_selected_images_jpg(&items, &dest_c)
+                .await
+        })
+        .await;
+        match res {
+            Ok(Ok(ok_n)) => {
+                let d_str = dest.to_string_lossy().to_string();
+                crate::app::open_local(&d_str);
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.line_selected_imgs.clear();
+                        s.show_toast(format!("Đã lưu {ok_n} ảnh (.jpg) vào: {d_str}"), false, cx);
+                        cx.notify();
+                    });
+                });
+            }
+            Ok(Err(err)) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
+                });
+            }
+            Err(e) => {
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        s.show_toast(format!("Lỗi tải nhiều ảnh LINE: {e}"), true, cx);
+                    });
+                });
+            }
         }
     })
     .detach();
@@ -514,6 +892,9 @@ pub fn line_logout(store: Entity<AppStore>, cx: &mut App) {
         s.line_album_thumbs.clear();
         s.line_album_downloading = false;
         s.line_has_e2ee_keys = false;
+        s.line_media_thumbs.clear();
+        s.line_video_loading.clear();
+        s.line_selected_imgs.clear();
         s.line_status_msg = "Đã đăng xuất LINE".to_string();
         s.show_toast("Đã đăng xuất LINE", false, cx);
         cx.notify();
@@ -1091,6 +1472,8 @@ pub fn ensure_line_ops_poller(store: Entity<AppStore>, cx: &mut App) {
             let res = spawn_bg(async move { line_core().poll_operations().await }).await;
             match res {
                 Ok(Ok(incoming_msgs)) if !incoming_msgs.is_empty() => {
+                    let active_for_prefetch = store.read_with(cx, |s, _| s.line_active_chat.clone());
+                    let msgs_for_prefetch = incoming_msgs.clone();
                     let _ = cx.update(|cx| {
                         store.update(cx, |s, cx| {
                             for m in &incoming_msgs {
@@ -1131,6 +1514,9 @@ pub fn ensure_line_ops_poller(store: Entity<AppStore>, cx: &mut App) {
                             }
                             cx.notify();
                         });
+                        if let Some(acid) = active_for_prefetch {
+                            prefetch_line_chat_media(store.clone(), acid, msgs_for_prefetch, cx);
+                        }
                     });
                 }
                 _ => {

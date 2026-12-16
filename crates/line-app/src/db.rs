@@ -101,6 +101,11 @@ impl LineDb {
                 key_id INTEGER NOT NULL,
                 priv_b64 TEXT NOT NULL,
                 PRIMARY KEY (chat_id, key_id)
+            );
+            CREATE TABLE IF NOT EXISTS line_contacts (
+                mid TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                avatar TEXT NOT NULL DEFAULT ''
             );",
         )
         .map_err(|e| format!("Lỗi khởi tạo schema line.db: {e}"))?;
@@ -296,8 +301,52 @@ impl LineDb {
                  DELETE FROM line_conversations;
                  DELETE FROM line_e2ee_self_keys;
                  DELETE FROM line_e2ee_peer_keys;
-                 DELETE FROM line_e2ee_group_keys;",
+                 DELETE FROM line_e2ee_group_keys;
+                 DELETE FROM line_contacts;",
             );
+        }
+    }
+
+    pub fn upsert_contacts(&self, items: &[(String, String, String)]) {
+        if items.is_empty() {
+            return;
+        }
+        let Ok(mut g) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = g.transaction() else {
+            return;
+        };
+        if let Ok(mut st) = tx.prepare(
+            "INSERT INTO line_contacts (mid, name, avatar)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(mid) DO UPDATE SET
+                 name = CASE WHEN trim(excluded.name) != '' THEN excluded.name ELSE line_contacts.name END,
+                 avatar = CASE WHEN trim(excluded.avatar) != '' THEN excluded.avatar ELSE line_contacts.avatar END",
+        ) {
+            for (mid, name, avatar) in items {
+                if mid.trim().is_empty() {
+                    continue;
+                }
+                let _ = st.execute(params![mid, name, avatar]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn get_contact_name(&self, mid: &str) -> Option<String> {
+        let g = self.conn.lock().ok()?;
+        let name: String = g
+            .query_row(
+                "SELECT name FROM line_contacts WHERE mid = ?1",
+                params![mid],
+                |r| r.get(0),
+            )
+            .ok()?;
+        if name.trim().is_empty() {
+            None
+        } else {
+            Some(name)
         }
     }
 

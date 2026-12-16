@@ -261,7 +261,14 @@ impl LineCore {
                 return Err("Định dạng media E2EE không hợp lệ".into());
             }
             self.direct
-                .download_e2ee_obs_media(&sess.auth_token, parts[2], parts[0], parts[1], parts[3])
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    false,
+                )
                 .await?
         } else {
             let msg_id = media_url_or_id
@@ -272,6 +279,242 @@ impl LineCore {
                 .await?
         };
         save_image_bytes_as_jpg(&bytes, dest)
+    }
+
+    /// Tải & giải mã ảnh xem trước của tin nhắn ảnh về `<line_dir>/media-cache/img_{id}.jpg`.
+    pub async fn cache_message_image_preview_jpg(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        let dest = cache_dir.join(format!("img_{}.jpg", sanitize_path_seg(msg_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = if let Some(rest) = media_url.strip_prefix("line-e2ee-img://") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() != 4 {
+                return Err("Định dạng ảnh E2EE không hợp lệ".into());
+            }
+            // Ưu tiên tải bản __ud-preview nhẹ; nếu không có thì fallback tải ảnh gốc
+            match self
+                .direct
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    true,
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    self.direct
+                        .download_e2ee_obs_media(
+                            &sess.auth_token,
+                            parts[2],
+                            parts[0],
+                            parts[1],
+                            parts[3],
+                            false,
+                        )
+                        .await?
+                }
+            }
+        } else if let Some(mid) = media_url.strip_prefix("line-obs://") {
+            match self
+                .direct
+                .download_message_image(&sess.auth_token, mid, true)
+                .await
+            {
+                Ok(b) => b,
+                Err(_) => {
+                    self.direct
+                        .download_message_image(&sess.auth_token, mid, false)
+                        .await?
+                }
+            }
+        } else {
+            return Err("Tin nhắn ảnh chưa có khoá giải mã hoặc URL hợp lệ".into());
+        };
+        save_image_bytes_as_jpg(&bytes, &dest)?;
+        Ok(dest)
+    }
+
+    /// Tải ảnh gốc chất lượng đầy đủ của tin nhắn ảnh vào `<line_dir>/media-cache/img_{id}_full.jpg`.
+    pub async fn cache_message_image_full_jpg(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        let dest = cache_dir.join(format!("img_{}_full.jpg", sanitize_path_seg(msg_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        self.download_message_image_to_jpg(media_url, &dest).await?;
+        Ok(dest)
+    }
+
+    /// Tải ảnh bìa (thumbnail) của tin nhắn Video về `<line_dir>/media-cache/vid_{id}_thumb.jpg`.
+    pub async fn cache_video_thumb_jpg(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        let dest = cache_dir.join(format!("vid_{}_thumb.jpg", sanitize_path_seg(msg_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = if let Some(rest) = media_url.strip_prefix("line-e2ee-vid://") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() != 4 {
+                return Err("Định dạng video E2EE không hợp lệ".into());
+            }
+            self.direct
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    true,
+                )
+                .await?
+        } else if let Some(mid) = media_url.strip_prefix("line-obs-vid://") {
+            self.direct
+                .download_message_image(&sess.auth_token, mid, true)
+                .await?
+        } else {
+            return Err("Tin nhắn video chưa có URL tải thumbnail".into());
+        };
+        save_image_bytes_as_jpg(&bytes, &dest)?;
+        Ok(dest)
+    }
+
+    /// Tải & giải mã tệp Video `.mp4` về `<line_dir>/media-cache/vid_{id}.mp4` để phát ngay.
+    pub async fn cache_video_mp4(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Không tạo được thư mục cache video: {e}"))?;
+        let dest = cache_dir.join(format!("vid_{}.mp4", sanitize_path_seg(msg_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = if let Some(rest) = media_url.strip_prefix("line-e2ee-vid://") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() != 4 {
+                return Err("Định dạng video E2EE không hợp lệ".into());
+            }
+            self.direct
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    false,
+                )
+                .await?
+        } else if let Some(mid) = media_url.strip_prefix("line-obs-vid://") {
+            self.direct
+                .download_message_image(&sess.auth_token, mid, false)
+                .await?
+        } else {
+            return Err("Video này chưa giải mã được khoá E2EE".into());
+        };
+        std::fs::write(&dest, &bytes).map_err(|e| format!("Không lưu được video cache: {e}"))?;
+        Ok(dest)
+    }
+
+    /// Lưu tệp Video `.mp4` ra vị trí người dùng chọn.
+    pub async fn save_video_to_mp4(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+        dest: &Path,
+    ) -> Result<(), String> {
+        let cached = self.cache_video_mp4(msg_id, media_url).await?;
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục lưu video: {e}"))?;
+        }
+        std::fs::copy(&cached, dest)
+            .map(|_| ())
+            .map_err(|e| format!("Không sao chép được tệp video: {e}"))
+    }
+
+    /// Tải hình Sticker LINE PNG thật về `<line_dir>/media-cache/stk_{stkid}.png`.
+    pub async fn cache_sticker_png(&self, stkid: &str) -> Result<PathBuf, String> {
+        let clean: String = stkid.chars().filter(|c| c.is_ascii_digit()).collect();
+        if clean.is_empty() {
+            return Err("STKID rỗng".into());
+        }
+        let cache_dir = self.line_dir.join("media-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Không tạo được thư mục cache sticker: {e}"))?;
+        let dest = cache_dir.join(format!("stk_{clean}.png"));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let bytes = self.direct.download_sticker_png(&clean).await?;
+        std::fs::write(&dest, &bytes).map_err(|e| format!("Không lưu được sticker: {e}"))?;
+        Ok(dest)
+    }
+
+    /// Tải ảnh đại diện (Avatar) liên hệ hoặc nhóm về `<line_dir>/media-cache/av_{id}.jpg`.
+    pub async fn cache_avatar_jpg(
+        &self,
+        conv_id: &str,
+        avatar_url: &str,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        let dest = cache_dir.join(format!("av_{}.jpg", sanitize_path_seg(conv_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let bytes = self.direct.download_avatar_bytes(avatar_url).await?;
+        save_image_bytes_as_jpg(&bytes, &dest)?;
+        Ok(dest)
+    }
+
+    /// Tải hàng loạt nhiều ảnh đã chọn trong khung chat LINE về thư mục đích ở định dạng `.jpg`.
+    pub async fn download_selected_images_jpg(
+        &self,
+        items: &[(String, String)],
+        dest_dir: &Path,
+    ) -> Result<usize, String> {
+        std::fs::create_dir_all(dest_dir)
+            .map_err(|e| format!("Không tạo được thư mục lưu ảnh: {e}"))?;
+        let mut ok_count = 0usize;
+        for (idx, (msg_id, media_url)) in items.iter().enumerate() {
+            let out = dest_dir.join(format!(
+                "{:03}_line_{}.jpg",
+                idx + 1,
+                sanitize_path_seg(msg_id)
+            ));
+            if self.download_message_image_to_jpg(media_url, &out).await.is_ok() {
+                ok_count += 1;
+            }
+        }
+        Ok(ok_count)
     }
 
     /// Lấy danh sách Album ảnh LINE (lọc theo phòng chat nếu truyền `Some(chat_id)`).

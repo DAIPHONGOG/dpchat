@@ -227,6 +227,12 @@ pub struct AppStore {
     pub line_album_thumbs: std::collections::HashMap<String, std::path::PathBuf>,
     pub line_album_downloading: bool,
     pub line_has_e2ee_keys: bool,
+    /// Bộ đệm đường dẫn tệp cục bộ cho Ảnh, Thumbnail Video, Sticker (`stk:{id}`) và Avatar (`av:{id}`) trong khung chat LINE.
+    pub line_media_thumbs: std::collections::HashMap<String, std::path::PathBuf>,
+    /// Danh sách `msg_id` video đang tải/giải mã `.mp4`.
+    pub line_video_loading: std::collections::HashSet<String>,
+    /// Danh sách `msg_id` ảnh đang được chọn để tải `.jpg` hàng loạt.
+    pub line_selected_imgs: std::collections::HashSet<String>,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
     pub sync_msg: String,
@@ -536,6 +542,9 @@ impl AppStore {
             line_album_thumbs: std::collections::HashMap::new(),
             line_album_downloading: false,
             line_has_e2ee_keys: false,
+            line_media_thumbs: std::collections::HashMap::new(),
+            line_video_loading: std::collections::HashSet::new(),
+            line_selected_imgs: std::collections::HashSet::new(),
             contact_manager_open: None,
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),
