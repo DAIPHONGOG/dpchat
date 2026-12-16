@@ -1,0 +1,6 @@
+# Tối ưu tốc độ biên dịch và liên kết Rust trên Windows MSVC
+[build]
+pipelining = true
+
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"

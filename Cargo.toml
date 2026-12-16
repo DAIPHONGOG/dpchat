@@ -162,17 +162,26 @@ opt-level = 3
 [profile.release]
 strip = true
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+lto = false
+codegen-units = 16
+incremental = true
 
-# Build tối ưu nhanh cho máy cá nhân: `cargo build --profile fast`.
-# Không dùng cho phát hành (release CI vẫn dùng profile `release`).
+[profile.release.build-override]
+opt-level = 0
+debug = false
+
+# Build tối ưu nhanh cho máy cá nhân: `cargo build --profile fast` (hoặc `build-local.ps1 -Fast`).
+# Tốc độ chạy tương đương release (opt-level = 3) nhưng bật incremental, bỏ LTO để biên dịch cực nhanh.
 [profile.fast]
 inherits = "release"
 lto = false
 codegen-units = 16
 strip = false
 incremental = true
+
+[profile.fast.build-override]
+opt-level = 0
+debug = false
 
 [patch.crates-io]
 xim-ctext = { path = "crates/xim-ctext-patch" }
