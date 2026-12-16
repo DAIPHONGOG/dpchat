@@ -4,8 +4,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+
+use crate::e2ee::{E2eeGroupKey, E2eeKeyPair};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineProfile {
@@ -81,7 +84,24 @@ impl LineDb {
                 media_url TEXT NOT NULL DEFAULT '',
                 ts INTEGER NOT NULL DEFAULT 0
             );
-            CREATE INDEX IF NOT EXISTS idx_line_msgs_chat_ts ON line_messages(chat_id, ts ASC);",
+            CREATE INDEX IF NOT EXISTS idx_line_msgs_chat_ts ON line_messages(chat_id, ts ASC);
+            CREATE TABLE IF NOT EXISTS line_e2ee_self_keys (
+                key_id INTEGER PRIMARY KEY,
+                pub_b64 TEXT NOT NULL,
+                priv_b64 TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS line_e2ee_peer_keys (
+                mid TEXT NOT NULL,
+                key_id INTEGER NOT NULL,
+                pub_b64 TEXT NOT NULL,
+                PRIMARY KEY (mid, key_id)
+            );
+            CREATE TABLE IF NOT EXISTS line_e2ee_group_keys (
+                chat_id TEXT NOT NULL,
+                key_id INTEGER NOT NULL,
+                priv_b64 TEXT NOT NULL,
+                PRIMARY KEY (chat_id, key_id)
+            );",
         )
         .map_err(|e| format!("Lỗi khởi tạo schema line.db: {e}"))?;
         Ok(Self {
@@ -273,8 +293,147 @@ impl LineDb {
         if let Ok(g) = self.conn.lock() {
             let _ = g.execute_batch(
                 "DELETE FROM line_messages;
-                 DELETE FROM line_conversations;",
+                 DELETE FROM line_conversations;
+                 DELETE FROM line_e2ee_self_keys;
+                 DELETE FROM line_e2ee_peer_keys;
+                 DELETE FROM line_e2ee_group_keys;",
             );
         }
     }
+
+    pub fn upsert_self_e2ee_keys(&self, keys: &[E2eeKeyPair]) {
+        let Ok(mut g) = self.conn.lock() else {
+            return;
+        };
+        let Ok(tx) = g.transaction() else {
+            return;
+        };
+        if let Ok(mut st) = tx.prepare(
+            "INSERT INTO line_e2ee_self_keys (key_id, pub_b64, priv_b64)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key_id) DO UPDATE SET
+                 pub_b64 = excluded.pub_b64,
+                 priv_b64 = excluded.priv_b64",
+        ) {
+            for k in keys {
+                let pub_b64 = base64::engine::general_purpose::STANDARD.encode(k.pub_key);
+                let priv_b64 = base64::engine::general_purpose::STANDARD.encode(k.priv_key);
+                let _ = st.execute(params![k.key_id as i64, pub_b64, priv_b64]);
+            }
+        }
+        let _ = tx.commit();
+    }
+
+    pub fn has_self_e2ee_keys(&self) -> bool {
+        let Ok(g) = self.conn.lock() else {
+            return false;
+        };
+        g.query_row("SELECT COUNT(*) FROM line_e2ee_self_keys", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap_or(0)
+            > 0
+    }
+
+    pub fn get_self_e2ee_key(&self, key_id: i32) -> Option<E2eeKeyPair> {
+        let g = self.conn.lock().ok()?;
+        let row = g
+            .query_row(
+                "SELECT key_id, pub_b64, priv_b64 FROM line_e2ee_self_keys WHERE key_id = ?1",
+                params![key_id as i64],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .ok()?;
+        decode_self_key_row(row)
+    }
+
+    pub fn latest_self_e2ee_key(&self) -> Option<E2eeKeyPair> {
+        let g = self.conn.lock().ok()?;
+        let row = g
+            .query_row(
+                "SELECT key_id, pub_b64, priv_b64 FROM line_e2ee_self_keys ORDER BY key_id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .ok()?;
+        decode_self_key_row(row)
+    }
+
+    pub fn upsert_peer_e2ee_key(&self, mid: &str, key_id: i32, pub_key: &[u8; 32]) {
+        if let Ok(g) = self.conn.lock() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(pub_key);
+            let _ = g.execute(
+                "INSERT INTO line_e2ee_peer_keys (mid, key_id, pub_b64)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(mid, key_id) DO UPDATE SET pub_b64 = excluded.pub_b64",
+                params![mid, key_id as i64, b64],
+            );
+        }
+    }
+
+    pub fn get_peer_e2ee_key(&self, mid: &str, key_id: i32) -> Option<[u8; 32]> {
+        let g = self.conn.lock().ok()?;
+        let b64: String = g
+            .query_row(
+                "SELECT pub_b64 FROM line_e2ee_peer_keys WHERE mid = ?1 AND key_id = ?2",
+                params![mid, key_id as i64],
+                |r| r.get(0),
+            )
+            .ok()?;
+        decode_b64_32(&b64)
+    }
+
+    pub fn upsert_group_e2ee_key(&self, chat_id: &str, key: &E2eeGroupKey) {
+        if let Ok(g) = self.conn.lock() {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(key.priv_key);
+            let _ = g.execute(
+                "INSERT INTO line_e2ee_group_keys (chat_id, key_id, priv_b64)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chat_id, key_id) DO UPDATE SET priv_b64 = excluded.priv_b64",
+                params![chat_id, key.key_id as i64, b64],
+            );
+        }
+    }
+
+    pub fn get_group_e2ee_key(&self, chat_id: &str, key_id: i32) -> Option<E2eeGroupKey> {
+        let g = self.conn.lock().ok()?;
+        let b64: String = g
+            .query_row(
+                "SELECT priv_b64 FROM line_e2ee_group_keys WHERE chat_id = ?1 AND key_id = ?2",
+                params![chat_id, key_id as i64],
+                |r| r.get(0),
+            )
+            .ok()?;
+        let priv_key = decode_b64_32(&b64)?;
+        Some(E2eeGroupKey { key_id, priv_key })
+    }
+
+    pub fn latest_group_e2ee_key(&self, chat_id: &str) -> Option<E2eeGroupKey> {
+        let g = self.conn.lock().ok()?;
+        let (kid, b64): (i64, String) = g
+            .query_row(
+                "SELECT key_id, priv_b64 FROM line_e2ee_group_keys WHERE chat_id = ?1 ORDER BY key_id DESC LIMIT 1",
+                params![chat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok()?;
+        let priv_key = decode_b64_32(&b64)?;
+        Some(E2eeGroupKey {
+            key_id: kid as i32,
+            priv_key,
+        })
+    }
+}
+
+fn decode_b64_32(s: &str) -> Option<[u8; 32]> {
+    let raw = base64::engine::general_purpose::STANDARD.decode(s.trim()).ok()?;
+    raw.try_into().ok()
+}
+
+fn decode_self_key_row((kid, pub_b64, priv_b64): (i64, String, String)) -> Option<E2eeKeyPair> {
+    Some(E2eeKeyPair {
+        key_id: kid as i32,
+        pub_key: decode_b64_32(&pub_b64)?,
+        priv_key: decode_b64_32(&priv_b64)?,
+    })
 }

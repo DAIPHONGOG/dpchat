@@ -48,6 +48,14 @@ impl TVal {
         }
     }
 
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            TVal::Bytes(b) => Some(b.as_slice()),
+            TVal::Str(s) => Some(s.as_bytes()),
+            _ => None,
+        }
+    }
+
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             TVal::I8(v) => Some(*v as i64),
@@ -121,6 +129,12 @@ pub fn decode_reply(data: &[u8]) -> Result<(String, u8, BTreeMap<i16, TVal>), St
     pos += name_len;
     let body = read_struct(data, &mut pos)?;
     Ok((method, msg_type, body))
+}
+
+/// Giải mã một cấu trúc Thrift Compact thuần (không có RPC header — dùng cho E2EE Keychain).
+pub fn decode_struct(data: &[u8]) -> Result<BTreeMap<i16, TVal>, String> {
+    let mut pos = 0usize;
+    read_struct(data, &mut pos)
 }
 
 fn write_varint_u32(out: &mut Vec<u8>, mut n: u32) {

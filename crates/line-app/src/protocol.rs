@@ -10,11 +10,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use qrcodegen::{QrCode, QrCodeEcc};
-use ring::agreement::{self, EphemeralPrivateKey, X25519};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-use crate::db::{LineConversation, LineMessage, LineProfile};
+use crate::db::{LineConversation, LineDb, LineMessage, LineProfile};
+use crate::e2ee::{self, E2eeGroupKey, E2eeKeyPair};
 use crate::thrift::{self, TVal, CT_BINARY};
 
 pub const LINE_HOST: &str = "https://legy.line-apps.com";
@@ -104,6 +103,7 @@ pub struct DirectQrSession {
     pub nonce: String,
     pub max_count: usize,
     pub interval_sec: u64,
+    pub qr_priv_key: [u8; 32],
 }
 
 /// Kết quả từng bước trong luồng chờ quét QR LINE.
@@ -265,8 +265,8 @@ impl LineDirectClient {
             }
         };
 
-        // Gắn khoá công khai X25519 thật (32 bytes) theo chuẩn QR LINE hiện đại.
-        let pub_key = generate_x25519_public_key();
+        // Sinh cặp khoá X25519 thật (giữ priv_key để giải mã e2eeInfo khi hoàn tất đăng nhập QR).
+        let (qr_priv_key, pub_key) = e2ee::generate_x25519_keypair();
         let secret_b64 = base64::engine::general_purpose::STANDARD.encode(pub_key);
         let secret_enc = url_encode_component(&secret_b64);
         let sep = if callback_url.contains('?') { '&' } else { '?' };
@@ -280,6 +280,7 @@ impl LineDirectClient {
             nonce,
             max_count,
             interval_sec,
+            qr_priv_key,
         })
     }
 
@@ -371,8 +372,11 @@ impl LineDirectClient {
         Err("Hết thời gian chờ xác nhận mã PIN 6 số trên điện thoại".into())
     }
 
-    /// Hoàn tất đăng nhập QR và nhận `authToken` + `certificate` trực tiếp từ máy chủ LINE.
-    pub async fn finish_qr_login(&self, qr: &DirectQrSession) -> Result<LineSession, String> {
+    /// Hoàn tất đăng nhập QR và nhận `authToken`, `certificate` cùng bộ khoá E2EE từ điện thoại.
+    pub async fn finish_qr_login(
+        &self,
+        qr: &DirectQrSession,
+    ) -> Result<(LineSession, Vec<E2eeKeyPair>), String> {
         let mut req_fields = vec![
             (1, TVal::Str(qr.auth_session_id.clone())),
             (2, TVal::Str("DPZalo Windows".into())),
@@ -438,6 +442,9 @@ impl LineDirectClient {
             return Err("Không lấy được accessToken từ phản hồi qrCodeLoginV2".into());
         }
 
+        // Giải mã bộ khoá E2EE (Keychain) mà điện thoại gửi kèm trong phản hồi đăng nhập QR.
+        let e2ee_keys = extract_e2ee_keys_from_login_reply(ok_val, &qr.qr_priv_key);
+
         let mut sess = LineSession {
             mid: mid.clone(),
             auth_token,
@@ -456,7 +463,7 @@ impl LineDirectClient {
             }
             sess.profile = prof;
         }
-        Ok(sess)
+        Ok((sess, e2ee_keys))
     }
 
     /// Lấy hồ sơ tài khoản LINE đang đăng nhập (`TalkService::getProfile`).
@@ -545,6 +552,7 @@ impl LineDirectClient {
         &self,
         auth_token: &str,
         my_mid: &str,
+        db: &LineDb,
     ) -> Result<Vec<LineConversation>, String> {
         let args = build_get_message_boxes_args(80, 1);
         let r = self
@@ -586,11 +594,15 @@ impl LineDirectClient {
                 .and_then(TVal::as_i64)
                 .unwrap_or(0)
                 .clamp(0, 99_999);
-            let last_msg = b
-                .field(7)
-                .and_then(TVal::as_list)
-                .and_then(|l| l.first())
-                .map(|m| parse_talk_message(m, my_mid, &id));
+            let last_msg = match b.field(7).and_then(TVal::as_list).and_then(|l| l.first()) {
+                Some(m) => {
+                    let mut raw = parse_raw_talk_message(m, my_mid, &id);
+                    self.decrypt_raw_message_if_needed(auth_token, my_mid, db, &mut raw)
+                        .await;
+                    Some(raw.msg)
+                }
+                None => None,
+            };
             let (last_text, last_ts) = match last_msg {
                 Some(m) => (m.text, m.ts.max(last_ts_box)),
                 None => (String::new(), last_ts_box),
@@ -727,13 +739,14 @@ impl LineDirectClient {
         Ok(parsed)
     }
 
-    /// Tải lịch sử tin nhắn gần nhất của 1 hội thoại (`getRecentMessagesV2`, 1 RPC duy nhất).
+    /// Tải lịch sử tin nhắn gần nhất của 1 hội thoại (`getRecentMessagesV2`) và tự động giải mã E2EE.
     pub async fn fetch_messages(
         &self,
         auth_token: &str,
         my_mid: &str,
         chat_id: &str,
         limit: usize,
+        db: &LineDb,
     ) -> Result<Vec<LineMessage>, String> {
         let args = build_get_recent_messages_args(chat_id, limit);
         let r = self
@@ -746,35 +759,108 @@ impl LineDirectClient {
             )
             .await?;
         let list = r.get(&0).and_then(TVal::as_list).unwrap_or(&[]);
-        let mut out: Vec<LineMessage> = list
-            .iter()
-            .map(|m| parse_talk_message(m, my_mid, chat_id))
-            .collect();
+        let mut out = Vec::with_capacity(list.len());
+        for m in list {
+            let mut raw = parse_raw_talk_message(m, my_mid, chat_id);
+            self.decrypt_raw_message_if_needed(auth_token, my_mid, db, &mut raw)
+                .await;
+            out.push(raw.msg);
+        }
         out.sort_by_key(|m| m.ts);
         Ok(out)
     }
 
-    /// Gửi tin nhắn chữ trực tiếp qua `TalkService::sendMessage`.
+    /// Gửi tin nhắn chữ trực tiếp qua `TalkService::sendMessage` (tự động mã hoá E2EE v2 khi có khoá).
     pub async fn send_text(
         &self,
         auth_token: &str,
         my_mid: &str,
         chat_id: &str,
         text: &str,
+        db: &LineDb,
     ) -> Result<LineMessage, String> {
+        let is_group = chat_id.starts_with('c') || chat_id.starts_with('r');
+        // Ưu tiên gửi mã hoá E2EE v2 nếu đã có khoá E2EE cá nhân trong line.db
+        if db.has_self_e2ee_keys() {
+            if let Ok(chunks) = self
+                .encrypt_text_for_chat(auth_token, my_mid, chat_id, text, is_group, db)
+                .await
+            {
+                let mut args = BTreeMap::new();
+                args.insert(1, TVal::I32((now_ms() & 0x7fff_ffff) as i32));
+                args.insert(
+                    2,
+                    TVal::struct_from([
+                        (2, TVal::Str(chat_id.to_string())),
+                        (3, TVal::I32(if is_group { 2 } else { 0 })),
+                        (15, TVal::I32(0)),
+                        (
+                            18,
+                            TVal::Map(
+                                CT_BINARY,
+                                CT_BINARY,
+                                vec![(TVal::Str("e2eeVersion".into()), TVal::Str("2".into()))],
+                            ),
+                        ),
+                        (
+                            20,
+                            TVal::List(
+                                CT_BINARY,
+                                chunks.into_iter().map(TVal::Bytes).collect(),
+                            ),
+                        ),
+                    ]),
+                );
+                if let Ok(r) = self
+                    .thrift_call(PATH_TALK, "sendMessage", &args, Some(auth_token), None)
+                    .await
+                {
+                    if let Some(m) = r.get(&0) {
+                        let mut parsed = parse_talk_message(m, my_mid, chat_id);
+                        parsed.mine = true;
+                        parsed.text = text.to_string();
+                        return Ok(parsed);
+                    }
+                    return Ok(LineMessage {
+                        id: format!("local_{}", now_ms()),
+                        chat_id: chat_id.to_string(),
+                        sender_id: my_mid.to_string(),
+                        sender_name: String::new(),
+                        mine: true,
+                        msg_type: "text".into(),
+                        text: text.to_string(),
+                        media_url: String::new(),
+                        ts: now_ms(),
+                    });
+                }
+            }
+        }
+
+        // Gửi tin nhắn chữ thường (cho phòng chưa bật E2EE hoặc fallback)
         let mut args = BTreeMap::new();
-        args.insert(1, TVal::I32(0)); // seq
+        args.insert(1, TVal::I32((now_ms() & 0x7fff_ffff) as i32));
         args.insert(
             2,
             TVal::struct_from([
                 (2, TVal::Str(chat_id.to_string())),
+                (3, TVal::I32(if is_group { 2 } else { 0 })),
                 (10, TVal::Str(text.to_string())),
-                (15, TVal::I32(0)), // ContentType::NONE
+                (15, TVal::I32(0)),
             ]),
         );
-        let r = self
+        let r = match self
             .thrift_call(PATH_TALK, "sendMessage", &args, Some(auth_token), None)
-            .await?;
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if err.to_ascii_uppercase().contains("E2EE") && !db.has_self_e2ee_keys() => {
+                return Err(
+                    "Phòng chat này bật mã hoá đầu cuối E2EE — hãy bấm 'Đồng bộ khoá E2EE' (quét lại QR 1 lần) để gửi và đọc tin."
+                        .into(),
+                );
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(m) = r.get(&0) {
             let mut parsed = parse_talk_message(m, my_mid, chat_id);
             parsed.mine = true;
@@ -794,6 +880,386 @@ impl LineDirectClient {
             media_url: String::new(),
             ts: now_ms(),
         })
+    }
+
+    // ==================== KHOÁ & GIẢI MÃ E2EE LETTER SEALING ====================
+
+    async fn get_e2ee_public_key(
+        &self,
+        auth_token: &str,
+        mid: &str,
+        key_id: i32,
+    ) -> Result<[u8; 32], String> {
+        let mut args = BTreeMap::new();
+        args.insert(2, TVal::Str(mid.to_string()));
+        args.insert(3, TVal::I32(1));
+        args.insert(4, TVal::I32(key_id));
+        let r = self
+            .thrift_call(PATH_TALK, "getE2EEPublicKey", &args, Some(auth_token), None)
+            .await?;
+        let key_bytes = r
+            .get(&0)
+            .and_then(|v| v.field(4))
+            .and_then(TVal::as_bytes)
+            .ok_or("getE2EEPublicKey không có keyData")?;
+        key_bytes
+            .try_into()
+            .map_err(|_| "keyData getE2EEPublicKey không đủ 32 bytes".to_string())
+    }
+
+    async fn negotiate_e2ee_public_key(
+        &self,
+        auth_token: &str,
+        mid: &str,
+    ) -> Result<(i32, [u8; 32], i32), String> {
+        let mut args = BTreeMap::new();
+        args.insert(2, TVal::Str(mid.to_string()));
+        let r = self
+            .thrift_call(
+                PATH_TALK,
+                "negotiateE2EEPublicKey",
+                &args,
+                Some(auth_token),
+                None,
+            )
+            .await?;
+        let ok = r.get(&0).ok_or("negotiateE2EEPublicKey trống")?;
+        let spec_ver = ok.field(3).and_then(TVal::as_i64).unwrap_or(-1) as i32;
+        if spec_ver <= 0 {
+            return Err("Đối phương không hỗ trợ E2EE".into());
+        }
+        let pub_struct = ok.field(2).ok_or("Thiếu publicKey trong negotiateE2EEPublicKey")?;
+        let key_id = pub_struct
+            .field(2)
+            .and_then(TVal::as_i64)
+            .ok_or("Thiếu keyId")? as i32;
+        let key_bytes = pub_struct
+            .field(4)
+            .and_then(TVal::as_bytes)
+            .ok_or("Thiếu keyData")?;
+        let key_arr: [u8; 32] = key_bytes
+            .try_into()
+            .map_err(|_| "keyData negotiate không đủ 32 bytes".to_string())?;
+        Ok((key_id, key_arr, spec_ver))
+    }
+
+    async fn resolve_peer_pub_key(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        mid: &str,
+        key_id: i32,
+        db: &LineDb,
+    ) -> Result<[u8; 32], String> {
+        if mid == my_mid {
+            if let Some(self_k) = db
+                .get_self_e2ee_key(key_id)
+                .or_else(|| db.latest_self_e2ee_key())
+            {
+                return Ok(self_k.pub_key);
+            }
+        }
+        if let Some(cached) = db.get_peer_e2ee_key(mid, key_id) {
+            return Ok(cached);
+        }
+        if let Ok(pk) = self.get_e2ee_public_key(auth_token, mid, key_id).await {
+            db.upsert_peer_e2ee_key(mid, key_id, &pk);
+            return Ok(pk);
+        }
+        let (neg_id, pk, _) = self.negotiate_e2ee_public_key(auth_token, mid).await?;
+        db.upsert_peer_e2ee_key(mid, neg_id, &pk);
+        if neg_id != key_id {
+            db.upsert_peer_e2ee_key(mid, key_id, &pk);
+        }
+        Ok(pk)
+    }
+
+    async fn resolve_group_key(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        chat_id: &str,
+        requested_key_id: Option<i32>,
+        db: &LineDb,
+    ) -> Result<E2eeGroupKey, String> {
+        if let Some(kid) = requested_key_id {
+            if let Some(cached) = db.get_group_e2ee_key(chat_id, kid) {
+                return Ok(cached);
+            }
+        } else if let Some(cached) = db.latest_group_e2ee_key(chat_id) {
+            return Ok(cached);
+        }
+
+        let r = if let Some(kid) = requested_key_id {
+            let mut args = BTreeMap::new();
+            args.insert(2, TVal::I32(2));
+            args.insert(3, TVal::Str(chat_id.to_string()));
+            args.insert(4, TVal::I32(kid));
+            match self
+                .thrift_call(
+                    PATH_TALK,
+                    "getE2EEGroupSharedKey",
+                    &args,
+                    Some(auth_token),
+                    None,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut fb = BTreeMap::new();
+                    fb.insert(2, TVal::I32(2));
+                    fb.insert(3, TVal::Str(chat_id.to_string()));
+                    self.thrift_call(
+                        PATH_TALK,
+                        "getLastE2EEGroupSharedKey",
+                        &fb,
+                        Some(auth_token),
+                        None,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            let mut args = BTreeMap::new();
+            args.insert(2, TVal::I32(2));
+            args.insert(3, TVal::Str(chat_id.to_string()));
+            self.thrift_call(
+                PATH_TALK,
+                "getLastE2EEGroupSharedKey",
+                &args,
+                Some(auth_token),
+                None,
+            )
+            .await?
+        };
+
+        let gk = r.get(&0).ok_or("getE2EEGroupSharedKey trống")?;
+        let group_key_id = gk.field(2).and_then(TVal::as_i64).ok_or("Thiếu groupKeyId")? as i32;
+        let creator = gk.field(3).and_then(TVal::as_str).unwrap_or("");
+        let creator_key_id = gk.field(4).and_then(TVal::as_i64).unwrap_or(0) as i32;
+        let receiver_key_id = gk.field(6).and_then(TVal::as_i64).unwrap_or(0) as i32;
+        let enc_shared = gk
+            .field(7)
+            .and_then(TVal::as_bytes)
+            .ok_or("Thiếu encryptedSharedKey")?;
+
+        let self_key = db
+            .get_self_e2ee_key(receiver_key_id)
+            .or_else(|| db.latest_self_e2ee_key())
+            .ok_or("Chưa có khoá E2EE cá nhân để mở khoá nhóm")?;
+        let creator_pub = self
+            .resolve_peer_pub_key(auth_token, my_mid, creator, creator_key_id, db)
+            .await?;
+        let unwrapped = e2ee::unwrap_group_shared_key(
+            &self_key.priv_key,
+            &creator_pub,
+            enc_shared,
+            group_key_id,
+        )?;
+        db.upsert_group_e2ee_key(chat_id, &unwrapped);
+        Ok(unwrapped)
+    }
+
+    async fn encrypt_text_for_chat(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        chat_id: &str,
+        text: &str,
+        is_group: bool,
+        db: &LineDb,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let self_key = db
+            .latest_self_e2ee_key()
+            .ok_or("Chưa có khoá E2EE cá nhân")?;
+        let (receiver_key_id, shared, spec_ver) = if !is_group {
+            let (rid, peer_pub, spec) = self.negotiate_e2ee_public_key(auth_token, chat_id).await?;
+            db.upsert_peer_e2ee_key(chat_id, rid, &peer_pub);
+            let s = e2ee::x25519_shared_secret(&self_key.priv_key, &peer_pub, false);
+            (rid, s, spec)
+        } else {
+            let gk = self
+                .resolve_group_key(auth_token, my_mid, chat_id, None, db)
+                .await?;
+            let s = e2ee::x25519_shared_secret(&gk.priv_key, &self_key.pub_key, true);
+            (gk.key_id, s, 2)
+        };
+        e2ee::encrypt_text_v2(
+            self_key.key_id,
+            receiver_key_id,
+            &shared,
+            spec_ver,
+            text,
+            chat_id,
+            my_mid,
+        )
+    }
+
+    async fn decrypt_raw_message_if_needed(
+        &self,
+        auth_token: &str,
+        my_mid: &str,
+        db: &LineDb,
+        raw: &mut RawTalkMessage,
+    ) {
+        if raw.chunks.len() < 5 || !db.has_self_e2ee_keys() {
+            return;
+        }
+        let Some(sender_key_id) = e2ee::bytes_to_i32_be(&raw.chunks[3]) else {
+            return;
+        };
+        let Some(receiver_key_id) = e2ee::bytes_to_i32_be(&raw.chunks[4]) else {
+            return;
+        };
+        let is_group = raw.to_type != 0 || raw.to.starts_with('c') || raw.to.starts_with('r');
+        let is_self = !my_mid.is_empty() && raw.from == my_mid;
+
+        let (priv_key, pub_key) = if !is_group {
+            let self_kid = if is_self {
+                sender_key_id
+            } else {
+                receiver_key_id
+            };
+            let Some(self_k) = db
+                .get_self_e2ee_key(self_kid)
+                .or_else(|| db.latest_self_e2ee_key())
+            else {
+                return;
+            };
+            let peer_mid = if is_self { &raw.to } else { &raw.from };
+            let peer_kid = if is_self {
+                receiver_key_id
+            } else {
+                sender_key_id
+            };
+            let Ok(peer_pub) = self
+                .resolve_peer_pub_key(auth_token, my_mid, peer_mid, peer_kid, db)
+                .await
+            else {
+                return;
+            };
+            (self_k.priv_key, peer_pub)
+        } else {
+            let Ok(gk) = self
+                .resolve_group_key(auth_token, my_mid, &raw.to, Some(receiver_key_id), db)
+                .await
+            else {
+                return;
+            };
+            let sender_pub = if is_self {
+                let Some(self_k) = db
+                    .get_self_e2ee_key(sender_key_id)
+                    .or_else(|| db.latest_self_e2ee_key())
+                else {
+                    return;
+                };
+                self_k.pub_key
+            } else {
+                let Ok(pk) = self
+                    .resolve_peer_pub_key(auth_token, my_mid, &raw.from, sender_key_id, db)
+                    .await
+                else {
+                    return;
+                };
+                pk
+            };
+            (gk.priv_key, sender_pub)
+        };
+
+        let dec = if raw.spec_version == 2 {
+            e2ee::decrypt_message_v2(
+                &raw.to,
+                &raw.from,
+                &raw.chunks,
+                &priv_key,
+                &pub_key,
+                raw.spec_version,
+                raw.content_type,
+                is_group,
+            )
+        } else {
+            e2ee::decrypt_message_v1(&raw.chunks, &priv_key, &pub_key, is_group)
+        };
+
+        if let Ok(val) = dec {
+            if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
+                if !t.is_empty() {
+                    raw.msg.text = t.to_string();
+                }
+            }
+            if raw.content_type == 1 {
+                if let Some(km) = val.get("keyMaterial").and_then(|v| v.as_str()) {
+                    if !km.is_empty() && !raw.obs_oid.is_empty() {
+                        let sid = if raw.obs_sid.is_empty() {
+                            "emi"
+                        } else {
+                            raw.obs_sid.as_str()
+                        };
+                        raw.msg.media_url = format!(
+                            "line-e2ee-img://{}|{}|{}|{}",
+                            sid, raw.obs_oid, raw.msg.id, km
+                        );
+                        raw.msg.text = "[Hình ảnh]".to_string();
+                    }
+                }
+            } else if raw.content_type == 14 {
+                if let Some(fname) = val.get("fileName").and_then(|v| v.as_str()) {
+                    if !fname.is_empty() {
+                        raw.msg.text = format!("[Tệp] {fname}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tải và giải mã ảnh E2EE từ LINE OBS bằng `keyMaterial` + `X-Talk-Meta`.
+    pub async fn download_e2ee_obs_media(
+        &self,
+        auth_token: &str,
+        msg_id: &str,
+        sid: &str,
+        oid: &str,
+        key_material_b64: &str,
+    ) -> Result<Vec<u8>, String> {
+        // Đóng gói TBinaryProtocol struct { field 4 (STRING): msg_id, field 27 (LIST<STRUCT>): [] }
+        let mut bin = Vec::with_capacity(msg_id.len() + 20);
+        bin.push(11); // TType::STRING
+        bin.extend_from_slice(&4i16.to_be_bytes());
+        bin.extend_from_slice(&(msg_id.len() as i32).to_be_bytes());
+        bin.extend_from_slice(msg_id.as_bytes());
+        bin.push(15); // TType::LIST
+        bin.extend_from_slice(&27i16.to_be_bytes());
+        bin.push(12); // elem TType::STRUCT
+        bin.extend_from_slice(&0i32.to_be_bytes());
+        bin.push(0); // STOP
+        let msg_b64 = base64::engine::general_purpose::STANDARD.encode(bin);
+        let talk_meta_json = serde_json::json!({ "message": msg_b64 }).to_string();
+        let talk_meta = base64::engine::general_purpose::STANDARD.encode(talk_meta_json.as_bytes());
+
+        let url = format!("{LINE_OBS_HOST}/r/talk/{sid}/{oid}");
+        let resp = self
+            .http
+            .get(&url)
+            .header("accept", "*/*")
+            .header("user-agent", LINE_USER_AGENT)
+            .header("x-line-application", LINE_APP_HEADER)
+            .header("x-lal", "vi_VN")
+            .header("x-lpv", "1")
+            .header("x-lhm", "GET")
+            .header("x-line-access", auth_token)
+            .header("x-talk-meta", talk_meta)
+            .send()
+            .await
+            .map_err(|e| format!("Lỗi tải ảnh E2EE từ LINE OBS: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("LINE OBS E2EE trả HTTP {}", resp.status()));
+        }
+        let enc_bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Lỗi đọc dữ liệu ảnh E2EE: {e}"))?;
+        e2ee::decrypt_media_by_key_material(&enc_bytes, key_material_b64)
     }
 
     /// Tải dữ liệu ảnh của một tin nhắn từ LINE OBS (`https://obs.line-apps.com/r/talk/m/{id}`).
@@ -896,12 +1362,13 @@ impl LineDirectClient {
         })
     }
 
-    /// Đồng bộ sự kiện mới nhất trực tiếp từ `SyncService::sync` (`/SYNC4`).
+    /// Đồng bộ sự kiện mới nhất trực tiếp từ `SyncService::sync` (`/SYNC4`) và tự giải mã E2EE.
     pub async fn fetch_operations(
         &self,
         auth_token: &str,
         my_mid: &str,
         local_rev: i64,
+        db: &LineDb,
     ) -> Result<(i64, Vec<LineMessage>), String> {
         let mut args = BTreeMap::new();
         args.insert(
@@ -944,7 +1411,10 @@ impl LineDirectClient {
                 // 25 = SEND_MESSAGE, 26 = RECEIVE_MESSAGE
                 if matches!(op_type, 25 | 26) {
                     if let Some(m) = op.field(20) {
-                        msgs.push(parse_talk_message(m, my_mid, ""));
+                        let mut raw = parse_raw_talk_message(m, my_mid, "");
+                        self.decrypt_raw_message_if_needed(auth_token, my_mid, db, &mut raw)
+                            .await;
+                        msgs.push(raw.msg);
                     }
                 }
             }
@@ -1218,9 +1688,26 @@ impl Default for LineDirectClient {
     }
 }
 
+struct RawTalkMessage {
+    msg: LineMessage,
+    from: String,
+    to: String,
+    to_type: i32,
+    content_type: i32,
+    spec_version: i32,
+    chunks: Vec<Vec<u8>>,
+    obs_oid: String,
+    obs_sid: String,
+}
+
 fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMessage {
+    parse_raw_talk_message(v, my_mid, fallback_chat_id).msg
+}
+
+fn parse_raw_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> RawTalkMessage {
     let from = v.field(1).and_then(TVal::as_str).unwrap_or("").to_string();
     let to = v.field(2).and_then(TVal::as_str).unwrap_or("").to_string();
+    let to_type = v.field(3).and_then(TVal::as_i64).unwrap_or(0) as i32;
     let id = v
         .field(4)
         .and_then(TVal::as_str)
@@ -1235,19 +1722,38 @@ fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMes
     } else {
         from.clone()
     };
-    let ctype = v.field(15).and_then(TVal::as_i64).unwrap_or(0);
+    let ctype = v.field(15).and_then(TVal::as_i64).unwrap_or(0) as i32;
     let raw_text = v.field(10).and_then(TVal::as_str).unwrap_or("").to_string();
-    let has_e2ee_chunks = v.field(20).and_then(TVal::as_list).is_some_and(|l| !l.is_empty());
+    let chunks: Vec<Vec<u8>> = v
+        .field(20)
+        .and_then(TVal::as_list)
+        .map(|list| {
+            list.iter()
+                .filter_map(|item| item.as_bytes().map(|b| b.to_vec()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_e2ee_chunks = !chunks.is_empty();
     let mut file_name = String::new();
     let mut is_e2ee_meta = false;
+    let mut spec_version = 2i32;
+    let mut obs_oid = String::new();
+    let mut obs_sid = String::new();
     if let Some(TVal::Map(_, _, entries)) = v.field(18) {
         for (k, val) in entries {
             let ks = k.as_str().unwrap_or("");
             let vs = val.as_str().unwrap_or("");
-            if ks == "FILE_NAME" && !vs.is_empty() {
-                file_name = vs.to_string();
-            } else if ks == "e2eeVersion" && !vs.is_empty() {
-                is_e2ee_meta = true;
+            match ks {
+                "FILE_NAME" if !vs.is_empty() => file_name = vs.to_string(),
+                "OID" if !vs.is_empty() => obs_oid = vs.to_string(),
+                "SID" if !vs.is_empty() => obs_sid = vs.to_string(),
+                "e2eeVersion" if !vs.is_empty() => {
+                    is_e2ee_meta = true;
+                    if let Ok(sv) = vs.parse::<i32>() {
+                        spec_version = sv;
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1296,17 +1802,73 @@ fn parse_talk_message(v: &TVal, my_mid: &str, fallback_chat_id: &str) -> LineMes
         ),
     };
 
-    LineMessage {
+    let msg = LineMessage {
         id,
         chat_id,
-        sender_id: from,
+        sender_id: from.clone(),
         sender_name: String::new(),
         mine,
         msg_type,
         text,
         media_url,
         ts,
+    };
+
+    RawTalkMessage {
+        msg,
+        from,
+        to,
+        to_type,
+        content_type: ctype,
+        spec_version,
+        chunks,
+        obs_oid,
+        obs_sid,
     }
+}
+
+/// Trích xuất và giải mã bộ khoá E2EE từ phản hồi `qrCodeLoginV2` / `qrCodeLoginV2ForSecure`.
+/// Hỗ trợ cả 3 vị trí LINE có thể trả về: `field 10` (Map), `field 6` (metaData Map trực tiếp),
+/// hoặc chuỗi JSON nằm trong `field 6["e2eeInfo"]`.
+fn read_e2ee_map(val: &TVal, pub_b64: &mut String, enc_kc_b64: &mut String) {
+    if let TVal::Map(_, _, entries) = val {
+        for (k, v) in entries {
+            let ks = k.as_str().unwrap_or("");
+            let vs = v.as_str().unwrap_or("");
+            if ks == "publicKey" && !vs.is_empty() {
+                *pub_b64 = vs.to_string();
+            } else if ks == "encryptedKeyChain" && !vs.is_empty() {
+                *enc_kc_b64 = vs.to_string();
+            } else if ks == "e2eeInfo" && !vs.is_empty() {
+                if let Ok(j) = serde_json::from_str::<serde_json::Value>(vs) {
+                    if let Some(p) = j.get("publicKey").and_then(|x| x.as_str()) {
+                        *pub_b64 = p.to_string();
+                    }
+                    if let Some(e) = j.get("encryptedKeyChain").and_then(|x| x.as_str()) {
+                        *enc_kc_b64 = e.to_string();
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn extract_e2ee_keys_from_login_reply(ok_val: &TVal, qr_priv_key: &[u8; 32]) -> Vec<E2eeKeyPair> {
+    let mut pub_b64 = String::new();
+    let mut enc_kc_b64 = String::new();
+
+    if let Some(f10) = ok_val.field(10) {
+        read_e2ee_map(f10, &mut pub_b64, &mut enc_kc_b64);
+    }
+    if pub_b64.is_empty() || enc_kc_b64.is_empty() {
+        if let Some(f6) = ok_val.field(6) {
+            read_e2ee_map(f6, &mut pub_b64, &mut enc_kc_b64);
+        }
+    }
+    if pub_b64.is_empty() || enc_kc_b64.is_empty() {
+        return Vec::new();
+    }
+    e2ee::decode_e2ee_keychain(&pub_b64, qr_priv_key, &enc_kc_b64).unwrap_or_default()
 }
 
 fn json_id_str(v: Option<&serde_json::Value>) -> String {
@@ -1435,21 +1997,7 @@ fn is_retryable_long_poll_err(err: &str) -> bool {
 }
 
 fn generate_x25519_public_key() -> [u8; 32] {
-    let rng = SystemRandom::new();
-    if let Ok(priv_key) = EphemeralPrivateKey::generate(&X25519, &rng) {
-        if let Ok(pub_key) = priv_key.compute_public_key() {
-            let bytes = pub_key.as_ref();
-            if bytes.len() == 32 {
-                let mut out = [0u8; 32];
-                out.copy_from_slice(bytes);
-                return out;
-            }
-        }
-    }
-    let _ = agreement::X25519;
-    let mut fallback = [0u8; 32];
-    let _ = rng.fill(&mut fallback);
-    fallback
+    e2ee::generate_x25519_keypair().1
 }
 
 fn now_ms() -> i64 {

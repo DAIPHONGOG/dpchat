@@ -6,7 +6,14 @@ description = "DPZalo Pure Rust LINE personal platform engine (direct Thrift Com
 license = "GPL-3.0-only"
 
 [dependencies]
+aes = "0.8"
+aes-gcm = "0.10"
 base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+ctr = "0.9"
+curve25519-dalek = "4"
+hkdf = "0.12"
+hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 qrcodegen = "1.8"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip"] }
@@ -14,6 +21,7 @@ ring = "0.17"
 rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread"] }

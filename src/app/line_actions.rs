@@ -54,6 +54,7 @@ pub fn switch_platform(store: Entity<AppStore>, platform: PlatformKind, cx: &mut
         s.active_platform = platform;
         if platform == PlatformKind::Line {
             let core = line_core();
+            s.line_has_e2ee_keys = core.has_e2ee_keys();
             if s.line_conversations.is_empty() {
                 s.line_conversations = core.db.list_conversations();
                 s.line_unread_total = core.db.total_unread();
@@ -77,10 +78,12 @@ pub fn line_restore_session_and_sync(store: Entity<AppStore>, cx: &mut App) {
         match sess {
             Some(s_line) => {
                 let prof = s_line.profile.clone();
+                let has_e2ee = line_core().has_e2ee_keys();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_bridge_online = true;
                         s.line_logged_in = true;
+                        s.line_has_e2ee_keys = has_e2ee;
                         s.line_profile = Some(prof.clone());
                         s.line_status_msg = format!("Đã kết nối trực tiếp LINE ({})", prof.name);
                         cx.notify();
@@ -320,18 +323,32 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
         }
         match login_res {
             Ok(Ok(sess)) => {
-                log_qr_step(&format!("gen={gen} finish_qr_login OK"));
+                let has_e2ee = line_core().has_e2ee_keys();
+                log_qr_step(&format!("gen={gen} finish_qr_login OK has_e2ee={has_e2ee}"));
                 let prof = sess.profile.clone();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_logged_in = true;
                         s.line_bridge_online = true;
+                        s.line_has_e2ee_keys = has_e2ee;
                         s.line_profile = Some(prof);
                         s.line_qr_session = None;
                         s.line_qr_png_b64 = None;
                         s.line_qr_pin.clear();
-                        s.line_status_msg = "Đã đăng nhập LINE thành công!".to_string();
-                        s.show_toast("Đã đăng nhập LINE thành công!", false, cx);
+                        s.line_status_msg = if has_e2ee {
+                            "Đã đăng nhập LINE & đồng bộ khoá E2EE thành công!".to_string()
+                        } else {
+                            "Đã đăng nhập LINE thành công!".to_string()
+                        };
+                        s.show_toast(
+                            if has_e2ee {
+                                "Đã đăng nhập LINE & đồng bộ khoá E2EE thành công!"
+                            } else {
+                                "Đã đăng nhập LINE thành công!"
+                            },
+                            false,
+                            cx,
+                        );
                         cx.notify();
                     });
                     line_sync_conversations(store.clone(), cx);
@@ -496,10 +513,25 @@ pub fn line_logout(store: Entity<AppStore>, cx: &mut App) {
         s.line_album_photos.clear();
         s.line_album_thumbs.clear();
         s.line_album_downloading = false;
+        s.line_has_e2ee_keys = false;
         s.line_status_msg = "Đã đăng xuất LINE".to_string();
         s.show_toast("Đã đăng xuất LINE", false, cx);
         cx.notify();
     });
+}
+
+/// Quét lại mã QR 1 lần (vẫn giữ nguyên `certificate` thiết bị) để điện thoại chuyển bộ khoá E2EE sang DPZalo.
+pub fn line_resync_e2ee_qr(store: Entity<AppStore>, cx: &mut App) {
+    line_core().reset_session_for_e2ee_resync();
+    store.update(cx, |s, cx| {
+        s.line_logged_in = false;
+        s.line_album_open = false;
+        s.line_qr_busy = false;
+        s.line_status_msg =
+            "Đang tạo mã QR mới để đồng bộ bộ khoá giải mã E2EE từ điện thoại…".to_string();
+        cx.notify();
+    });
+    line_start_qr(store, cx);
 }
 
 /// Chọn ảnh từ máy tính và gửi thẳng vào phòng chat LINE đang mở (tối đa 5 ảnh).
@@ -656,8 +688,13 @@ pub fn line_capture_and_send_screenshot(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Tải một ảnh trong khung chat LINE về máy ở định dạng `.jpg`.
-pub fn line_download_message_image(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
+/// Tải một ảnh trong khung chat LINE (hỗ trợ cả ảnh thường lẫn ảnh E2EE) về máy ở định dạng `.jpg`.
+pub fn line_download_message_image(
+    store: Entity<AppStore>,
+    msg_id: String,
+    media_url: String,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let default_name = format!("line_{msg_id}.jpg");
         let dest = spawn_bg(async move {
@@ -684,9 +721,10 @@ pub fn line_download_message_image(store: Entity<AppStore>, msg_id: String, cx: 
             dest_path.set_extension("jpg");
         }
         let d_clone = dest_path.clone();
+        let source = if media_url.is_empty() { msg_id } else { media_url };
         let res = spawn_bg(async move {
             line_core()
-                .download_message_image_to_jpg(&msg_id, &d_clone)
+                .download_message_image_to_jpg(&source, &d_clone)
                 .await
         })
         .await;

@@ -1666,7 +1666,7 @@ checksum = "75b325c5dbd37f80359721ad39aca5a29fb04c89279657cffdda8736d0c0b9d2"
 
 [[package]]
 name = "dpzalo"
-version = "2.0.0-beta.4"
+version = "2.0.0-beta.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -4199,7 +4199,14 @@ dependencies = [
 name = "line-app"
 version = "0.2.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "base64 0.22.1",
+ "cbc",
+ "ctr",
+ "curve25519-dalek",
+ "hkdf",
+ "hmac",
  "image",
  "qrcodegen",
  "reqwest",
@@ -4207,6 +4214,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
 ]
 

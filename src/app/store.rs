@@ -226,6 +226,7 @@ pub struct AppStore {
     pub line_album_photos: Vec<line_app::LineAlbumPhoto>,
     pub line_album_thumbs: std::collections::HashMap<String, std::path::PathBuf>,
     pub line_album_downloading: bool,
+    pub line_has_e2ee_keys: bool,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
     pub sync_msg: String,
@@ -534,6 +535,7 @@ impl AppStore {
             line_album_photos: Vec::new(),
             line_album_thumbs: std::collections::HashMap::new(),
             line_album_downloading: false,
+            line_has_e2ee_keys: false,
             contact_manager_open: None,
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),

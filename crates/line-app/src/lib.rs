@@ -2,6 +2,7 @@
 //! hoạt động từ bất cứ đâu giống Zalo, không cần NUC Bridge hay máy chủ trung gian.
 
 pub mod db;
+pub mod e2ee;
 pub mod protocol;
 pub mod thrift;
 
@@ -131,8 +132,15 @@ impl LineCore {
         self.direct.wait_pin_verified(qr).await
     }
 
+    pub fn has_e2ee_keys(&self) -> bool {
+        self.db.has_self_e2ee_keys()
+    }
+
     pub async fn finish_qr_login(&self, qr: &DirectQrSession) -> Result<LineSession, String> {
-        let mut sess = self.direct.finish_qr_login(qr).await?;
+        let (mut sess, e2ee_keys) = self.direct.finish_qr_login(qr).await?;
+        if !e2ee_keys.is_empty() {
+            self.db.upsert_self_e2ee_keys(&e2ee_keys);
+        }
         if sess.last_revision == 0 {
             if let Ok(rev) = self.direct.get_last_op_revision(&sess.auth_token).await {
                 sess.last_revision = rev;
@@ -141,6 +149,14 @@ impl LineCore {
         self.save_certificate(&sess.certificate);
         self.save_session(sess.clone())?;
         Ok(sess)
+    }
+
+    /// Đăng xuất nhẹ để quét lại mã QR đồng bộ khoá E2EE (giữ nguyên `line_certificate` giúp quét nhanh hơn).
+    pub fn reset_session_for_e2ee_resync(&self) {
+        if let Ok(mut g) = self.session.lock() {
+            *g = None;
+        }
+        LineSession::remove(&self.line_dir);
     }
 
     pub fn logout(&self) {
@@ -157,14 +173,14 @@ impl LineCore {
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let list = match self
             .direct
-            .fetch_conversations(&sess.auth_token, &sess.mid)
+            .fetch_conversations(&sess.auth_token, &sess.mid, &self.db)
             .await
         {
             Ok(v) => v,
             Err(err) if is_token_refresh_error(&err) => {
                 let refreshed = self.try_refresh_current_session().await?;
                 self.direct
-                    .fetch_conversations(&refreshed.auth_token, &refreshed.mid)
+                    .fetch_conversations(&refreshed.auth_token, &refreshed.mid, &self.db)
                     .await?
             }
             Err(e) => return Err(e),
@@ -183,14 +199,14 @@ impl LineCore {
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let list = match self
             .direct
-            .fetch_messages(&sess.auth_token, &sess.mid, chat_id, limit)
+            .fetch_messages(&sess.auth_token, &sess.mid, chat_id, limit, &self.db)
             .await
         {
             Ok(v) => v,
             Err(err) if is_token_refresh_error(&err) => {
                 let refreshed = self.try_refresh_current_session().await?;
                 self.direct
-                    .fetch_messages(&refreshed.auth_token, &refreshed.mid, chat_id, limit)
+                    .fetch_messages(&refreshed.auth_token, &refreshed.mid, chat_id, limit, &self.db)
                     .await?
             }
             Err(e) => return Err(e),
@@ -206,7 +222,7 @@ impl LineCore {
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let msg = self
             .direct
-            .send_text(&sess.auth_token, &sess.mid, chat_id, text)
+            .send_text(&sess.auth_token, &sess.mid, chat_id, text, &self.db)
             .await?;
         self.db.upsert_messages(std::slice::from_ref(&msg));
         Ok(msg)
@@ -230,19 +246,31 @@ impl LineCore {
         Ok(msg)
     }
 
-    /// Tải ảnh tin nhắn LINE về máy ở định dạng `.jpg`.
+    /// Tải ảnh tin nhắn LINE (hỗ trợ cả ảnh thường `line-obs://` lẫn ảnh E2EE `line-e2ee-img://`) về máy ở định dạng `.jpg`.
     pub async fn download_message_image_to_jpg(
         &self,
-        message_id: &str,
+        media_url_or_id: &str,
         dest: &Path,
     ) -> Result<(), String> {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let bytes = self
-            .direct
-            .download_message_image(&sess.auth_token, message_id, false)
-            .await?;
+        let bytes = if let Some(rest) = media_url_or_id.strip_prefix("line-e2ee-img://") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() != 4 {
+                return Err("Định dạng media E2EE không hợp lệ".into());
+            }
+            self.direct
+                .download_e2ee_obs_media(&sess.auth_token, parts[2], parts[0], parts[1], parts[3])
+                .await?
+        } else {
+            let msg_id = media_url_or_id
+                .strip_prefix("line-obs://")
+                .unwrap_or(media_url_or_id);
+            self.direct
+                .download_message_image(&sess.auth_token, msg_id, false)
+                .await?
+        };
         save_image_bytes_as_jpg(&bytes, dest)
     }
 
@@ -350,14 +378,19 @@ impl LineCore {
         }
         let (new_rev, msgs) = match self
             .direct
-            .fetch_operations(&sess.auth_token, &sess.mid, sess.last_revision)
+            .fetch_operations(&sess.auth_token, &sess.mid, sess.last_revision, &self.db)
             .await
         {
             Ok(v) => v,
             Err(err) if is_token_refresh_error(&err) => {
                 let refreshed = self.try_refresh_current_session().await?;
                 self.direct
-                    .fetch_operations(&refreshed.auth_token, &refreshed.mid, refreshed.last_revision)
+                    .fetch_operations(
+                        &refreshed.auth_token,
+                        &refreshed.mid,
+                        refreshed.last_revision,
+                        &self.db,
+                    )
                     .await?
             }
             Err(e) => return Err(e),

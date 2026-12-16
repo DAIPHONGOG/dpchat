@@ -242,6 +242,7 @@ impl Render for LineWorkspaceView {
             album_photos,
             album_thumbs,
             album_downloading,
+            has_e2ee_keys,
         ) = {
             let s = self.store.read(cx);
             (
@@ -263,6 +264,7 @@ impl Render for LineWorkspaceView {
                 s.line_album_photos.clone(),
                 s.line_album_thumbs.clone(),
                 s.line_album_downloading,
+                s.line_has_e2ee_keys,
             )
         };
 
@@ -278,6 +280,7 @@ impl Render for LineWorkspaceView {
 
         let st_refresh = self.store.clone();
         let st_albums_all = self.store.clone();
+        let st_resync_e2ee = self.store.clone();
         let st_logout = self.store.clone();
 
         // --- Cột trái: Danh sách hội thoại LINE ---
@@ -507,6 +510,45 @@ impl Render for LineWorkspaceView {
                             ),
                     ),
             )
+            .when(!has_e2ee_keys, |el| {
+                el.child(
+                    div()
+                        .mx(px(8.0))
+                        .mt(px(8.0))
+                        .p(px(9.0))
+                        .rounded(px(9.0))
+                        .bg(hexa(0xF59E0B, 0.14))
+                        .border_1()
+                        .border_color(hexa(0xF59E0B, 0.45))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(pal.text)
+                                .child("Chưa có khoá giải mã E2EE (quét lại QR 1 lần để đọc & gửi tin nhắn mã hoá)."),
+                        )
+                        .child(
+                            div()
+                                .id("line-btn-resync-e2ee")
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(gpui::rgb(LINE_GREEN))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xffffff))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_resync_e2ee_qr(st_resync_e2ee.clone(), cx);
+                                })
+                                .child("Đồng bộ khoá E2EE (Quét QR)"),
+                        ),
+                )
+            })
             .child(conv_list);
 
         // --- Cột phải: Khung chat LINE ---
@@ -949,7 +991,10 @@ impl Render for LineWorkspaceView {
             for (i, m) in msgs.iter().enumerate() {
                 let st_dl_msg = self.store.clone();
                 let dl_msg_id = m.id.clone();
-                let can_dl_img = m.msg_type == "image" && m.media_url.starts_with("line-obs://");
+                let dl_media_url = m.media_url.clone();
+                let can_dl_img = m.msg_type == "image"
+                    && (m.media_url.starts_with("line-obs://")
+                        || m.media_url.starts_with("line-e2ee-img://"));
                 let bubble = div()
                     .max_w(px(520.0))
                     .px(px(12.0))
@@ -1014,6 +1059,7 @@ impl Render for LineWorkspaceView {
                                     line_actions::line_download_message_image(
                                         st_dl_msg.clone(),
                                         dl_msg_id.clone(),
+                                        dl_media_url.clone(),
                                         cx,
                                     );
                                 })
