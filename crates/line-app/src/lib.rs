@@ -1,6 +1,7 @@
 //! Crate lõi quản lý nền tảng LINE cá nhân kết nối TRỰC TIẾP (Pure Rust Thrift Compact):
 //! hoạt động từ bất cứ đâu giống Zalo, không cần NUC Bridge hay máy chủ trung gian.
 
+pub mod accounts;
 pub mod db;
 pub mod e2ee;
 pub mod protocol;
@@ -9,14 +10,16 @@ pub mod thrift;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-pub use db::{LineConversation, LineDb, LineMessage, LineProfile};
+pub use accounts::LineAccountSummary;
+pub use db::{LineContact, LineConversation, LineDb, LineMessage, LineProfile};
 pub use protocol::{
-    save_image_bytes_as_jpg, DirectQrSession, LineAlbum, LineAlbumPhoto, LineDirectClient,
-    LineSession,
+    reaction_code_to_emoji, save_image_bytes_as_jpg, DirectQrSession, LineAlbum, LineAlbumPhoto,
+    LineDirectClient, LineSession,
 };
 
 #[derive(Clone)]
 pub struct LineCore {
+    pub base_line_dir: PathBuf,
     pub line_dir: PathBuf,
     pub db: LineDb,
     pub direct: LineDirectClient,
@@ -25,10 +28,28 @@ pub struct LineCore {
 
 impl LineCore {
     pub fn open(app_data_dir: &Path) -> Result<Self, String> {
-        let line_dir = app_data_dir.join("platforms").join("line");
+        let base_line_dir = app_data_dir.join("platforms").join("line");
+        let active_dir = accounts::active_account_dir(&base_line_dir);
+        Self::open_in_dir(base_line_dir, active_dir)
+    }
+
+    pub fn open_in_dir(base_line_dir: PathBuf, line_dir: PathBuf) -> Result<Self, String> {
         let db = LineDb::open(&line_dir)?;
         let saved = LineSession::load(&line_dir);
+        if let Some(ref s) = saved {
+            if !s.mid.is_empty() {
+                let _ = accounts::register_or_update_account(
+                    &base_line_dir,
+                    &line_dir,
+                    &s.mid,
+                    &s.profile.name,
+                    &s.profile.avatar,
+                    false,
+                );
+            }
+        }
         Ok(Self {
+            base_line_dir,
             line_dir,
             db,
             direct: LineDirectClient::new(),
@@ -42,6 +63,16 @@ impl LineCore {
 
     pub fn save_session(&self, sess: LineSession) -> Result<(), String> {
         sess.save(&self.line_dir)?;
+        if !sess.mid.is_empty() {
+            let _ = accounts::register_or_update_account(
+                &self.base_line_dir,
+                &self.line_dir,
+                &sess.mid,
+                &sess.profile.name,
+                &sess.profile.avatar,
+                true,
+            );
+        }
         if let Ok(mut g) = self.session.lock() {
             *g = Some(sess);
         }
@@ -213,22 +244,84 @@ impl LineCore {
         };
         self.db.upsert_messages(&list);
         self.db.mark_conversation_read(chat_id);
+        if let Some(last) = list.last() {
+            let _ = self
+                .direct
+                .send_chat_checked(&sess.auth_token, chat_id, &last.id)
+                .await;
+        }
         Ok(self.db.messages_for(chat_id, limit))
     }
 
+    /// Tải thêm lịch sử tin nhắn cũ hơn mốc cũ nhất đang có trong DB (`getPreviousMessagesV2WithRequest`).
+    pub async fn load_older_messages(
+        &self,
+        chat_id: &str,
+        limit: usize,
+    ) -> Result<(usize, Vec<LineMessage>), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let Some((oldest_id, oldest_ts)) = self.db.oldest_message_for(chat_id) else {
+            return Ok((0, Vec::new()));
+        };
+        let older = match self
+            .direct
+            .fetch_previous_messages(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                oldest_ts,
+                &oldest_id,
+                limit as i32,
+                &self.db,
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if is_token_refresh_error(&err) => {
+                let refreshed = self.try_refresh_current_session().await?;
+                self.direct
+                    .fetch_previous_messages(
+                        &refreshed.auth_token,
+                        &refreshed.mid,
+                        chat_id,
+                        oldest_ts,
+                        &oldest_id,
+                        limit as i32,
+                        &self.db,
+                    )
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        let added = self.db.upsert_messages(&older);
+        let all = self.db.messages_for(chat_id, 500);
+        Ok((added, all))
+    }
+
     pub async fn send_text(&self, chat_id: &str, text: &str) -> Result<LineMessage, String> {
+        self.send_text_reply(chat_id, text, None).await
+    }
+
+    pub async fn send_text_reply(
+        &self,
+        chat_id: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+    ) -> Result<LineMessage, String> {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let msg = self
             .direct
-            .send_text(&sess.auth_token, &sess.mid, chat_id, text, &self.db)
+            .send_text(&sess.auth_token, &sess.mid, chat_id, text, reply_to_id, &self.db)
             .await?;
         self.db.upsert_messages(std::slice::from_ref(&msg));
         Ok(msg)
     }
 
-    /// Gửi tệp ảnh lên phòng chat LINE (chuyển đổi/đọc bytes ảnh và gửi qua OBS).
+    /// Gửi tệp ảnh lên phòng chat LINE (ưu tiên mã hoá E2EE `uploadMediaByE2EE` khi có khoá).
     pub async fn send_image_bytes(
         &self,
         chat_id: &str,
@@ -240,10 +333,339 @@ impl LineCore {
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let msg = self
             .direct
-            .upload_and_send_image(&sess.auth_token, &sess.mid, chat_id, img_bytes, filename)
+            .upload_and_send_image(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                img_bytes,
+                filename,
+                &self.db,
+            )
             .await?;
         self.db.upsert_messages(std::slice::from_ref(&msg));
         Ok(msg)
+    }
+
+    /// Gửi Video (`.mp4`) hoặc Tệp đính kèm bất kỳ lên phòng chat LINE (ưu tiên E2EE `emv`/`emf`).
+    pub async fn send_file_or_video_bytes(
+        &self,
+        chat_id: &str,
+        is_video: bool,
+        bytes: &[u8],
+        filename: &str,
+        duration_ms: Option<i64>,
+    ) -> Result<LineMessage, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let msg = self
+            .direct
+            .upload_and_send_file_or_video(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                is_video,
+                bytes,
+                filename,
+                duration_ms,
+                &self.db,
+            )
+            .await?;
+        self.db.upsert_messages(std::slice::from_ref(&msg));
+        Ok(msg)
+    }
+
+    /// Thả cảm xúc lên tin nhắn LINE và cập nhật ngay vào `line.db`.
+    pub async fn react_message(&self, msg_id: &str, reaction_code: i32) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .react_message(&sess.auth_token, msg_id, reaction_code)
+            .await?;
+        if let Some(em) = reaction_code_to_emoji(reaction_code) {
+            self.db.append_message_reaction(msg_id, em);
+        }
+        Ok(())
+    }
+
+    /// Thu hồi tin nhắn đã gửi và cập nhật trạng thái trong `line.db`.
+    pub async fn unsend_message(&self, msg_id: &str) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct.unsend_message(&sess.auth_token, msg_id).await?;
+        self.db.mark_message_unsent(msg_id);
+        Ok(())
+    }
+
+    /// Chuyển tiếp tin nhắn sang một phòng chat LINE khác.
+    pub async fn forward_message(
+        &self,
+        target_chat_id: &str,
+        source: &LineMessage,
+    ) -> Result<LineMessage, String> {
+        if source.msg_type == "image" && !source.media_url.is_empty() {
+            if let Ok(path) = self
+                .cache_message_image_full_jpg(&source.id, &source.media_url)
+                .await
+            {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    return self
+                        .send_image_bytes(target_chat_id, &bytes, "forwarded.jpg")
+                        .await;
+                }
+            }
+        }
+        let body = if source.text.trim().is_empty() {
+            "[Tin nhắn được chuyển tiếp]".to_string()
+        } else {
+            source.text.clone()
+        };
+        self.send_text(target_chat_id, &body).await
+    }
+
+    /// Tải & giải mã Tin nhắn thoại (`.m4a`) về `<line_dir>/media-cache/aud_{id}.m4a`.
+    pub async fn cache_voice_m4a(&self, msg_id: &str, media_url: &str) -> Result<PathBuf, String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Không tạo được thư mục cache thoại: {e}"))?;
+        let dest = cache_dir.join(format!("aud_{}.m4a", sanitize_path_seg(msg_id)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = if let Some(rest) = media_url.strip_prefix("line-e2ee-aud://") {
+            let parts: Vec<&str> = rest.splitn(4, '|').collect();
+            if parts.len() != 4 {
+                return Err("Định dạng thoại E2EE không hợp lệ".into());
+            }
+            self.direct
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    false,
+                )
+                .await?
+        } else if let Some(mid) = media_url.strip_prefix("line-obs-aud://") {
+            self.direct
+                .download_talk_media_bytes(&sess.auth_token, mid)
+                .await?
+        } else {
+            return Err("Tin nhắn thoại chưa giải mã được khoá E2EE".into());
+        };
+        std::fs::write(&dest, &bytes).map_err(|e| format!("Không lưu được tệp thoại: {e}"))?;
+        Ok(dest)
+    }
+
+    /// Tải & giải mã Tệp đính kèm (`ctype == 14`) về `<line_dir>/media-cache/file_{id}_{name}`.
+    pub async fn cache_file_attachment(
+        &self,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Result<(PathBuf, String), String> {
+        let cache_dir = self.line_dir.join("media-cache");
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Không tạo được thư mục cache tệp: {e}"))?;
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let (fname, bytes) = if let Some(rest) = media_url.strip_prefix("line-e2ee-file://") {
+            let parts: Vec<&str> = rest.splitn(5, '|').collect();
+            if parts.len() < 4 {
+                return Err("Định dạng tệp E2EE không hợp lệ".into());
+            }
+            let name = parts
+                .get(4)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let b = self
+                .direct
+                .download_e2ee_obs_media(
+                    &sess.auth_token,
+                    parts[2],
+                    parts[0],
+                    parts[1],
+                    parts[3],
+                    false,
+                )
+                .await?;
+            (name, b)
+        } else if let Some(rest) = media_url.strip_prefix("line-obs-file://") {
+            let parts: Vec<&str> = rest.splitn(2, '|').collect();
+            let mid = parts[0];
+            let name = parts
+                .get(1)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("attachment.bin")
+                .to_string();
+            let b = self
+                .direct
+                .download_talk_media_bytes(&sess.auth_token, mid)
+                .await?;
+            (name, b)
+        } else {
+            return Err("Tệp đính kèm chưa giải mã được khoá E2EE".into());
+        };
+        let safe_tail: String = fname
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(80)
+            .collect();
+        let dest = cache_dir.join(format!("file_{}_{}", sanitize_path_seg(msg_id), safe_tail));
+        std::fs::write(&dest, &bytes).map_err(|e| format!("Không lưu được tệp đính kèm: {e}"))?;
+        Ok((dest, fname))
+    }
+
+    pub fn search_messages(&self, query: &str, chat_id: Option<&str>) -> Vec<LineMessage> {
+        self.db.search_messages(query, chat_id, 100)
+    }
+
+    pub fn media_messages_for(&self, chat_id: &str, kind: &str) -> Vec<LineMessage> {
+        self.db.media_messages_for(chat_id, kind, 200)
+    }
+
+    pub fn set_conversation_pinned(&self, chat_id: &str, pinned: bool) {
+        self.db.set_conversation_pinned(chat_id, pinned);
+    }
+
+    pub fn set_conversation_muted(&self, chat_id: &str, muted: bool) {
+        self.db.set_conversation_muted(chat_id, muted);
+    }
+
+    pub async fn sync_contacts(&self) -> Result<Vec<LineContact>, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .fetch_all_contacts(&sess.auth_token, &self.db)
+            .await
+    }
+
+    pub fn list_contacts(&self) -> Vec<LineContact> {
+        self.db.list_contacts()
+    }
+
+    pub async fn fetch_group_members(&self, chat_id: &str) -> Result<Vec<LineContact>, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .fetch_group_members(&sess.auth_token, chat_id, &self.db)
+            .await
+    }
+
+    pub async fn create_album(&self, chat_id: &str, title: &str) -> Result<LineAlbum, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .create_album(&sess.auth_token, &sess.mid, chat_id, title)
+            .await
+    }
+
+    pub async fn upload_album_photo(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        img_bytes: &[u8],
+        filename: &str,
+    ) -> Result<String, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .upload_album_photo(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                album_id,
+                img_bytes,
+                filename,
+            )
+            .await
+    }
+
+    /// Tải Video nằm trong Album LINE (`/oa/r/album/v/{oid}`) về `<line_dir>/album-cache/{album_id}/{oid}.mp4`.
+    pub async fn cache_album_video_mp4(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        photo: &LineAlbumPhoto,
+    ) -> Result<PathBuf, String> {
+        let cache_dir = self
+            .line_dir
+            .join("album-cache")
+            .join(sanitize_path_seg(album_id));
+        std::fs::create_dir_all(&cache_dir)
+            .map_err(|e| format!("Không tạo được thư mục cache video Album: {e}"))?;
+        let dest = cache_dir.join(format!("{}.mp4", sanitize_path_seg(&photo.oid)));
+        if dest.is_file() && dest.metadata().map(|m| m.len() > 256).unwrap_or(false) {
+            return Ok(dest);
+        }
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let bytes = self
+            .direct
+            .download_album_photo(&sess.auth_token, chat_id, album_id, &photo.oid, true)
+            .await?;
+        std::fs::write(&dest, &bytes)
+            .map_err(|e| format!("Không lưu được video Album LINE: {e}"))?;
+        Ok(dest)
+    }
+
+    /// Tạo đường dẫn phòng gọi nhóm LINE (`CallService::createGroupCallUrl`).
+    pub async fn create_group_call_url(&self, title: &str) -> Result<String, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .create_group_call_url(&sess.auth_token, title)
+            .await
+    }
+
+    // ==================== ĐA TÀI KHOẢN LINE CÓ MÃ PIN 6 SỐ (Pha D) ====================
+
+    pub fn list_accounts(&self) -> Vec<LineAccountSummary> {
+        accounts::list_accounts(&self.base_line_dir)
+    }
+
+    pub fn set_account_pin(
+        &self,
+        mid: &str,
+        old_pin: Option<&str>,
+        new_pin: &str,
+    ) -> Result<(), String> {
+        accounts::set_account_pin(&self.base_line_dir, mid, old_pin, new_pin)
+    }
+
+    pub fn switch_account_with_pin(&self, target_mid: &str, pin: &str) -> Result<Self, String> {
+        let dir = accounts::switch_account_with_pin(&self.base_line_dir, target_mid, pin)?;
+        Self::open_in_dir(self.base_line_dir.clone(), dir)
+    }
+
+    pub fn prepare_new_account_core(&self) -> Result<Self, String> {
+        let dir = accounts::prepare_new_account_dir(&self.base_line_dir)?;
+        Self::open_in_dir(self.base_line_dir.clone(), dir)
+    }
+
+    pub fn remove_account(&self, mid: &str) -> Result<(), String> {
+        accounts::remove_account(&self.base_line_dir, mid)
     }
 
     /// Tải ảnh tin nhắn LINE (hỗ trợ cả ảnh thường `line-obs://` lẫn ảnh E2EE `line-e2ee-img://`) về máy ở định dạng `.jpg`.
@@ -595,6 +1017,16 @@ impl LineCore {
         let mut saved = 0usize;
         for (idx, p) in photos.iter().enumerate() {
             if p.is_video {
+                if let Ok(cached) = self.cache_album_video_mp4(chat_id, album_id, p).await {
+                    let out_path = dest_dir.join(format!(
+                        "{:03}_{}.mp4",
+                        idx + 1,
+                        sanitize_path_seg(&p.id)
+                    ));
+                    if std::fs::copy(&cached, &out_path).is_ok() {
+                        saved += 1;
+                    }
+                }
                 continue;
             }
             let out_path = dest_dir.join(format!(
@@ -711,6 +1143,8 @@ mod tests {
             last_text: "Chào bạn".into(),
             last_ts: 1700000100000,
             unread: 2,
+            pinned: false,
+            muted: false,
         }]);
         assert_eq!(core.db.total_unread(), 2);
 
@@ -724,11 +1158,23 @@ mod tests {
             text: "Xin chào từ LINE Direct".into(),
             media_url: String::new(),
             ts: 1700000100000,
+            reply_to_id: String::new(),
+            reactions: String::new(),
+            unsent: false,
         };
         core.db.upsert_messages(&[m1.clone(), m1]);
         let msgs = core.db.messages_for("u_line_001", 50);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].text, "Xin chào từ LINE Direct");
+
+        // Kiểm tra ghim, tìm kiếm, cảm xúc, thu hồi
+        core.set_conversation_pinned("u_line_001", true);
+        assert!(core.db.list_conversations()[0].pinned);
+        assert_eq!(core.search_messages("LINE Direct", None).len(), 1);
+        core.db.append_message_reaction("m1", "👍");
+        assert_eq!(core.db.messages_for("u_line_001", 10)[0].reactions, "👍");
+        core.db.mark_message_unsent("m1");
+        assert!(core.db.messages_for("u_line_001", 10)[0].unsent);
 
         core.db.mark_conversation_read("u_line_001");
         assert_eq!(core.db.total_unread(), 0);

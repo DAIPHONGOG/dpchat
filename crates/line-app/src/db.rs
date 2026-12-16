@@ -18,6 +18,13 @@ pub struct LineProfile {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineContact {
+    pub mid: String,
+    pub name: String,
+    pub avatar: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineConversation {
     pub id: String,
     pub name: String,
@@ -26,6 +33,10 @@ pub struct LineConversation {
     pub last_text: String,
     pub last_ts: i64,
     pub unread: i64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +50,12 @@ pub struct LineMessage {
     pub text: String,
     pub media_url: String,
     pub ts: i64,
+    #[serde(default)]
+    pub reply_to_id: String,
+    #[serde(default)]
+    pub reactions: String,
+    #[serde(default)]
+    pub unsent: bool,
 }
 
 #[derive(Clone)]
@@ -109,6 +126,16 @@ impl LineDb {
             );",
         )
         .map_err(|e| format!("Lỗi khởi tạo schema line.db: {e}"))?;
+        // Nâng cấp schema tương thích ngược (bỏ qua nếu cột đã tồn tại)
+        for sql in [
+            "ALTER TABLE line_conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_messages ADD COLUMN unsent INTEGER NOT NULL DEFAULT 0",
+        ] {
+            let _ = conn.execute(sql, []);
+        }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
@@ -180,8 +207,8 @@ impl LineDb {
             return Vec::new();
         };
         let Ok(mut st) = g.prepare(
-            "SELECT id, name, avatar, is_group, last_text, last_ts, unread
-             FROM line_conversations ORDER BY last_ts DESC, name ASC",
+            "SELECT id, name, avatar, is_group, last_text, last_ts, unread, pinned, muted
+             FROM line_conversations ORDER BY pinned DESC, last_ts DESC, name ASC",
         ) else {
             return Vec::new();
         };
@@ -194,10 +221,43 @@ impl LineDb {
                 last_text: r.get(4)?,
                 last_ts: r.get(5)?,
                 unread: r.get(6)?,
+                pinned: r.get::<_, i64>(7).unwrap_or(0) != 0,
+                muted: r.get::<_, i64>(8).unwrap_or(0) != 0,
             })
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
+    }
+
+    pub fn set_conversation_pinned(&self, chat_id: &str, pinned: bool) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET pinned = ?2 WHERE id = ?1",
+                params![chat_id, if pinned { 1i64 } else { 0i64 }],
+            );
+        }
+    }
+
+    pub fn set_conversation_muted(&self, chat_id: &str, muted: bool) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET muted = ?2 WHERE id = ?1",
+                params![chat_id, if muted { 1i64 } else { 0i64 }],
+            );
+        }
+    }
+
+    pub fn is_conversation_muted(&self, chat_id: &str) -> bool {
+        let Ok(g) = self.conn.lock() else {
+            return false;
+        };
+        g.query_row(
+            "SELECT muted FROM line_conversations WHERE id = ?1",
+            params![chat_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false)
     }
 
     pub fn mark_conversation_read(&self, chat_id: &str) {
@@ -230,12 +290,15 @@ impl LineDb {
         };
         let mut inserted = 0usize;
         if let Ok(mut st) = tx.prepare(
-            "INSERT INTO line_messages (id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            "INSERT INTO line_messages (id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
                  sender_name = CASE WHEN trim(excluded.sender_name) != '' THEN excluded.sender_name ELSE line_messages.sender_name END,
-                 text = CASE WHEN trim(excluded.text) != '' THEN excluded.text ELSE line_messages.text END,
-                 media_url = CASE WHEN trim(excluded.media_url) != '' THEN excluded.media_url ELSE line_messages.media_url END",
+                 text = CASE WHEN line_messages.unsent = 1 THEN line_messages.text WHEN trim(excluded.text) != '' THEN excluded.text ELSE line_messages.text END,
+                 media_url = CASE WHEN line_messages.unsent = 1 THEN '' WHEN trim(excluded.media_url) != '' THEN excluded.media_url ELSE line_messages.media_url END,
+                 reply_to_id = CASE WHEN trim(excluded.reply_to_id) != '' THEN excluded.reply_to_id ELSE line_messages.reply_to_id END,
+                 reactions = CASE WHEN trim(excluded.reactions) != '' THEN excluded.reactions ELSE line_messages.reactions END,
+                 unsent = MAX(line_messages.unsent, excluded.unsent)",
         ) {
             for m in items {
                 if m.id.trim().is_empty() || m.chat_id.trim().is_empty() {
@@ -252,6 +315,9 @@ impl LineDb {
                         m.text,
                         m.media_url,
                         m.ts,
+                        m.reply_to_id,
+                        m.reactions,
+                        if m.unsent { 1i64 } else { 0i64 },
                     ])
                     .unwrap_or(0)
                     > 0
@@ -269,25 +335,137 @@ impl LineDb {
             return Vec::new();
         };
         let Ok(mut st) = g.prepare(
-            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
              FROM (
-                 SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts
+                 SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
                  FROM line_messages WHERE chat_id = ?1 ORDER BY ts DESC LIMIT ?2
              ) ORDER BY ts ASC",
         ) else {
             return Vec::new();
         };
-        st.query_map(params![chat_id, limit as i64], |r| {
-            Ok(LineMessage {
-                id: r.get(0)?,
-                chat_id: r.get(1)?,
-                sender_id: r.get(2)?,
-                sender_name: r.get(3)?,
-                mine: r.get::<_, i64>(4)? != 0,
-                msg_type: r.get(5)?,
-                text: r.get(6)?,
-                media_url: r.get(7)?,
-                ts: r.get(8)?,
+        st.query_map(params![chat_id, limit as i64], row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn oldest_message_for(&self, chat_id: &str) -> Option<(String, i64)> {
+        let g = self.conn.lock().ok()?;
+        g.query_row(
+            "SELECT id, ts FROM line_messages WHERE chat_id = ?1 AND ts > 0 ORDER BY ts ASC LIMIT 1",
+            params![chat_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .ok()
+    }
+
+    pub fn mark_message_unsent(&self, msg_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_messages SET unsent = 1, msg_type = 'text', text = '[Tin nhắn đã thu hồi]', media_url = '' WHERE id = ?1",
+                params![msg_id],
+            );
+        }
+    }
+
+    pub fn append_message_reaction(&self, msg_id: &str, emoji: &str) {
+        let Ok(g) = self.conn.lock() else {
+            return;
+        };
+        let cur: String = g
+            .query_row(
+                "SELECT reactions FROM line_messages WHERE id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .unwrap_or_default();
+        let mut parts: Vec<String> = cur
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !parts.iter().any(|p| p == emoji) {
+            parts.push(emoji.to_string());
+        }
+        let next = parts.join(" ");
+        let _ = g.execute(
+            "UPDATE line_messages SET reactions = ?2 WHERE id = ?1",
+            params![msg_id, next],
+        );
+    }
+
+    pub fn search_messages(
+        &self,
+        query: &str,
+        chat_id: Option<&str>,
+        limit: usize,
+    ) -> Vec<LineMessage> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let pattern = format!("%{q}%");
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        if let Some(cid) = chat_id {
+            let Ok(mut st) = g.prepare(
+                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
+                 FROM line_messages
+                 WHERE chat_id = ?1 AND (text LIKE ?2 COLLATE NOCASE OR sender_name LIKE ?2 COLLATE NOCASE)
+                 ORDER BY ts DESC LIMIT ?3",
+            ) else {
+                return Vec::new();
+            };
+            st.query_map(params![cid, pattern, limit as i64], row_to_message)
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        } else {
+            let Ok(mut st) = g.prepare(
+                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
+                 FROM line_messages
+                 WHERE text LIKE ?1 COLLATE NOCASE OR sender_name LIKE ?1 COLLATE NOCASE
+                 ORDER BY ts DESC LIMIT ?2",
+            ) else {
+                return Vec::new();
+            };
+            st.query_map(params![pattern, limit as i64], row_to_message)
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn media_messages_for(&self, chat_id: &str, kind: &str, limit: usize) -> Vec<LineMessage> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let sql = match kind {
+            "image" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type = 'image' AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
+            "video" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type = 'video' AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
+            "file" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('file','voice') AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
+            _ => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('image','video','file','voice') AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
+        };
+        let Ok(mut st) = g.prepare(sql) else {
+            return Vec::new();
+        };
+        st.query_map(params![chat_id, limit as i64], row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn list_contacts(&self) -> Vec<LineContact> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT mid, name, avatar FROM line_contacts WHERE trim(name) != '' ORDER BY name COLLATE NOCASE ASC",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map([], |r| {
+            Ok(LineContact {
+                mid: r.get(0)?,
+                name: r.get(1)?,
+                avatar: r.get(2)?,
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -472,6 +650,23 @@ impl LineDb {
             priv_key,
         })
     }
+}
+
+fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<LineMessage> {
+    Ok(LineMessage {
+        id: r.get(0)?,
+        chat_id: r.get(1)?,
+        sender_id: r.get(2)?,
+        sender_name: r.get(3)?,
+        mine: r.get::<_, i64>(4)? != 0,
+        msg_type: r.get(5)?,
+        text: r.get(6)?,
+        media_url: r.get(7)?,
+        ts: r.get(8)?,
+        reply_to_id: r.get::<_, String>(9).unwrap_or_default(),
+        reactions: r.get::<_, String>(10).unwrap_or_default(),
+        unsent: r.get::<_, i64>(11).unwrap_or(0) != 0,
+    })
 }
 
 fn decode_b64_32(s: &str) -> Option<[u8; 32]> {

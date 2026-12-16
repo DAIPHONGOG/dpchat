@@ -321,14 +321,16 @@ pub fn decrypt_message_v1(
     }
 }
 
-/// Mã hoá tin nhắn chữ theo chuẩn Letter Sealing v2 (`AES-256-GCM` + AAD).
+/// Mã hoá payload JSON E2EE theo chuẩn Letter Sealing v2 (`AES-256-GCM` + AAD) cho mọi loại nội dung
+/// (`content_type`: 0=Text, 1=Image, 2=Video, 3=Audio, 14=File).
 #[allow(clippy::too_many_arguments)]
-pub fn encrypt_text_v2(
+pub fn encrypt_payload_v2(
     sender_key_id: i32,
     receiver_key_id: i32,
     shared_secret: &[u8; 32],
     spec_version: i32,
-    text: &str,
+    content_type: i32,
+    payload_json: &str,
     to: &str,
     from: &str,
 ) -> Result<Vec<Vec<u8>>, String> {
@@ -340,8 +342,14 @@ pub fn encrypt_text_v2(
         .map_err(|_| "Lỗi sinh nonce ngẫu nhiên")?;
 
     let gcm_key = sha256_parts(&[shared_secret, &salt, b"Key"]);
-    let aad = generate_aad(to, from, sender_key_id, receiver_key_id, spec_version, 0);
-    let payload_json = serde_json::json!({ "text": text }).to_string();
+    let aad = generate_aad(
+        to,
+        from,
+        sender_key_id,
+        receiver_key_id,
+        spec_version,
+        content_type,
+    );
 
     let cipher = Aes256Gcm::new_from_slice(&gcm_key)
         .map_err(|e| format!("Khởi tạo AES-256-GCM lỗi: {e}"))?;
@@ -362,6 +370,86 @@ pub fn encrypt_text_v2(
         sender_key_id.to_be_bytes().to_vec(),
         receiver_key_id.to_be_bytes().to_vec(),
     ])
+}
+
+/// Mã hoá tin nhắn chữ theo chuẩn Letter Sealing v2 (`AES-256-GCM` + AAD).
+#[allow(clippy::too_many_arguments)]
+pub fn encrypt_text_v2(
+    sender_key_id: i32,
+    receiver_key_id: i32,
+    shared_secret: &[u8; 32],
+    spec_version: i32,
+    text: &str,
+    to: &str,
+    from: &str,
+) -> Result<Vec<Vec<u8>>, String> {
+    let payload_json = serde_json::json!({ "text": text }).to_string();
+    encrypt_payload_v2(
+        sender_key_id,
+        receiver_key_id,
+        shared_secret,
+        spec_version,
+        0,
+        &payload_json,
+        to,
+        from,
+    )
+}
+
+/// Mã hoá tệp media E2EE để tải lên LINE OBS (`emi`/`emv`/`emf`).
+/// - `key_material_opt`: truyền `None` để sinh mới 32 byte ngẫu nhiên, hoặc truyền khoá gốc khi mã hoá `__ud-preview`.
+/// - `chunked`: bật `true` cho Video (`emv`) để tính HMAC trên nối tiếp SHA-256 từng khối 128 KiB và trả về `chunk_digests` cho `__ud-hash`.
+/// Trả về `(key_material_b64, encrypted_with_tag, chunk_digests)`.
+pub fn encrypt_media_by_key_material(
+    raw_data: &[u8],
+    key_material_opt: Option<&[u8]>,
+    chunked: bool,
+) -> Result<(String, Vec<u8>, Vec<u8>), String> {
+    let km: Vec<u8> = if let Some(existing) = key_material_opt {
+        existing.to_vec()
+    } else {
+        let rng = SystemRandom::new();
+        let mut buf = [0u8; 32];
+        rng.fill(&mut buf)
+            .map_err(|_| "Lỗi sinh keyMaterial ngẫu nhiên".to_string())?;
+        buf.to_vec()
+    };
+
+    let hk = Hkdf::<Sha256>::new(Some(&[]), &km);
+    let mut derived = [0u8; 76];
+    hk.expand(b"FileEncryption", &mut derived)
+        .map_err(|_| "HKDF FileEncryption thất bại".to_string())?;
+
+    let enc_key = &derived[0..32];
+    let mac_key = &derived[32..64];
+    let mut iv = [0u8; 16];
+    iv[..12].copy_from_slice(&derived[64..76]);
+
+    let mut enc_data = raw_data.to_vec();
+    let mut cipher = Aes256Ctr::new(enc_key.into(), &iv.into());
+    cipher.apply_keystream(&mut enc_data);
+
+    let mut chunk_digests = Vec::new();
+    let tag_input: &[u8] = if chunked {
+        for chunk in enc_data.chunks(MEDIA_TAG_CHUNK) {
+            chunk_digests.extend_from_slice(&sha256_parts(&[chunk]));
+        }
+        &chunk_digests
+    } else {
+        &enc_data
+    };
+
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(mac_key)
+        .map_err(|_| "Khởi tạo HMAC media thất bại".to_string())?;
+    mac.update(tag_input);
+    let tag = mac.finalize().into_bytes();
+
+    let mut encrypted_with_tag = Vec::with_capacity(enc_data.len() + tag.len());
+    encrypted_with_tag.extend_from_slice(&enc_data);
+    encrypted_with_tag.extend_from_slice(&tag);
+
+    let key_material_b64 = base64::engine::general_purpose::STANDARD.encode(&km);
+    Ok((key_material_b64, encrypted_with_tag, chunk_digests))
 }
 
 /// Giải mã ảnh/tệp E2EE tải từ LINE OBS bằng `keyMaterial` (base64):
@@ -552,5 +640,24 @@ mod tests {
 
         let dec = decrypt_media_by_key_material(&enc, &km_b64).expect("decrypt media");
         assert_eq!(dec, plain);
+    }
+
+    #[test]
+    fn encrypt_and_decrypt_media_full_and_chunked_roundtrip() {
+        let plain: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+
+        // Full HMAC (image / file)
+        let (km1, enc1, digests1) =
+            encrypt_media_by_key_material(&plain[..4096], None, false).expect("enc full");
+        assert!(digests1.is_empty());
+        let dec1 = decrypt_media_by_key_material(&enc1, &km1).expect("dec full");
+        assert_eq!(dec1, &plain[..4096]);
+
+        // Chunked HMAC (video >= 2 chunks 128KiB)
+        let (km2, enc2, digests2) =
+            encrypt_media_by_key_material(&plain, None, true).expect("enc chunked");
+        assert_eq!(digests2.len(), 3 * 32);
+        let dec2 = decrypt_media_by_key_material(&enc2, &km2).expect("dec chunked");
+        assert_eq!(dec2, plain);
     }
 }
