@@ -1,18 +1,7 @@
 name: CI (Windows x64)
 
+# Chạy tay khi cần kiểm tra trên runner GitHub (tránh tốn quota Windows 2x mỗi lần push main).
 on:
-  pull_request:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - 'LICENSE'
   workflow_dispatch:
 
 permissions:
@@ -36,9 +25,17 @@ jobs:
         with:
           cache-on-failure: true
           key: ci-dpzalo-windows-x64
-      - name: Ensure Strawberry Perl, NASM & CMake
+      - name: Ensure LLVM (lld-link), Strawberry Perl, NASM & CMake
         shell: pwsh
         run: |
+          if (-not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+              choco install llvm -y
+            }
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
             choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
           }
@@ -69,8 +66,6 @@ jobs:
         run: |
           cargo build --bin dpzalo
           cargo test --bin dpzalo -- --skip live
-          cargo test -p zalo-core --lib
-          cargo test -p zalo-app --lib
-          cargo test -p zalo-media --lib
+          cargo test -p zalo-core -p zalo-media -p line-app --lib
           cargo clippy --workspace -- -D clippy::correctness -D clippy::let_underscore_future
           python -m py_compile scripts/generate-latest-json.py scripts/gen-updater-keys.py

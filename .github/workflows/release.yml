@@ -1,13 +1,13 @@
 name: DPZalo Windows Release (NUC Bundle)
 
+# Build chính thực hiện trên PC qua scripts/build-local.ps1 -Publish.
+# Workflow này giữ ở chế độ chạy tay (workflow_dispatch) để build dự phòng trên GitHub khi cần,
+# tránh tốn quota Windows runner (2x) và tránh gửi email lỗi mỗi khi đẩy tag v*.
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
     inputs:
       release_version:
-        description: 'Version tag (e.g. v1.0.0; defaults to Cargo.toml version)'
+        description: 'Version tag (e.g. v2.0.0-beta.7; defaults to Cargo.toml version)'
         type: string
         default: ''
       release_notes:
@@ -45,9 +45,17 @@ jobs:
         with:
           cache-on-failure: true
           key: release-dpzalo-windows-x64
-      - name: Ensure Strawberry Perl, NASM, CMake & Inno Setup
+      - name: Ensure LLVM (lld-link), Strawberry Perl, NASM, CMake & Inno Setup
         shell: pwsh
         run: |
+          if (-not (Get-Command lld-link -ErrorAction SilentlyContinue)) {
+            if (-not (Test-Path "C:\Program Files\LLVM\bin\lld-link.exe")) {
+              choco install llvm -y
+            }
+          }
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
           if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
             choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y
           }
@@ -78,17 +86,13 @@ jobs:
           } catch {}
       - name: Build release binary (with embedded icon & Ed25519 pubkey)
         shell: pwsh
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
           cargo build --release --bin dpzalo
-      - name: Run Windows release unit tests
+      - name: Run Windows unit tests
         shell: pwsh
-        env:
-          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
         run: |
-          cargo test --release --bin dpzalo -- --skip live
-          cargo test --release -p zalo-media --lib
+          cargo test -p zalo-core -p zalo-media -p line-app --lib
+          cargo test --bin dpzalo -- --skip live
       - name: Fetch pinned FFmpeg essentials for Windows (SHA-256 verified)
         shell: pwsh
         run: |
@@ -127,6 +131,7 @@ jobs:
           Copy-Item target/release/dpzalo.exe dist/dpzalo-windows-x64/dpzalo.exe -Force
           Copy-Item assets/dpzalo.ico dist/dpzalo-windows-x64/dpzalo.ico -Force
           Copy-Item assets/dpzalo.png dist/dpzalo-windows-x64/dpzalo.png -Force
+          Set-Content -Path dist/dpzalo-windows-x64/portable.mode -Value "portable=1" -Encoding Ascii
           Compress-Archive -Path dist/dpzalo-windows-x64/* -DestinationPath dist/dpzalo-windows-x64.zip -Force
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\dpzalo.iss"
       - name: Install signing dependency (isolated from secrets)
@@ -145,13 +150,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path "dist/nuc-publish/$tag" | Out-Null
           Copy-Item "dist/dpzalo-windows-x64.zip" "dist/nuc-publish/$tag/dpzalo-windows-x64.zip" -Force
           Copy-Item "dist/DPZalo-Setup-x64.exe" "dist/nuc-publish/$tag/DPZalo-Setup-x64.exe" -Force
-          python scripts/generate-latest-json.py `
-            --version "$ver" `
-            --base-url "$env:UPDATE_BASE_URL" `
-            --assets-dir "dist/nuc-publish/$tag" `
-            --out-dir "dist/nuc-publish" `
-            --notes "$env:INPUT_NOTES" `
-            --require-signing-key
+          $genArgs = @(
+            "scripts/generate-latest-json.py",
+            "--version", $ver,
+            "--base-url", $env:UPDATE_BASE_URL,
+            "--assets-dir", "dist/nuc-publish/$tag",
+            "--out-dir", "dist/nuc-publish",
+            "--require-signing-key"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_NOTES)) {
+            $genArgs += @("--notes", $env:INPUT_NOTES)
+          }
+          python @genArgs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dpzalo-nuc-bundle
