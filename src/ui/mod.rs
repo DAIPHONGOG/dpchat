@@ -13,6 +13,7 @@ pub mod features;
 pub mod icons;
 pub mod info;
 pub mod lightbox;
+pub mod line_menu;
 pub mod line_view;
 pub mod login;
 pub mod media;
@@ -741,6 +742,20 @@ impl RootShell {
         let ctrl_or_cmd = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         let shift = event.keystroke.modifiers.shift;
 
+        // Dán ảnh trực tiếp từ Clipboard Windows (Ctrl+V) vào phòng chat LINE đang mở
+        if ctrl_or_cmd
+            && !shift
+            && key.eq_ignore_ascii_case("v")
+            && self.store.read(cx).active_platform == crate::app::store::PlatformKind::Line
+            && self.store.read(cx).line_logged_in
+            && self.store.read(cx).line_active_chat.is_some()
+            && !self.store.read(cx).line_account_modal_open
+            && crate::app::line_actions::line_try_paste_clipboard_image(self.store.clone(), cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+
         // Khi modal Chuyển tài khoản đang ở màn nhập mã PIN 6 số: hỗ trợ gõ trực tiếp 0-9, Backspace, Enter, Escape.
         {
             let (acct_open, in_switch_pin, in_setup_pin, busy) = {
@@ -889,9 +904,23 @@ impl RootShell {
                     || s.invite_group_open
                     || s.group_call_pick_open
                     || s.group_call_invite_open
-                    || s.send_card_open;
+                    || s.send_card_open
+                    || s.line_msg_menu.is_some()
+                    || s.line_conv_menu.is_some()
+                    || s.line_media_menu.is_some()
+                    || s.line_forward_msg.is_some()
+                    || s.line_account_modal_open;
                 if any {
                     s.close_overlay_modals();
+                    s.line_forward_msg = None;
+                    s.line_account_modal_open = false;
+                    s.line_account_pin_target = None;
+                    cx.notify();
+                    return true;
+                }
+                if s.line_select_img_mode {
+                    s.line_select_img_mode = false;
+                    s.line_selected_imgs.clear();
                     cx.notify();
                     return true;
                 }
@@ -2289,6 +2318,15 @@ impl Render for RootShell {
         }
         if let Some(m) = menu::render_quick_react_bar(&self.store, window, cx) {
             root = root.child(gpui::deferred(m).with_priority(65));
+        }
+        if let Some(m) = line_menu::render_line_msg_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
+        if let Some(m) = line_menu::render_line_conv_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
+        if let Some(m) = line_menu::render_line_media_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
         }
 
         // --- Card hồ sơ người / nhóm (deferred 45: nổi trên Quản lý bạn bè/nhóm ở 35, dưới Lightbox ở 55) ---

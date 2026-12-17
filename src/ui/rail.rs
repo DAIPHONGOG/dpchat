@@ -218,6 +218,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         update_version,
         active_platform,
         line_unread,
+        line_rail_tab,
+        line_unseen_notifs,
+        line_account_modal_open,
+        line_accounts_count,
     ) = {
         let s = store.read(cx);
         let pal = palette(&s.shell_settings.theme);
@@ -255,7 +259,34 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             update_version,
             s.active_platform,
             s.line_unread_total,
+            s.line_rail_tab,
+            s.line_unseen_notifs,
+            s.line_account_modal_open,
+            s.line_accounts.len(),
         )
+    };
+    let is_zalo = active_platform == crate::app::store::PlatformKind::Zalo;
+    let is_line = active_platform == crate::app::store::PlatformKind::Line;
+    let active_tab_index: usize = if is_line {
+        line_rail_tab as usize
+    } else {
+        current_tab
+    };
+    let chat_badge_count = if is_line { line_unread } else { total_unread };
+    let notif_badge_count = if is_line {
+        line_unseen_notifs
+    } else {
+        unseen_notifs
+    };
+    let acct_open_any = if is_line {
+        line_account_modal_open
+    } else {
+        account_switcher_open
+    };
+    let acct_count_any = if is_line {
+        line_accounts_count
+    } else {
+        saved_accounts_count
     };
 
     let display_name = if me_name.trim().is_empty() {
@@ -314,7 +345,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             cx,
         ));
 
-    // Tab 0: Tin nhắn (click đúp vào icon danh sách sẽ cuộn lên đầu danh sách hội thoại)
+    // Tab 0: Tin nhắn (tự nhận diện Zalo hoặc LINE đang chọn; click đúp đặt lại bộ lọc & cuộn đầu)
     let st0 = store.clone();
     let tab_chat = rail_nav_btn(
         "rail-tab-chat",
@@ -322,9 +353,9 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::Chat,
         20.0,
         13.0,
-        current_tab == 0,
+        active_tab_index == 0,
         false,
-        format_badge(total_unread),
+        format_badge(chat_badge_count),
         false,
         pal,
         move |_, cx| {
@@ -346,6 +377,13 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                     hit
                 })
                 .unwrap_or(false);
+            if st0.read(cx).active_platform == crate::app::store::PlatformKind::Line {
+                crate::app::line_actions::line_set_rail_tab(st0.clone(), 0, cx);
+                if is_double {
+                    crate::app::line_actions::line_set_chat_filter(st0.clone(), 0, cx);
+                }
+                return;
+            }
             st0.update(cx, |s, cx| {
                 let was_chat = s.rail_tab == 0;
                 s.chat_menu = false;
@@ -360,7 +398,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Tab 1: Bạn bè
+    // Tab 1: Danh bạ / Bạn bè (tự nhận diện Zalo hoặc LINE đang chọn)
     let st1 = store.clone();
     let tab_contacts = rail_nav_btn(
         "rail-tab-contacts",
@@ -368,12 +406,16 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::UserPlus,
         20.0,
         13.0,
-        current_tab == 1,
+        active_tab_index == 1,
         false,
         None,
         false,
         pal,
         move |_, cx| {
+            if st1.read(cx).active_platform == crate::app::store::PlatformKind::Line {
+                crate::app::line_actions::line_set_rail_tab(st1.clone(), 1, cx);
+                return;
+            }
             st1.update(cx, |s, cx| {
                 s.chat_menu = false;
                 s.show_info = false;
@@ -385,7 +427,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Tab 2: Thông báo
+    // Tab 2: Thông báo (tự nhận diện Zalo hoặc LINE đang chọn)
     let st2 = store.clone();
     let tab_notifs = rail_nav_btn(
         "rail-tab-notifs",
@@ -393,12 +435,16 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::Bell,
         20.0,
         13.0,
-        current_tab == 2,
+        active_tab_index == 2,
         false,
-        format_badge(unseen_notifs),
+        format_badge(notif_badge_count),
         false,
         pal,
         move |_, cx| {
+            if st2.read(cx).active_platform == crate::app::store::PlatformKind::Line {
+                crate::app::line_actions::line_set_rail_tab(st2.clone(), 2, cx);
+                return;
+            }
             st2.update(cx, |s, cx| {
                 s.chat_menu = false;
                 s.show_info = false;
@@ -547,8 +593,12 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     }
 
     let st_acct = store.clone();
-    let acct_tip = SharedString::from(t(lang, "Chuyển tài khoản", "Switch account"));
-    let (acct_bg, acct_border, acct_icon_color, acct_hover_bg) = if account_switcher_open {
+    let acct_tip = SharedString::from(if is_line {
+        t(lang, "Chuyển tài khoản LINE (PIN)", "Switch LINE account (PIN)")
+    } else {
+        t(lang, "Chuyển tài khoản Zalo", "Switch Zalo account")
+    });
+    let (acct_bg, acct_border, acct_icon_color, acct_hover_bg) = if acct_open_any {
         (
             if pal.is_dark {
                 pal.accent_soft
@@ -612,11 +662,15 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .tooltip(move |window, cx| Tooltip::new(acct_tip.clone()).build(window, cx))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
-            social_actions::open_account_switcher(st_acct.clone(), cx);
+            if st_acct.read(cx).active_platform == crate::app::store::PlatformKind::Line {
+                crate::app::line_actions::line_open_account_modal(st_acct.clone(), cx);
+            } else {
+                social_actions::open_account_switcher(st_acct.clone(), cx);
+            }
         })
         .child(icon(IconKind::Users, 18.0, acct_icon_color));
 
-    if saved_accounts_count > 1 {
+    if acct_count_any > 1 {
         btn_accounts = btn_accounts.child(
             div()
                 .absolute()
@@ -635,7 +689,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 .text_size(px(9.5))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(pal.accent_ink)
-                .child(saved_accounts_count.to_string()),
+                .child(acct_count_any.to_string()),
         );
     }
 
@@ -644,8 +698,6 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     // Cụm chuyển nhanh nền tảng (Zalo / LINE) — gọn đẹp ngay trên thanh Rail bên trái
     let st_plat_zalo = store.clone();
     let st_plat_line = store.clone();
-    let is_zalo = active_platform == crate::app::store::PlatformKind::Zalo;
-    let is_line = active_platform == crate::app::store::PlatformKind::Line;
 
     let mut btn_plat_zalo = div()
         .id("rail-platform-zalo")

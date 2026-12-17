@@ -21,6 +21,29 @@ pub const GROUP_INFO_CACHE_CAP: usize = 64;
 pub const POLL_CACHE_CAP: usize = 256;
 pub const NOTIFS_READ_IDS_CAP: usize = 2048;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LineMediaMenuTarget {
+    ChatMessage {
+        msg_id: String,
+        media_url: String,
+        is_video: bool,
+    },
+    AlbumPhoto {
+        photo: line_app::LineAlbumPhoto,
+    },
+}
+
+/// Dòng sự kiện hiển thị trong Trung tâm Thông báo LINE (Tab Chuông trên Rail khi đang ở LINE).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineNotifItem {
+    pub id: String,
+    pub chat_id: String,
+    pub title: String,
+    pub body: String,
+    pub is_call: bool,
+    pub ts: i64,
+}
+
 /// Nền tảng chat đang hiển thị trên cửa sổ chính DPZalo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum PlatformKind {
@@ -253,6 +276,19 @@ pub struct AppStore {
     pub line_account_modal_open: bool,
     pub line_account_pin_target: Option<(String, String, bool)>,
     pub line_call_link: Option<String>,
+    // --- Chuẩn LINE PC: Đồng bộ Rail, Chat Folders, 3 lớp Menu chuột phải, Hover & Thông báo ---
+    /// Tab thanh Rail khi đang chọn LINE: 0 = Tin nhắn, 1 = Danh bạ, 2 = Thông báo.
+    pub line_rail_tab: u8,
+    /// Bộ lọc thư mục chat LINE PC: 0 = Tất cả, 1 = Chưa đọc, 2 = Bạn bè, 3 = Nhóm.
+    pub line_chat_filter: u8,
+    pub line_notifs: Vec<LineNotifItem>,
+    pub line_unseen_notifs: i64,
+    pub line_msg_menu: Option<(String, f64, f64)>,
+    pub line_conv_menu: Option<(String, f64, f64)>,
+    pub line_media_menu: Option<(LineMediaMenuTarget, f64, f64)>,
+    pub line_hovered_msg_id: Option<String>,
+    pub line_select_img_mode: bool,
+    pub line_scroll_seq: u64,
     /// Mở modal Quản lý tương tác (`Some(0)` = Bạn bè, `Some(1)` = Nhóm).
     pub contact_manager_open: Option<usize>,
     pub sync_msg: String,
@@ -582,6 +618,16 @@ impl AppStore {
             line_account_modal_open: false,
             line_account_pin_target: None,
             line_call_link: None,
+            line_rail_tab: 0,
+            line_chat_filter: 0,
+            line_notifs: Vec::new(),
+            line_unseen_notifs: 0,
+            line_msg_menu: None,
+            line_conv_menu: None,
+            line_media_menu: None,
+            line_hovered_msg_id: None,
+            line_select_img_mode: false,
+            line_scroll_seq: 0,
             contact_manager_open: None,
             sync_msg: String::new(),
             sync_progress: SyncProgress::default(),
@@ -1514,6 +1560,9 @@ impl AppStore {
         self.react_for = None;
         self.react_more_open = false;
         self.side_filter_open = false;
+        self.line_msg_menu = None;
+        self.line_conv_menu = None;
+        self.line_media_menu = None;
     }
 
     pub fn close_overlay_modals(&mut self) {

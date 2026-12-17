@@ -5,17 +5,90 @@
 use base64::Engine as _;
 use gpui::prelude::*;
 use gpui::{
-    div, img, px, AnyElement, Context, Entity, FontWeight, ImageSource, ObjectFit, Render,
-    SharedString, Subscription, Window,
+    div, img, px, AnyElement, Context, Entity, FontWeight, ImageSource, MouseButton, ObjectFit,
+    Render, ScrollHandle, SharedString, Subscription, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 
 use crate::app::line_actions;
-use crate::app::store::AppStore;
+use crate::app::store::{AppStore, LineMediaMenuTarget, LineNotifItem};
 use crate::ui::icons::{icon, IconKind};
 use crate::ui::theme::{hexa, palette};
 
 const LINE_GREEN: u32 = 0x06C755;
+
+fn local_dt(ts_ms: i64) -> Option<time::OffsetDateTime> {
+    if ts_ms <= 0 {
+        return None;
+    }
+    let secs = ts_ms / 1000;
+    let utc = time::OffsetDateTime::from_unix_timestamp(secs).ok()?;
+    let off = time::UtcOffset::current_local_offset()
+        .unwrap_or_else(|_| time::UtcOffset::from_hms(7, 0, 0).unwrap());
+    Some(utc.to_offset(off))
+}
+
+fn fmt_time_hm(ts_ms: i64) -> String {
+    let Some(dt) = local_dt(ts_ms) else {
+        return String::new();
+    };
+    format!("{:02}:{:02}", dt.hour(), dt.minute())
+}
+
+fn fmt_day_key(ts_ms: i64) -> (i32, u8, u8) {
+    let Some(dt) = local_dt(ts_ms) else {
+        return (0, 0, 0);
+    };
+    (dt.year(), dt.month() as u8, dt.day())
+}
+
+fn fmt_day_label(ts_ms: i64) -> String {
+    let Some(dt) = local_dt(ts_ms) else {
+        return String::new();
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if let Some(now_dt) = local_dt(now_ms) {
+        if dt.date() == now_dt.date() {
+            return "Hôm nay".to_string();
+        }
+        if dt.date().next_day() == Some(now_dt.date()) {
+            return "Hôm qua".to_string();
+        }
+    }
+    format!("{:02}/{:02}/{}", dt.day(), dt.month() as u8, dt.year())
+}
+
+fn fmt_conv_time(ts_ms: i64) -> String {
+    let Some(dt) = local_dt(ts_ms) else {
+        return String::new();
+    };
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    if let Some(now_dt) = local_dt(now_ms) {
+        if dt.date() == now_dt.date() {
+            return format!("{:02}:{:02}", dt.hour(), dt.minute());
+        }
+        if dt.date().next_day() == Some(now_dt.date()) {
+            return "Hôm qua".to_string();
+        }
+    }
+    format!("{:02}/{:02}", dt.day(), dt.month() as u8)
+}
+
+fn extract_video_duration(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(rest) = trimmed.strip_prefix("[Video ") {
+        if let Some(dur) = rest.strip_suffix(']') {
+            return dur.to_string();
+        }
+    }
+    String::new()
+}
 
 pub struct LineWorkspaceView {
     store: Entity<AppStore>,
@@ -24,6 +97,8 @@ pub struct LineWorkspaceView {
     album_title_input: Entity<InputState>,
     pin_input: Entity<InputState>,
     old_pin_input: Entity<InputState>,
+    msg_scroll: ScrollHandle,
+    last_scroll_seq: u64,
     qr_cache_b64: String,
     qr_cache_img: Option<std::sync::Arc<gpui::RenderImage>>,
     _subs: Vec<Subscription>,
@@ -84,6 +159,8 @@ impl LineWorkspaceView {
             album_title_input,
             pin_input,
             old_pin_input,
+            msg_scroll: ScrollHandle::new(),
+            last_scroll_seq: 0,
             qr_cache_b64: String::new(),
             qr_cache_img: None,
             _subs: subs,
@@ -264,12 +341,12 @@ impl LineWorkspaceView {
         let st_dl = self.store.clone();
         let sel_count = selected_imgs.len();
 
-        let mut tabs = div().flex().items_center().gap(px(5.0));
+        let mut tabs = div().flex().items_center().gap(px(4.0)).px(px(10.0)).py(px(6.0));
         for (k, lbl) in [
             ("all", "Tất cả"),
             ("image", "Ảnh"),
             ("video", "Video"),
-            ("file", "Tệp / Thoại"),
+            ("file", "Tệp"),
         ] {
             let st_t = self.store.clone();
             let ks = k.to_string();
@@ -277,15 +354,18 @@ impl LineWorkspaceView {
             tabs = tabs.child(
                 div()
                     .id(SharedString::from(format!("line-gal-tab-{k}")))
-                    .px(px(9.0))
+                    .flex_1()
                     .py(px(4.0))
                     .rounded(px(7.0))
                     .bg(if active {
-                        hexa(LINE_GREEN, 0.18)
+                        hexa(LINE_GREEN, 0.16)
                     } else {
                         gpui::transparent_black()
                     })
-                    .text_size(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
                     .font_weight(if active {
                         FontWeight::SEMIBOLD
                     } else {
@@ -309,16 +389,17 @@ impl LineWorkspaceView {
             .id("line-gal-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(px(10.0))
             .flex()
             .flex_wrap()
             .content_start()
-            .gap(px(10.0));
+            .gap(px(8.0));
 
         if items.is_empty() {
             grid = grid.child(
                 div()
-                    .text_size(px(13.0))
+                    .p(px(10.0))
+                    .text_size(px(12.5))
                     .text_color(pal.muted)
                     .child("Chưa có Ảnh / Video / Tệp nào trong phòng chat này."),
             );
@@ -329,221 +410,223 @@ impl LineWorkspaceView {
                 let is_vid = m.msg_type == "video";
                 let is_sel = selected_imgs.contains(&m.id);
                 let st_act = self.store.clone();
-                let st_sel = self.store.clone();
+                let st_r = self.store.clone();
                 let mid1 = m.id.clone();
-                let mid2 = m.id.clone();
+                let mid_r = m.id.clone();
                 let url1 = m.media_url.clone();
+                let url_r = m.media_url.clone();
                 let mtype = m.msg_type.clone();
 
                 let preview: AnyElement = if let Some(p) = thumb {
                     div()
+                        .relative()
                         .size(px(132.0))
-                        .rounded(px(8.0))
+                        .rounded(px(9.0))
                         .overflow_hidden()
                         .child(
                             img(ImageSource::from(p))
                                 .size(px(132.0))
                                 .object_fit(ObjectFit::Cover),
                         )
+                        .when(is_vid, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(hexa(0x000000, 0.25))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .size(px(32.0))
+                                            .rounded_full()
+                                            .bg(hexa(0x000000, 0.65))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(13.0))
+                                            .text_color(hexa(0xffffff, 1.0))
+                                            .child("▶"),
+                                    ),
+                            )
+                        })
+                        .when(is_sel, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(6.0))
+                                    .right(px(6.0))
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(gpui::rgb(0x2563EB))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .child("✓"),
+                            )
+                        })
                         .into_any_element()
                 } else {
                     div()
-                        .size(px(132.0))
-                        .rounded(px(8.0))
-                        .bg(pal.hover_subtle)
+                        .w(if is_img || is_vid { px(132.0) } else { px(274.0) })
+                        .h(if is_img || is_vid { px(132.0) } else { px(42.0) })
+                        .px(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(pal.chat_bg)
+                        .border_1()
+                        .border_color(pal.border)
                         .flex()
                         .items_center()
-                        .justify_center()
-                        .p(px(8.0))
-                        .text_size(px(11.5))
-                        .text_color(pal.muted)
+                        .text_size(px(12.0))
+                        .text_color(pal.text)
+                        .truncate()
                         .child(m.text.clone())
                         .into_any_element()
                 };
 
                 grid = grid.child(
                     div()
-                        .w(px(148.0))
-                        .p(px(7.0))
-                        .rounded(px(10.0))
-                        .bg(pal.surface)
+                        .id(SharedString::from(format!("line-gal-open-{idx}")))
+                        .rounded(px(9.0))
                         .border_1()
                         .border_color(if is_sel {
                             gpui::rgb(0x2563EB).into()
                         } else {
-                            pal.border
+                            gpui::transparent_black()
                         })
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("line-gal-open-{idx}")))
-                                .cursor_pointer()
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    match mtype.as_str() {
-                                        "image" => line_actions::line_open_message_image_full(
-                                            st_act.clone(),
-                                            mid1.clone(),
-                                            url1.clone(),
-                                            cx,
-                                        ),
-                                        "video" => line_actions::line_play_video(
-                                            st_act.clone(),
-                                            mid1.clone(),
-                                            url1.clone(),
-                                            cx,
-                                        ),
-                                        "voice" => line_actions::line_play_voice(
-                                            st_act.clone(),
-                                            mid1.clone(),
-                                            url1.clone(),
-                                            cx,
-                                        ),
-                                        _ => line_actions::line_open_or_save_file(
-                                            st_act.clone(),
-                                            mid1.clone(),
-                                            url1.clone(),
-                                            false,
-                                            cx,
-                                        ),
-                                    }
-                                })
-                                .child(preview),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(pal.muted)
-                                        .truncate()
-                                        .child(if is_img {
-                                            "Ảnh"
-                                        } else if is_vid {
-                                            "Video"
-                                        } else {
-                                            "Tệp"
-                                        }),
-                                )
-                                .when(is_img, |el| {
-                                    el.child(
-                                        div()
-                                            .id(SharedString::from(format!("line-gal-sel-{idx}")))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(5.0))
-                                            .bg(if is_sel {
-                                                hexa(0x2563EB, 0.2)
-                                            } else {
-                                                pal.hover_subtle
-                                            })
-                                            .text_size(px(10.5))
-                                            .text_color(if is_sel {
-                                                gpui::rgb(0x2563EB).into()
-                                            } else {
-                                                pal.text
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                line_actions::line_toggle_select_img(
-                                                    st_sel.clone(),
-                                                    mid2.clone(),
-                                                    cx,
-                                                );
-                                            })
-                                            .child(if is_sel { "✓ Đã chọn" } else { "Chọn" }),
-                                    )
-                                }),
-                        ),
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                            if is_img || is_vid {
+                                cx.stop_propagation();
+                                let x = f32::from(ev.position.x) as f64;
+                                let y = f32::from(ev.position.y) as f64;
+                                st_r.update(cx, |s, cx| {
+                                    s.close_popovers();
+                                    s.line_media_menu = Some((
+                                        LineMediaMenuTarget::ChatMessage {
+                                            msg_id: mid_r.clone(),
+                                            media_url: url_r.clone(),
+                                            is_video: is_vid,
+                                        },
+                                        x,
+                                        y,
+                                    ));
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            match mtype.as_str() {
+                                "image" => line_actions::line_open_message_image_full(
+                                    st_act.clone(),
+                                    mid1.clone(),
+                                    url1.clone(),
+                                    cx,
+                                ),
+                                "video" => line_actions::line_play_video(
+                                    st_act.clone(),
+                                    mid1.clone(),
+                                    url1.clone(),
+                                    cx,
+                                ),
+                                "voice" => line_actions::line_play_voice(
+                                    st_act.clone(),
+                                    mid1.clone(),
+                                    url1.clone(),
+                                    cx,
+                                ),
+                                _ => line_actions::line_open_or_save_file(
+                                    st_act.clone(),
+                                    mid1.clone(),
+                                    url1.clone(),
+                                    false,
+                                    cx,
+                                ),
+                            }
+                        })
+                        .child(preview),
                 );
             }
         }
 
         div()
-            .flex_1()
+            .w(px(306.0))
             .h_full()
-            .bg(pal.chat_bg)
+            .flex_shrink_0()
+            .bg(pal.surface)
+            .border_l_1()
+            .border_color(pal.border)
             .flex()
             .flex_col()
             .child(
                 div()
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .py(px(10.0))
-                    .bg(pal.surface)
                     .border_b_1()
                     .border_color(pal.border)
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(pal.text)
-                                    .child(format!("Kho Media ({})", items.len())),
-                            )
-                            .child(tabs),
+                            .text_size(px(13.5))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text)
+                            .child(format!("Kho Media ({})", items.len())),
                     )
                     .child(
                         div()
+                            .id("line-gal-close")
+                            .size(px(26.0))
+                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .when(sel_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .id("line-gal-dl-sel")
-                                        .px(px(10.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(gpui::rgb(0x2563EB))
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(gpui::rgb(0xffffff))
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_download_selected_images(
-                                                st_dl.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .child(format!("Tải {sel_count} ảnh (.jpg)")),
-                                )
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                line_actions::line_close_media_gallery(st_close.clone(), cx);
                             })
-                            .child(
-                                div()
-                                    .id("line-gal-close")
-                                    .size(px(28.0))
-                                    .rounded(px(7.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.hover_subtle))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        line_actions::line_close_media_gallery(
-                                            st_close.clone(),
-                                            cx,
-                                        );
-                                    })
-                                    .child(icon(IconKind::Close, 15.0, pal.muted)),
-                            ),
+                            .child(icon(IconKind::Close, 14.0, pal.muted)),
                     ),
             )
+            .child(tabs)
+            .when(sel_count > 0, |el| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .pb(px(6.0))
+                        .child(
+                            div()
+                                .id("line-gal-dl-sel")
+                                .w_full()
+                                .py(px(6.0))
+                                .rounded(px(8.0))
+                                .bg(gpui::rgb(0x2563EB))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(gpui::rgb(0xffffff))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_download_selected_images(
+                                        st_dl.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(format!("Tải {sel_count} ảnh đã chọn (.jpg)")),
+                        ),
+                )
+            })
             .child(grid)
             .into_any_element()
     }
@@ -558,14 +641,15 @@ impl LineWorkspaceView {
             .id("line-members-scroll")
             .flex_1()
             .overflow_y_scroll()
-            .p(px(14.0))
+            .p(px(10.0))
             .flex()
             .flex_col()
-            .gap(px(6.0));
+            .gap(px(5.0));
         if members.is_empty() {
             list = list.child(
                 div()
-                    .text_size(px(13.0))
+                    .p(px(10.0))
+                    .text_size(px(12.5))
                     .text_color(pal.muted)
                     .child("Đang tải danh sách thành viên nhóm LINE…"),
             );
@@ -576,10 +660,10 @@ impl LineWorkspaceView {
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("line-mem-{idx}")))
-                        .px(px(12.0))
-                        .py(px(9.0))
-                        .rounded(px(9.0))
-                        .bg(pal.surface)
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(8.0))
+                        .bg(pal.chat_bg)
                         .border_1()
                         .border_color(pal.border)
                         .flex()
@@ -598,31 +682,36 @@ impl LineWorkspaceView {
                         })
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(pal.text)
+                                .truncate()
                                 .child(m.name.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.0))
                                 .text_color(hexa(LINE_GREEN, 1.0))
-                                .child("Nhắn tin →"),
+                                .child("Nhắn →"),
                         ),
                 );
             }
         }
         div()
-            .flex_1()
+            .w(px(306.0))
             .h_full()
-            .bg(pal.chat_bg)
+            .flex_shrink_0()
+            .bg(pal.surface)
+            .border_l_1()
+            .border_color(pal.border)
             .flex()
             .flex_col()
             .child(
                 div()
-                    .px(px(14.0))
+                    .px(px(12.0))
                     .py(px(10.0))
-                    .bg(pal.surface)
                     .border_b_1()
                     .border_color(pal.border)
                     .flex()
@@ -630,7 +719,7 @@ impl LineWorkspaceView {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(14.0))
+                            .text_size(px(13.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
                             .child(format!("Thành viên nhóm ({})", members.len())),
@@ -638,7 +727,7 @@ impl LineWorkspaceView {
                     .child(
                         div()
                             .id("line-mem-close")
-                            .size(px(28.0))
+                            .size(px(26.0))
                             .rounded(px(7.0))
                             .flex()
                             .items_center()
@@ -649,7 +738,7 @@ impl LineWorkspaceView {
                                 cx.stop_propagation();
                                 line_actions::line_close_group_members(st_close.clone(), cx);
                             })
-                            .child(icon(IconKind::Close, 15.0, pal.muted)),
+                            .child(icon(IconKind::Close, 14.0, pal.muted)),
                     ),
             )
             .child(list)
@@ -987,6 +1076,12 @@ struct LineViewSnapshot {
     account_modal_open: bool,
     account_pin_target: Option<(String, String, bool)>,
     call_link: Option<String>,
+    rail_tab: u8,
+    chat_filter: u8,
+    notifs: Vec<LineNotifItem>,
+    hovered_msg_id: Option<String>,
+    select_img_mode: bool,
+    scroll_seq: u64,
 }
 
 impl Render for LineWorkspaceView {
@@ -1033,6 +1128,12 @@ impl Render for LineWorkspaceView {
                 account_modal_open: s.line_account_modal_open,
                 account_pin_target: s.line_account_pin_target.clone(),
                 call_link: s.line_call_link.clone(),
+                rail_tab: s.line_rail_tab,
+                chat_filter: s.line_chat_filter,
+                notifs: s.line_notifs.clone(),
+                hovered_msg_id: s.line_hovered_msg_id.clone(),
+                select_img_mode: s.line_select_img_mode,
+                scroll_seq: s.line_scroll_seq,
             }
         };
         let LineViewSnapshot {
@@ -1063,7 +1164,7 @@ impl Render for LineWorkspaceView {
             search_q,
             search_hits,
             loading_older,
-            left_tab,
+            left_tab: _,
             contacts,
             media_gallery_open,
             media_gallery_kind,
@@ -1075,7 +1176,18 @@ impl Render for LineWorkspaceView {
             account_modal_open,
             account_pin_target,
             call_link,
+            rail_tab,
+            chat_filter,
+            notifs,
+            hovered_msg_id,
+            select_img_mode,
+            scroll_seq,
         } = snap;
+
+        if scroll_seq != self.last_scroll_seq {
+            self.last_scroll_seq = scroll_seq;
+            self.msg_scroll.scroll_to_bottom();
+        }
 
         if !logged_in {
             return self.render_login_screen(status_msg, qr_b64, qr_pin, qr_busy, pal);
@@ -1091,12 +1203,9 @@ impl Render for LineWorkspaceView {
         let st_albums_all = self.store.clone();
         let st_resync_e2ee = self.store.clone();
         let st_logout = self.store.clone();
-        let st_acc_btn = self.store.clone();
-        let st_tab_chat = self.store.clone();
-        let st_tab_contacts = self.store.clone();
         let st_sync_ct = self.store.clone();
 
-        // --- Cột trái: Danh sách hội thoại / Danh bạ / Kết quả tìm kiếm LINE ---
+        // --- Cột trái: Đồng bộ 3 nút Rail (0 = Tin nhắn, 1 = Danh bạ, 2 = Thông báo) ---
         let mut conv_list = div()
             .id("line-conv-scroll")
             .flex_1()
@@ -1107,20 +1216,87 @@ impl Render for LineWorkspaceView {
             .gap(px(3.0));
 
         let q_lower = search_q.trim().to_lowercase();
-        if left_tab == 1 {
-            // Tab Danh bạ bạn bè LINE (Pha C)
+        if rail_tab == 1 {
+            // Tab Danh bạ LINE (Nhóm tham gia + Bạn bè)
+            let groups: Vec<&line_app::LineConversation> = convs
+                .iter()
+                .filter(|c| {
+                    c.is_group && (q_lower.is_empty() || c.name.to_lowercase().contains(&q_lower))
+                })
+                .collect();
+            if !groups.is_empty() {
+                conv_list = conv_list.child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(4.0))
+                        .pb(px(2.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.muted)
+                        .child(format!("Nhóm tham gia ({})", groups.len())),
+                );
+                for (gidx, g) in groups.iter().enumerate() {
+                    let st_g = self.store.clone();
+                    let gid = g.id.clone();
+                    let initial = g.name.chars().next().unwrap_or('N').to_uppercase().to_string();
+                    conv_list = conv_list.child(
+                        div()
+                            .id(SharedString::from(format!("line-ct-grp-{gidx}")))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                line_actions::line_set_rail_tab(st_g.clone(), 0, cx);
+                                line_actions::line_select_chat(st_g.clone(), gid.clone(), cx);
+                            })
+                            .child(
+                                div()
+                                    .size(px(32.0))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(hexa(0x0EA5E9, 0.85))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .child(initial),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(g.name.clone()),
+                            ),
+                    );
+                }
+            }
             conv_list = conv_list.child(
                 div()
                     .px(px(8.0))
-                    .py(px(4.0))
+                    .pt(px(8.0))
+                    .pb(px(3.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_size(px(11.5))
+                            .font_weight(FontWeight::BOLD)
                             .text_color(pal.muted)
-                            .child(format!("Danh bạ bạn bè ({})", contacts.len())),
+                            .child(format!("Bạn bè LINE ({})", contacts.len())),
                     )
                     .child(
                         div()
@@ -1205,13 +1381,108 @@ impl Render for LineWorkspaceView {
                     );
                 }
             }
+        } else if rail_tab == 2 {
+            // Tab Thông báo LINE (gắn trực tiếp với nút Chuông trên thanh Rail)
+            conv_list = conv_list.child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.muted)
+                    .child(format!("Thông báo LINE ({})", notifs.len())),
+            );
+            if notifs.is_empty() {
+                conv_list = conv_list.child(
+                    div()
+                        .p(px(18.0))
+                        .text_size(px(12.5))
+                        .text_color(pal.muted)
+                        .child("Chưa có thông báo mới nào từ LINE. Tin nhắn chưa đọc và cuộc gọi đến/nhỡ sẽ hiện tại đây."),
+                );
+            } else {
+                for (nidx, nf) in notifs.iter().enumerate() {
+                    let st_n = self.store.clone();
+                    let ncid = nf.chat_id.clone();
+                    conv_list = conv_list.child(
+                        div()
+                            .id(SharedString::from(format!("line-notif-{nidx}")))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(9.0))
+                            .rounded(px(9.0))
+                            .bg(if nf.is_call {
+                                hexa(0x0EA5E9, 0.10)
+                            } else {
+                                pal.chat_bg
+                            })
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                line_actions::line_set_rail_tab(st_n.clone(), 0, cx);
+                                line_actions::line_select_chat(st_n.clone(), ncid.clone(), cx);
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if nf.is_call {
+                                                gpui::rgb(0x0284C7).into()
+                                            } else {
+                                                pal.text
+                                            })
+                                            .truncate()
+                                            .child(if nf.is_call {
+                                                format!("📞 {}", nf.title)
+                                            } else {
+                                                nf.title.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(pal.muted)
+                                            .child(fmt_conv_time(nf.ts)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(nf.body.clone()),
+                            ),
+                    );
+                }
+            }
         } else {
             let filtered_convs: Vec<&line_app::LineConversation> = convs
                 .iter()
                 .filter(|c| {
-                    q_lower.is_empty()
+                    let pass_folder = match chat_filter {
+                        1 => c.unread > 0,
+                        2 => !c.is_group,
+                        3 => c.is_group,
+                        _ => true,
+                    };
+                    let pass_q = q_lower.is_empty()
                         || c.name.to_lowercase().contains(&q_lower)
-                        || c.last_text.to_lowercase().contains(&q_lower)
+                        || c.last_text.to_lowercase().contains(&q_lower);
+                    pass_folder && pass_q
                 })
                 .collect();
 
@@ -1222,7 +1493,7 @@ impl Render for LineWorkspaceView {
                         .text_size(px(12.5))
                         .text_color(pal.muted)
                         .child(if q_lower.is_empty() {
-                            "Chưa có hội thoại LINE nào. Bấm Làm mới để đồng bộ trực tiếp."
+                            "Không có hội thoại LINE nào trong mục này."
                         } else {
                             "Không tìm thấy hội thoại hoặc tin nhắn nào khớp."
                         }),
@@ -1231,7 +1502,9 @@ impl Render for LineWorkspaceView {
                 for (idx, c) in filtered_convs.iter().enumerate() {
                     let is_active = active_chat.as_deref() == Some(c.id.as_str());
                     let st_sel = self.store.clone();
+                    let st_rc = self.store.clone();
                     let cid = c.id.clone();
+                    let cid_rc = c.id.clone();
                     let initial = c
                         .name
                         .chars()
@@ -1274,6 +1547,7 @@ impl Render for LineWorkspaceView {
                     if c.muted {
                         display_name = format!("{display_name} 🔇");
                     }
+                    let conv_time = fmt_conv_time(c.last_ts);
                     conv_list = conv_list.child(
                         div()
                             .id(SharedString::from(format!("line-conv-{idx}")))
@@ -1291,6 +1565,16 @@ impl Render for LineWorkspaceView {
                             .gap(px(10.0))
                             .cursor_pointer()
                             .hover(move |s| s.bg(pal.hover_subtle))
+                            .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                cx.stop_propagation();
+                                let x = f32::from(ev.position.x) as f64;
+                                let y = f32::from(ev.position.y) as f64;
+                                st_rc.update(cx, |s, cx| {
+                                    s.close_popovers();
+                                    s.line_conv_menu = Some((cid_rc.clone(), x, y));
+                                    cx.notify();
+                                });
+                            })
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
                                 line_actions::line_select_chat(st_sel.clone(), cid.clone(), cx);
@@ -1305,11 +1589,28 @@ impl Render for LineWorkspaceView {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(pal.text)
-                                            .truncate()
-                                            .child(display_name),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text)
+                                                    .truncate()
+                                                    .child(display_name),
+                                            )
+                                            .when(!conv_time.is_empty(), |el| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(pal.muted)
+                                                        .child(conv_time),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -1339,7 +1640,7 @@ impl Render for LineWorkspaceView {
                     );
                 }
 
-                // Kết quả tìm kiếm tin nhắn trong line.db (Pha B)
+                // Kết quả tìm kiếm tin nhắn trong line.db
                 if !q_lower.is_empty() && !search_hits.is_empty() {
                     conv_list = conv_list.child(
                         div()
@@ -1448,32 +1749,6 @@ impl Render for LineWorkspaceView {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .child(
-                                div()
-                                    .id("line-accounts-btn")
-                                    .px(px(7.0))
-                                    .h(px(28.0))
-                                    .rounded(px(7.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.hover_subtle))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        line_actions::line_open_account_modal(
-                                            st_acc_btn.clone(),
-                                            cx,
-                                        );
-                                    })
-                                    .child(icon(IconKind::Contacts, 14.0, pal.muted))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(pal.text)
-                                            .child(format!("TK({})", accounts.len().max(1))),
-                                    ),
-                            )
                             .child(
                                 div()
                                     .id("line-albums-all-btn")
@@ -1592,18 +1867,23 @@ impl Render for LineWorkspaceView {
                     .flex_col()
                     .gap(px(6.0))
                     .child(Input::new(&self.search_input))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .child(
+                    .when(rail_tab == 0, |el| {
+                        let mut folder_bar = div().flex().items_center().gap(px(3.0));
+                        for (fid, lbl) in [
+                            (0u8, "Tất cả"),
+                            (1u8, "Chưa đọc"),
+                            (2u8, "Bạn bè"),
+                            (3u8, "Nhóm"),
+                        ] {
+                            let st_f = self.store.clone();
+                            let active = chat_filter == fid;
+                            folder_bar = folder_bar.child(
                                 div()
-                                    .id("line-left-tab-chats")
+                                    .id(SharedString::from(format!("line-folder-{fid}")))
                                     .flex_1()
-                                    .py(px(4.5))
+                                    .py(px(4.0))
                                     .rounded(px(7.0))
-                                    .bg(if left_tab == 0 {
+                                    .bg(if active {
                                         hexa(LINE_GREEN, 0.16)
                                     } else {
                                         gpui::transparent_black()
@@ -1611,9 +1891,13 @@ impl Render for LineWorkspaceView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if left_tab == 0 {
+                                    .text_size(px(11.0))
+                                    .font_weight(if active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if active {
                                         hexa(LINE_GREEN, 1.0)
                                     } else {
                                         pal.muted
@@ -1621,47 +1905,17 @@ impl Render for LineWorkspaceView {
                                     .cursor_pointer()
                                     .on_click(move |_, _, cx| {
                                         cx.stop_propagation();
-                                        line_actions::line_set_left_tab(st_tab_chat.clone(), 0, cx);
+                                        line_actions::line_set_chat_filter(st_f.clone(), fid, cx);
                                     })
-                                    .child("Hội thoại"),
-                            )
-                            .child(
-                                div()
-                                    .id("line-left-tab-contacts")
-                                    .flex_1()
-                                    .py(px(4.5))
-                                    .rounded(px(7.0))
-                                    .bg(if left_tab == 1 {
-                                        hexa(LINE_GREEN, 0.16)
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if left_tab == 1 {
-                                        hexa(LINE_GREEN, 1.0)
-                                    } else {
-                                        pal.muted
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        line_actions::line_set_left_tab(
-                                            st_tab_contacts.clone(),
-                                            1,
-                                            cx,
-                                        );
-                                    })
-                                    .child("Danh bạ"),
-                            ),
-                    ),
+                                    .child(lbl),
+                            );
+                        }
+                        el.child(folder_bar)
+                    }),
             )
             .child(conv_list);
 
-        // --- Cột phải: Khung chat LINE ---
+        // --- Cột phải: Khung chat LINE (+ Ngăn trượt phải cho Kho Media / Thành viên) ---
         let active_conv = active_chat
             .as_ref()
             .and_then(|cid| convs.iter().find(|c| &c.id == cid).cloned());
@@ -1670,17 +1924,21 @@ impl Render for LineWorkspaceView {
             .map(|c| c.name.clone())
             .unwrap_or_default();
 
-        let right_pane: AnyElement = if members_open {
-            self.render_group_members(pal, group_members)
+        let right_drawer: Option<AnyElement> = if members_open {
+            Some(self.render_group_members(pal, group_members))
         } else if media_gallery_open {
-            self.render_media_gallery(
+            Some(self.render_media_gallery(
                 pal,
                 media_gallery_kind,
                 media_gallery_items,
                 media_thumbs.clone(),
                 selected_imgs.clone(),
-            )
-        } else if album_open {
+            ))
+        } else {
+            None
+        };
+
+        let right_pane: AnyElement = if album_open {
             let st_close_alb = self.store.clone();
             let st_tab_chat = self.store.clone();
             let st_tab_all = self.store.clone();
@@ -1935,121 +2193,112 @@ impl Render for LineWorkspaceView {
                     );
                 } else {
                     for (idx, p) in album_photos.iter().enumerate() {
-                        let st_save = self.store.clone();
-                        let p_save = p.clone();
+                        let st_open_lb = self.store.clone();
+                        let st_pv = self.store.clone();
+                        let st_rc_alb = self.store.clone();
+                        let p_rc = p.clone();
+                        let p_vid = p.clone();
+                        let p_oid = p.oid.clone();
                         let thumb_opt = album_thumbs.get(&p.oid).cloned();
-                        let preview_el: AnyElement = if let Some(path) = thumb_opt.clone() {
-                            let open_p = path.to_string_lossy().to_string();
+
+                        let preview_el: AnyElement = if p.is_video {
+                            div()
+                                .id(SharedString::from(format!("line-alb-vid-{idx}")))
+                                .size(px(156.0))
+                                .rounded(px(10.0))
+                                .bg(hexa(0x0F172A, 0.85))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    line_actions::line_play_album_video(
+                                        st_pv.clone(),
+                                        p_vid.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(
+                                    div()
+                                        .size(px(40.0))
+                                        .rounded_full()
+                                        .bg(hexa(0x000000, 0.6))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(16.0))
+                                        .text_color(hexa(0xffffff, 1.0))
+                                        .child("▶"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(hexa(0xCBD5E1, 1.0))
+                                        .child("Video Album"),
+                                )
+                                .into_any_element()
+                        } else if let Some(path) = thumb_opt.clone() {
                             div()
                                 .id(SharedString::from(format!("line-alb-img-open-{idx}")))
-                                .size(px(148.0))
-                                .rounded(px(8.0))
+                                .size(px(156.0))
+                                .rounded(px(10.0))
                                 .overflow_hidden()
                                 .cursor_pointer()
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    crate::app::open_local(&open_p);
+                                    line_actions::line_open_album_photo_lightbox(
+                                        st_open_lb.clone(),
+                                        p_oid.clone(),
+                                        cx,
+                                    );
                                 })
                                 .child(
                                     img(ImageSource::from(path))
-                                        .size(px(148.0))
+                                        .size(px(156.0))
                                         .object_fit(ObjectFit::Cover),
                                 )
                                 .into_any_element()
                         } else {
                             div()
-                                .size(px(148.0))
-                                .rounded(px(8.0))
+                                .size(px(156.0))
+                                .rounded(px(10.0))
                                 .bg(pal.hover_subtle)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_size(px(11.5))
                                 .text_color(pal.muted)
-                                .child(if p.is_video { "Video" } else { "Đang tải ảnh…" })
+                                .child("Đang tải ảnh…")
                                 .into_any_element()
                         };
 
                         body_scroll = body_scroll.child(
                             div()
-                                .w(px(164.0))
-                                .p(px(8.0))
+                                .id(SharedString::from(format!("line-alb-card-item-{idx}")))
                                 .rounded(px(10.0))
-                                .bg(pal.surface)
+                                .overflow_hidden()
                                 .border_1()
                                 .border_color(pal.border)
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .child(preview_el)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(pal.muted)
-                                                .child(if p.width > 0 && p.height > 0 {
-                                                    format!("{}×{}", p.width, p.height)
-                                                } else {
-                                                    format!("#{}", idx + 1)
-                                                }),
-                                        )
-                                        .when(!p.is_video, |el| {
-                                            el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "line-alb-save-{idx}"
-                                                    )))
-                                                    .px(px(7.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(hexa(LINE_GREEN, 0.14))
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(hexa(LINE_GREEN, 1.0))
-                                                    .cursor_pointer()
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        line_actions::line_save_album_photo(
-                                                            st_save.clone(),
-                                                            p_save.clone(),
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .child("Lưu .jpg"),
-                                            )
-                                        })
-                                        .when(p.is_video, |el| {
-                                            let st_pv = self.store.clone();
-                                            let pv = p.clone();
-                                            el.child(
-                                                div()
-                                                    .id(SharedString::from(format!(
-                                                        "line-alb-vid-{idx}"
-                                                    )))
-                                                    .px(px(7.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(hexa(0x2563EB, 0.16))
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(gpui::rgb(0x2563EB))
-                                                    .cursor_pointer()
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        line_actions::line_play_album_video(
-                                                            st_pv.clone(),
-                                                            pv.clone(),
-                                                            cx,
-                                                        );
-                                                    })
-                                                    .child("▶ Phát Video"),
-                                            )
-                                        }),
-                                ),
+                                .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                                    cx.stop_propagation();
+                                    let x = f32::from(ev.position.x) as f64;
+                                    let y = f32::from(ev.position.y) as f64;
+                                    st_rc_alb.update(cx, |s, cx| {
+                                        s.close_popovers();
+                                        s.line_media_menu = Some((
+                                            LineMediaMenuTarget::AlbumPhoto {
+                                                photo: p_rc.clone(),
+                                            },
+                                            x,
+                                            y,
+                                        ));
+                                        cx.notify();
+                                    });
+                                })
+                                .child(preview_el),
                         );
                     }
                 }
@@ -2200,18 +2449,19 @@ impl Render for LineWorkspaceView {
             let st_older = self.store.clone();
             let mut msg_scroll = div()
                 .id("line-msgs-scroll")
+                .track_scroll(&self.msg_scroll)
                 .flex_1()
                 .overflow_y_scroll()
                 .p(px(16.0))
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
+                .gap(px(4.0))
                 .child(
                     div()
                         .w_full()
                         .flex()
                         .justify_center()
-                        .pb(px(4.0))
+                        .pb(px(6.0))
                         .child(
                             div()
                                 .id("line-btn-load-older")
@@ -2237,21 +2487,54 @@ impl Render for LineWorkspaceView {
                         ),
                 );
 
+            let mut prev_day = (0i32, 0u8, 0u8);
+            let mut prev_sender = String::new();
+            let mut prev_ts = 0i64;
+
             for (i, m) in msgs.iter().enumerate() {
-                let st_dl_msg = self.store.clone();
+                // Chèn dải phân cách ngày giữa các ngày khác nhau (chuẩn LINE PC)
+                let cur_day = fmt_day_key(m.ts);
+                let day_changed = cur_day != (0, 0, 0) && cur_day != prev_day;
+                if day_changed {
+                    prev_day = cur_day;
+                    let day_lbl = fmt_day_label(m.ts);
+                    if !day_lbl.is_empty() {
+                        msg_scroll = msg_scroll.child(
+                            div()
+                                .w_full()
+                                .py(px(6.0))
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(11.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
+                                        .bg(pal.surface)
+                                        .border_1()
+                                        .border_color(pal.border)
+                                        .text_size(px(11.0))
+                                        .text_color(pal.muted)
+                                        .child(day_lbl),
+                                ),
+                        );
+                    }
+                }
+                let same_cluster = !day_changed
+                    && !prev_sender.is_empty()
+                    && prev_sender == m.sender_id
+                    && (m.ts - prev_ts).abs() <= 180_000;
+                prev_sender = m.sender_id.clone();
+                prev_ts = m.ts;
+
                 let st_open_img = self.store.clone();
                 let st_sel_img = self.store.clone();
                 let st_play_vid = self.store.clone();
-                let st_save_vid = self.store.clone();
-                let msg_id_1 = m.id.clone();
                 let msg_id_2 = m.id.clone();
                 let msg_id_3 = m.id.clone();
                 let msg_id_4 = m.id.clone();
-                let msg_id_5 = m.id.clone();
-                let media_url_1 = m.media_url.clone();
                 let media_url_2 = m.media_url.clone();
                 let media_url_3 = m.media_url.clone();
-                let media_url_4 = m.media_url.clone();
 
                 let is_img_msg = m.msg_type == "image"
                     && (m.media_url.starts_with("line-obs://")
@@ -2267,186 +2550,109 @@ impl Render for LineWorkspaceView {
                 let thumb_path = media_thumbs.get(&m.id).cloned();
                 let is_selected = selected_imgs.contains(&m.id);
                 let is_vid_busy = video_loading.contains(&m.id);
+                let is_hovered = hovered_msg_id.as_deref() == Some(m.id.as_str());
+                let show_sender = !m.mine && !m.sender_name.is_empty() && !same_cluster;
 
-                // Sticker thật hiển thị không nền xanh che hình
-                let bubble: AnyElement = if m.msg_type == "sticker" && stk_path.is_some() {
+                // Bong bóng tinh gọn chuẩn LINE PC — đã bỏ sạch mọi nút thừa bên dưới Ảnh, Video & tin nhắn
+                let bubble_inner: AnyElement = if m.msg_type == "sticker" && stk_path.is_some() {
                     let sp = stk_path.unwrap();
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .when(!m.mine && !m.sender_name.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.muted)
-                                    .child(m.sender_name.clone()),
-                            )
-                        })
-                        .child(
-                            img(ImageSource::from(sp))
-                                .size(px(124.0))
-                                .object_fit(ObjectFit::Contain),
-                        )
+                    img(ImageSource::from(sp))
+                        .size(px(124.0))
+                        .object_fit(ObjectFit::Contain)
                         .into_any_element()
                 } else if is_img_msg {
                     let img_preview: AnyElement = if let Some(p) = thumb_path {
                         div()
                             .id(SharedString::from(format!("line-img-open-{i}")))
-                            .w(px(230.0))
-                            .h(px(230.0))
-                            .rounded(px(9.0))
+                            .relative()
+                            .w(px(236.0))
+                            .h(px(236.0))
+                            .rounded(px(11.0))
                             .overflow_hidden()
+                            .border_1()
+                            .border_color(if is_selected {
+                                gpui::rgb(0x2563EB).into()
+                            } else {
+                                pal.border
+                            })
                             .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                line_actions::line_open_message_image_full(
-                                    st_open_img.clone(),
-                                    msg_id_2.clone(),
-                                    media_url_2.clone(),
-                                    cx,
-                                );
+                                if select_img_mode {
+                                    line_actions::line_toggle_select_img(
+                                        st_sel_img.clone(),
+                                        msg_id_3.clone(),
+                                        cx,
+                                    );
+                                } else {
+                                    line_actions::line_open_message_image_full(
+                                        st_open_img.clone(),
+                                        msg_id_2.clone(),
+                                        media_url_2.clone(),
+                                        cx,
+                                    );
+                                }
                             })
                             .child(
                                 img(ImageSource::from(p))
-                                    .w(px(230.0))
-                                    .h(px(230.0))
+                                    .w(px(236.0))
+                                    .h(px(236.0))
                                     .object_fit(ObjectFit::Cover),
                             )
+                            .when(select_img_mode || is_selected, |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top(px(8.0))
+                                        .right(px(8.0))
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(if is_selected {
+                                            gpui::rgb(0x2563EB).into()
+                                        } else {
+                                            hexa(0x000000, 0.45)
+                                        })
+                                        .border_1()
+                                        .border_color(hexa(0xffffff, 0.9))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(hexa(0xffffff, 1.0))
+                                        .child(if is_selected { "✓" } else { "" }),
+                                )
+                            })
                             .into_any_element()
                     } else {
                         div()
                             .w(px(220.0))
                             .h(px(140.0))
-                            .rounded(px(9.0))
-                            .bg(if m.mine {
-                                hexa(0xffffff, 0.18)
-                            } else {
-                                pal.hover_subtle
-                            })
+                            .rounded(px(11.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(12.0))
-                            .text_color(if m.mine {
-                                hexa(0xffffff, 0.9)
-                            } else {
-                                pal.muted
-                            })
+                            .text_color(pal.muted)
                             .child("Đang tải ảnh…")
                             .into_any_element()
                     };
-
-                    div()
-                        .max_w(px(260.0))
-                        .p(px(7.0))
-                        .rounded(px(12.0))
-                        .bg(if m.mine {
-                            hexa(LINE_GREEN, 1.0)
-                        } else {
-                            pal.surface
-                        })
-                        .border_1()
-                        .border_color(if is_selected {
-                            hexa(0x2563EB, 1.0)
-                        } else if m.mine {
-                            hexa(LINE_GREEN, 1.0)
-                        } else {
-                            pal.border
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .when(!m.mine && !m.sender_name.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(3.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.muted)
-                                    .child(m.sender_name.clone()),
-                            )
-                        })
-                        .child(img_preview)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("line-img-sel-{i}")))
-                                        .px(px(7.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(if is_selected {
-                                            hexa(0x2563EB, 1.0)
-                                        } else if m.mine {
-                                            hexa(0xffffff, 0.2)
-                                        } else {
-                                            pal.hover_subtle
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if is_selected || m.mine {
-                                            hexa(0xffffff, 1.0)
-                                        } else {
-                                            pal.text
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_toggle_select_img(
-                                                st_sel_img.clone(),
-                                                msg_id_3.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .child(if is_selected { "✓ Đã chọn" } else { "Chọn" }),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("line-msg-dl-{i}")))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(if m.mine {
-                                            hexa(0xffffff, 0.24)
-                                        } else {
-                                            hexa(LINE_GREEN, 0.14)
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if m.mine {
-                                            hexa(0xffffff, 1.0)
-                                        } else {
-                                            hexa(LINE_GREEN, 1.0)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_download_message_image(
-                                                st_dl_msg.clone(),
-                                                msg_id_1.clone(),
-                                                media_url_1.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .child("Lưu .jpg"),
-                                ),
-                        )
-                        .into_any_element()
+                    img_preview
                 } else if is_vid_msg {
-                    let vid_card: AnyElement = if let Some(p) = thumb_path {
+                    let dur_badge = extract_video_duration(&m.text);
+                    if let Some(p) = thumb_path {
                         div()
                             .id(SharedString::from(format!("line-vid-play-{i}")))
                             .relative()
-                            .w(px(250.0))
-                            .h(px(155.0))
-                            .rounded(px(9.0))
+                            .w(px(256.0))
+                            .h(px(158.0))
+                            .rounded(px(11.0))
                             .overflow_hidden()
+                            .border_1()
+                            .border_color(pal.border)
                             .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -2459,47 +2665,60 @@ impl Render for LineWorkspaceView {
                             })
                             .child(
                                 img(ImageSource::from(p))
-                                    .w(px(250.0))
-                                    .h(px(155.0))
+                                    .w(px(256.0))
+                                    .h(px(158.0))
                                     .object_fit(ObjectFit::Cover),
                             )
                             .child(
                                 div()
                                     .absolute()
                                     .inset_0()
-                                    .bg(hexa(0x000000, 0.32))
+                                    .bg(hexa(0x000000, 0.25))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
                                         div()
-                                            .px(px(12.0))
-                                            .py(px(6.0))
+                                            .size(px(44.0))
                                             .rounded_full()
-                                            .bg(hexa(0x000000, 0.68))
-                                            .text_size(px(12.5))
+                                            .bg(hexa(0x000000, 0.65))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(16.0))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(hexa(0xffffff, 1.0))
-                                            .child(if is_vid_busy {
-                                                "Đang tải…"
-                                            } else {
-                                                "▶ Phát Video"
-                                            }),
+                                            .child(if is_vid_busy { "…" } else { "▶" }),
                                     ),
                             )
+                            .when(!dur_badge.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(7.0))
+                                        .left(px(7.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(hexa(0x000000, 0.65))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hexa(0xffffff, 1.0))
+                                        .child(dur_badge),
+                                )
+                            })
                             .into_any_element()
                     } else {
                         div()
                             .id(SharedString::from(format!("line-vid-play-plain-{i}")))
+                            .relative()
                             .w(px(240.0))
-                            .h(px(120.0))
-                            .rounded(px(9.0))
+                            .h(px(136.0))
+                            .rounded(px(11.0))
                             .bg(hexa(0x0F172A, 0.85))
                             .flex()
-                            .flex_col()
                             .items_center()
                             .justify_center()
-                            .gap(px(4.0))
                             .cursor_pointer()
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -2512,100 +2731,33 @@ impl Render for LineWorkspaceView {
                             })
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .size(px(44.0))
+                                    .rounded_full()
+                                    .bg(hexa(0xffffff, 0.18))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(16.0))
                                     .text_color(hexa(0xffffff, 1.0))
-                                    .child(if is_vid_busy {
-                                        "Đang tải & giải mã…"
-                                    } else {
-                                        "▶ Phát Video"
-                                    }),
+                                    .child(if is_vid_busy { "…" } else { "▶" }),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(hexa(0xCBD5E1, 1.0))
-                                    .child(m.text.clone()),
-                            )
-                            .into_any_element()
-                    };
-
-                    div()
-                        .max_w(px(270.0))
-                        .p(px(7.0))
-                        .rounded(px(12.0))
-                        .bg(if m.mine {
-                            hexa(LINE_GREEN, 1.0)
-                        } else {
-                            pal.surface
-                        })
-                        .border_1()
-                        .border_color(if m.mine {
-                            hexa(LINE_GREEN, 1.0)
-                        } else {
-                            pal.border
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(5.0))
-                        .when(!m.mine && !m.sender_name.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .px(px(3.0))
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.muted)
-                                    .child(m.sender_name.clone()),
-                            )
-                        })
-                        .child(vid_card)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
+                            .when(!dur_badge.is_empty(), |el| {
+                                el.child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .text_color(if m.mine {
-                                            hexa(0xffffff, 0.9)
-                                        } else {
-                                            pal.muted
-                                        })
-                                        .child(m.text.clone()),
+                                        .absolute()
+                                        .bottom(px(7.0))
+                                        .left(px(7.0))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(5.0))
+                                        .bg(hexa(0x000000, 0.65))
+                                        .text_size(px(10.5))
+                                        .text_color(hexa(0xffffff, 1.0))
+                                        .child(dur_badge),
                                 )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("line-vid-save-{i}")))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(6.0))
-                                        .bg(if m.mine {
-                                            hexa(0xffffff, 0.24)
-                                        } else {
-                                            hexa(LINE_GREEN, 0.14)
-                                        })
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if m.mine {
-                                            hexa(0xffffff, 1.0)
-                                        } else {
-                                            hexa(LINE_GREEN, 1.0)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_save_video_mp4(
-                                                st_save_vid.clone(),
-                                                msg_id_5.clone(),
-                                                media_url_4.clone(),
-                                                cx,
-                                            );
-                                        })
-                                        .child("Lưu .mp4"),
-                                ),
-                        )
-                        .into_any_element()
+                            })
+                            .into_any_element()
+                    }
                 } else if m.msg_type == "voice" && !m.media_url.is_empty() {
                     let st_v = self.store.clone();
                     let vid = m.id.clone();
@@ -2672,13 +2824,11 @@ impl Render for LineWorkspaceView {
                         .into_any_element()
                 } else if m.msg_type == "file" && !m.media_url.is_empty() {
                     let st_fo = self.store.clone();
-                    let st_fs = self.store.clone();
                     let fid1 = m.id.clone();
-                    let fid2 = m.id.clone();
                     let furl1 = m.media_url.clone();
-                    let furl2 = m.media_url.clone();
                     div()
-                        .max_w(px(340.0))
+                        .id(SharedString::from(format!("line-file-open-{i}")))
+                        .max_w(px(320.0))
                         .px(px(12.0))
                         .py(px(9.0))
                         .rounded(px(12.0))
@@ -2694,85 +2844,37 @@ impl Render for LineWorkspaceView {
                             pal.border
                         })
                         .flex()
-                        .flex_col()
-                        .gap(px(6.0))
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            line_actions::line_open_or_save_file(
+                                st_fo.clone(),
+                                fid1.clone(),
+                                furl1.clone(),
+                                false,
+                                cx,
+                            );
+                        })
+                        .child(icon(
+                            IconKind::Paperclip,
+                            15.0,
+                            if m.mine { hexa(0xffffff, 1.0) } else { pal.muted },
+                        ))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_size(px(13.0))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(if m.mine {
                                     hexa(0xffffff, 1.0)
                                 } else {
                                     pal.text
                                 })
+                                .truncate()
                                 .child(m.text.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("line-file-open-{i}")))
-                                        .px(px(9.0))
-                                        .py(px(3.5))
-                                        .rounded(px(6.0))
-                                        .bg(if m.mine {
-                                            hexa(0xffffff, 0.24)
-                                        } else {
-                                            hexa(LINE_GREEN, 0.15)
-                                        })
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(if m.mine {
-                                            hexa(0xffffff, 1.0)
-                                        } else {
-                                            hexa(LINE_GREEN, 1.0)
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_open_or_save_file(
-                                                st_fo.clone(),
-                                                fid1.clone(),
-                                                furl1.clone(),
-                                                false,
-                                                cx,
-                                            );
-                                        })
-                                        .child("Mở tệp"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("line-file-save-{i}")))
-                                        .px(px(9.0))
-                                        .py(px(3.5))
-                                        .rounded(px(6.0))
-                                        .bg(if m.mine {
-                                            hexa(0xffffff, 0.18)
-                                        } else {
-                                            pal.hover_subtle
-                                        })
-                                        .text_size(px(11.5))
-                                        .text_color(if m.mine {
-                                            hexa(0xffffff, 1.0)
-                                        } else {
-                                            pal.text
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(move |_, _, cx| {
-                                            cx.stop_propagation();
-                                            line_actions::line_open_or_save_file(
-                                                st_fs.clone(),
-                                                fid2.clone(),
-                                                furl2.clone(),
-                                                true,
-                                                cx,
-                                            );
-                                        })
-                                        .child("Lưu tệp"),
-                                ),
                         )
                         .into_any_element()
                 } else if m.msg_type == "call" {
@@ -2801,7 +2903,7 @@ impl Render for LineWorkspaceView {
                         .max_w(px(520.0))
                         .px(px(12.0))
                         .py(px(8.0))
-                        .rounded(px(12.0))
+                        .rounded(px(13.0))
                         .bg(if m.mine {
                             hexa(LINE_GREEN, 1.0)
                         } else {
@@ -2816,15 +2918,6 @@ impl Render for LineWorkspaceView {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .when(!m.mine && !m.sender_name.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.muted)
-                                    .child(m.sender_name.clone()),
-                            )
-                        })
                         .when(!quoted_text.is_empty(), |el| {
                             el.child(
                                 div()
@@ -2859,27 +2952,189 @@ impl Render for LineWorkspaceView {
                         .into_any_element()
                 };
 
-                let st_rep = self.store.clone();
-                let st_r1 = self.store.clone();
-                let st_r2 = self.store.clone();
-                let st_fwd = self.store.clone();
-                let st_uns = self.store.clone();
-                let m_rep = m.clone();
-                let m_fwd = m.clone();
-                let mid_r1 = m.id.clone();
-                let mid_r2 = m.id.clone();
-                let mid_uns = m.id.clone();
+                // Bọc toàn bong bóng bằng chuột phải mở Menu LINE PC (`line_msg_menu`)
+                let st_rm = self.store.clone();
+                let mid_rm = m.id.clone();
+                let bubble_wrapped = div()
+                    .id(SharedString::from(format!("line-bub-{i}")))
+                    .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+                        cx.stop_propagation();
+                        let x = f32::from(ev.position.x) as f64;
+                        let y = f32::from(ev.position.y) as f64;
+                        st_rm.update(cx, |s, cx| {
+                            s.close_popovers();
+                            s.line_msg_menu = Some((mid_rm.clone(), x, y));
+                            cx.notify();
+                        });
+                    })
+                    .child(bubble_inner);
+
+                // Giờ gửi HH:mm + nhãn "Đã đọc" đặt tinh tế bên hông bong bóng chuẩn LINE PC
+                let time_str = fmt_time_hm(m.ts);
+                let side_meta = div()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .when(m.mine, |el| el.items_end())
+                    .when(!m.mine, |el| el.items_start())
+                    .gap(px(1.0))
+                    .pb(px(2.0))
+                    .when(m.mine && !m.unsent, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(pal.muted)
+                                .child("Đã đọc"),
+                        )
+                    })
+                    .when(!time_str.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(pal.muted)
+                                .child(time_str),
+                        )
+                    });
+
+                // Dải 3 nút icon nổi siêu gọn chỉ hiện khi rê chuột (Hover Action Bar)
+                let hover_bar: Option<AnyElement> = if is_hovered && !m.unsent {
+                    let st_hr = self.store.clone();
+                    let st_hl = self.store.clone();
+                    let st_hm = self.store.clone();
+                    let m_hr = m.clone();
+                    let mid_hl = m.id.clone();
+                    let mid_hm = m.id.clone();
+                    Some(
+                        div()
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded_full()
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("line-hov-rep-{i}")))
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_subtle))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_set_reply(
+                                            st_hr.clone(),
+                                            Some(m_hr.clone()),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Reply, 12.5, pal.muted)),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("line-hov-like-{i}")))
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_subtle))
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_react_message(
+                                            st_hl.clone(),
+                                            mid_hl.clone(),
+                                            2,
+                                            cx,
+                                        );
+                                    })
+                                    .child("👍"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("line-hov-more-{i}")))
+                                    .size(px(24.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.hover_subtle))
+                                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                                        cx.stop_propagation();
+                                        let x = f32::from(ev.position.x) as f64;
+                                        let y = f32::from(ev.position.y) as f64;
+                                        st_hm.update(cx, |s, cx| {
+                                            s.close_popovers();
+                                            s.line_msg_menu = Some((mid_hm.clone(), x, y));
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(icon(IconKind::MoreHoriz, 13.0, pal.muted)),
+                            )
+                            .into_any_element(),
+                    )
+                } else {
+                    None
+                };
+
+                let st_hov = self.store.clone();
+                let mid_hov = m.id.clone();
+                let mut msg_row_body = div().flex().items_end().gap(px(6.0));
+                if m.mine {
+                    if let Some(hb) = hover_bar {
+                        msg_row_body = msg_row_body.child(hb);
+                    }
+                    msg_row_body = msg_row_body.child(side_meta).child(bubble_wrapped);
+                } else {
+                    msg_row_body = msg_row_body.child(bubble_wrapped).child(side_meta);
+                    if let Some(hb) = hover_bar {
+                        msg_row_body = msg_row_body.child(hb);
+                    }
+                }
 
                 msg_scroll = msg_scroll.child(
                     div()
                         .id(SharedString::from(format!("line-msg-{i}")))
                         .w_full()
+                        .pt(if same_cluster { px(0.0) } else { px(6.0) })
                         .flex()
                         .flex_col()
                         .when(m.mine, |el| el.items_end())
                         .when(!m.mine, |el| el.items_start())
                         .gap(px(2.0))
-                        .child(bubble)
+                        .on_hover(move |hovered, _, cx| {
+                            let mid_c = mid_hov.clone();
+                            st_hov.update(cx, |s, cx| {
+                                if *hovered {
+                                    if s.line_hovered_msg_id.as_deref() != Some(mid_c.as_str()) {
+                                        s.line_hovered_msg_id = Some(mid_c);
+                                        cx.notify();
+                                    }
+                                } else if s.line_hovered_msg_id.as_deref() == Some(mid_c.as_str()) {
+                                    s.line_hovered_msg_id = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .when(show_sender, |el| {
+                            el.child(
+                                div()
+                                    .px(px(4.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.muted)
+                                    .child(m.sender_name.clone()),
+                            )
+                        })
+                        .child(msg_row_body)
                         .when(!m.reactions.is_empty(), |el| {
                             el.child(
                                 div()
@@ -2891,101 +3146,6 @@ impl Render for LineWorkspaceView {
                                     .border_color(pal.border)
                                     .text_size(px(11.0))
                                     .child(m.reactions.clone()),
-                            )
-                        })
-                        .when(!m.unsent, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(2.0))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("line-act-rep-{i}")))
-                                            .text_size(px(10.5))
-                                            .text_color(pal.muted)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.text_color(pal.text))
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                line_actions::line_set_reply(
-                                                    st_rep.clone(),
-                                                    Some(m_rep.clone()),
-                                                    cx,
-                                                );
-                                            })
-                                            .child("Trả lời"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("line-act-like-{i}")))
-                                            .text_size(px(10.5))
-                                            .text_color(pal.muted)
-                                            .cursor_pointer()
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                line_actions::line_react_message(
-                                                    st_r1.clone(),
-                                                    mid_r1.clone(),
-                                                    2,
-                                                    cx,
-                                                );
-                                            })
-                                            .child("👍"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("line-act-love-{i}")))
-                                            .text_size(px(10.5))
-                                            .text_color(pal.muted)
-                                            .cursor_pointer()
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                line_actions::line_react_message(
-                                                    st_r2.clone(),
-                                                    mid_r2.clone(),
-                                                    3,
-                                                    cx,
-                                                );
-                                            })
-                                            .child("❤️"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("line-act-fwd-{i}")))
-                                            .text_size(px(10.5))
-                                            .text_color(pal.muted)
-                                            .cursor_pointer()
-                                            .hover(move |s| s.text_color(pal.text))
-                                            .on_click(move |_, _, cx| {
-                                                cx.stop_propagation();
-                                                line_actions::line_open_forward(
-                                                    st_fwd.clone(),
-                                                    Some(m_fwd.clone()),
-                                                    cx,
-                                                );
-                                            })
-                                            .child("Chuyển tiếp"),
-                                    )
-                                    .when(m.mine, |el2| {
-                                        el2.child(
-                                            div()
-                                                .id(SharedString::from(format!("line-act-uns-{i}")))
-                                                .text_size(px(10.5))
-                                                .text_color(hexa(0xEF4444, 0.85))
-                                                .cursor_pointer()
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    line_actions::line_unsend_message(
-                                                        st_uns.clone(),
-                                                        mid_uns.clone(),
-                                                        cx,
-                                                    );
-                                                })
-                                                .child("Thu hồi"),
-                                        )
-                                    }),
                             )
                         }),
                 );
@@ -3012,6 +3172,13 @@ impl Render for LineWorkspaceView {
             let is_muted = active_conv.as_ref().map(|c| c.muted).unwrap_or(false);
             let active_cid_1 = active_chat.clone().unwrap_or_default();
             let active_cid_2 = active_cid_1.clone();
+
+            let announced_text = active_conv
+                .as_ref()
+                .map(|c| c.announced_text.clone())
+                .unwrap_or_default();
+            let active_cid_ann = active_cid_1.clone();
+            let st_unann = self.store.clone();
 
             div()
                 .flex_1()
@@ -3161,16 +3328,31 @@ impl Render for LineWorkspaceView {
                                             .px(px(8.0))
                                             .py(px(5.0))
                                             .rounded(px(7.0))
-                                            .bg(pal.hover_subtle)
+                                            .bg(if members_open {
+                                                hexa(LINE_GREEN, 0.16)
+                                            } else {
+                                                pal.hover_subtle
+                                            })
                                             .text_size(px(11.5))
-                                            .text_color(pal.text)
+                                            .text_color(if members_open {
+                                                hexa(LINE_GREEN, 1.0)
+                                            } else {
+                                                pal.text
+                                            })
                                             .cursor_pointer()
                                             .on_click(move |_, _, cx| {
                                                 cx.stop_propagation();
-                                                line_actions::line_open_group_members(
-                                                    st_members.clone(),
-                                                    cx,
-                                                );
+                                                if members_open {
+                                                    line_actions::line_close_group_members(
+                                                        st_members.clone(),
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    line_actions::line_open_group_members(
+                                                        st_members.clone(),
+                                                        cx,
+                                                    );
+                                                }
                                             })
                                             .child("Thành viên"),
                                     )
@@ -3181,17 +3363,32 @@ impl Render for LineWorkspaceView {
                                         .px(px(8.0))
                                         .py(px(5.0))
                                         .rounded(px(7.0))
-                                        .bg(pal.hover_subtle)
+                                        .bg(if media_gallery_open {
+                                            hexa(LINE_GREEN, 0.16)
+                                        } else {
+                                            pal.hover_subtle
+                                        })
                                         .text_size(px(11.5))
-                                        .text_color(pal.text)
+                                        .text_color(if media_gallery_open {
+                                            hexa(LINE_GREEN, 1.0)
+                                        } else {
+                                            pal.text
+                                        })
                                         .cursor_pointer()
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
-                                            line_actions::line_open_media_gallery(
-                                                st_media_gal.clone(),
-                                                "all".into(),
-                                                cx,
-                                            );
+                                            if media_gallery_open {
+                                                line_actions::line_close_media_gallery(
+                                                    st_media_gal.clone(),
+                                                    cx,
+                                                );
+                                            } else {
+                                                line_actions::line_open_media_gallery(
+                                                    st_media_gal.clone(),
+                                                    "all".into(),
+                                                    cx,
+                                                );
+                                            }
                                         })
                                         .child("Kho Media"),
                                 )
@@ -3250,6 +3447,48 @@ impl Render for LineWorkspaceView {
                                 ),
                         ),
                 )
+                .when(!announced_text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .bg(hexa(LINE_GREEN, 0.10))
+                            .border_b_1()
+                            .border_color(hexa(LINE_GREEN, 0.30))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(format!("📌 Thông báo ghim: {announced_text}")),
+                            )
+                            .child(
+                                div()
+                                    .id("line-unannounce-btn")
+                                    .text_size(px(12.0))
+                                    .text_color(pal.muted)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        line_actions::line_announce_message(
+                                            st_unann.clone(),
+                                            active_cid_ann.clone(),
+                                            String::new(),
+                                            String::new(),
+                                            cx,
+                                        );
+                                    })
+                                    .child("✕"),
+                            ),
+                    )
+                })
                 .when_some(call_link, |el, url| {
                     let u_open = url.clone();
                     let u_send = url.clone();
@@ -3499,6 +3738,7 @@ impl Render for LineWorkspaceView {
             .overflow_hidden()
             .child(left_pane)
             .child(right_pane)
+            .when_some(right_drawer, |el, d| el.child(d))
             .when_some(forward_msg, |el, fmsg| {
                 let mut flist = div()
                     .id("line-fwd-list")

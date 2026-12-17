@@ -547,6 +547,35 @@ impl LineCore {
         self.db.set_conversation_muted(chat_id, muted);
     }
 
+    pub fn set_conversation_hidden(&self, chat_id: &str, hidden: bool) {
+        self.db.set_conversation_hidden(chat_id, hidden);
+    }
+
+    pub fn set_conversation_announcement(&self, chat_id: &str, msg_id: &str, text: &str) {
+        self.db.set_conversation_announcement(chat_id, msg_id, text);
+    }
+
+    pub fn clear_conversation_messages_local(&self, chat_id: &str) {
+        self.db.clear_conversation_messages_local(chat_id);
+    }
+
+    pub fn delete_message_local(&self, msg_id: &str) {
+        self.db.delete_message_local(msg_id);
+    }
+
+    pub async fn mark_conversation_read_remote(&self, chat_id: &str) {
+        self.db.mark_conversation_read(chat_id);
+        if let Some(sess) = self.current_session() {
+            let msgs = self.db.messages_for(chat_id, 1);
+            if let Some(last) = msgs.last() {
+                let _ = self
+                    .direct
+                    .send_chat_checked(&sess.auth_token, chat_id, &last.id)
+                    .await;
+            }
+        }
+    }
+
     pub async fn sync_contacts(&self) -> Result<Vec<LineContact>, String> {
         let sess = self
             .current_session()
@@ -1075,6 +1104,9 @@ impl LineCore {
             let _ = self.save_session(sess);
         }
         if !msgs.is_empty() {
+            for m in &msgs {
+                self.db.set_conversation_hidden(&m.chat_id, false);
+            }
             self.db.upsert_messages(&msgs);
         }
         Ok(msgs)
@@ -1145,6 +1177,9 @@ mod tests {
             unread: 2,
             pinned: false,
             muted: false,
+            hidden: false,
+            announced_msg_id: String::new(),
+            announced_text: String::new(),
         }]);
         assert_eq!(core.db.total_unread(), 2);
 
@@ -1167,14 +1202,25 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].text, "Xin chào từ LINE Direct");
 
-        // Kiểm tra ghim, tìm kiếm, cảm xúc, thu hồi
+        // Kiểm tra ghim, ẩn, thông báo ghim, tìm kiếm, cảm xúc, thu hồi & xoá cục bộ
         core.set_conversation_pinned("u_line_001", true);
         assert!(core.db.list_conversations()[0].pinned);
+        core.set_conversation_announcement("u_line_001", "m1", "Thông báo quan trọng");
+        assert_eq!(
+            core.db.list_conversations()[0].announced_text,
+            "Thông báo quan trọng"
+        );
+        core.set_conversation_hidden("u_line_001", true);
+        assert!(core.db.list_conversations().is_empty());
+        core.set_conversation_hidden("u_line_001", false);
+        assert_eq!(core.db.list_conversations().len(), 1);
         assert_eq!(core.search_messages("LINE Direct", None).len(), 1);
         core.db.append_message_reaction("m1", "👍");
         assert_eq!(core.db.messages_for("u_line_001", 10)[0].reactions, "👍");
         core.db.mark_message_unsent("m1");
         assert!(core.db.messages_for("u_line_001", 10)[0].unsent);
+        core.delete_message_local("m1");
+        assert!(core.db.messages_for("u_line_001", 10).is_empty());
 
         core.db.mark_conversation_read("u_line_001");
         assert_eq!(core.db.total_unread(), 0);

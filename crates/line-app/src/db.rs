@@ -37,6 +37,12 @@ pub struct LineConversation {
     pub pinned: bool,
     #[serde(default)]
     pub muted: bool,
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub announced_msg_id: String,
+    #[serde(default)]
+    pub announced_text: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +136,9 @@ impl LineDb {
         for sql in [
             "ALTER TABLE line_conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE line_conversations ADD COLUMN muted INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_conversations ADD COLUMN announced_msg_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_conversations ADD COLUMN announced_text TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_messages ADD COLUMN unsent INTEGER NOT NULL DEFAULT 0",
@@ -207,8 +216,8 @@ impl LineDb {
             return Vec::new();
         };
         let Ok(mut st) = g.prepare(
-            "SELECT id, name, avatar, is_group, last_text, last_ts, unread, pinned, muted
-             FROM line_conversations ORDER BY pinned DESC, last_ts DESC, name ASC",
+            "SELECT id, name, avatar, is_group, last_text, last_ts, unread, pinned, muted, hidden, announced_msg_id, announced_text
+             FROM line_conversations WHERE hidden = 0 ORDER BY pinned DESC, last_ts DESC, name ASC",
         ) else {
             return Vec::new();
         };
@@ -223,10 +232,50 @@ impl LineDb {
                 unread: r.get(6)?,
                 pinned: r.get::<_, i64>(7).unwrap_or(0) != 0,
                 muted: r.get::<_, i64>(8).unwrap_or(0) != 0,
+                hidden: r.get::<_, i64>(9).unwrap_or(0) != 0,
+                announced_msg_id: r.get::<_, String>(10).unwrap_or_default(),
+                announced_text: r.get::<_, String>(11).unwrap_or_default(),
             })
         })
         .map(|rows| rows.flatten().collect())
         .unwrap_or_default()
+    }
+
+    pub fn set_conversation_hidden(&self, chat_id: &str, hidden: bool) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET hidden = ?2 WHERE id = ?1",
+                params![chat_id, if hidden { 1i64 } else { 0i64 }],
+            );
+        }
+    }
+
+    pub fn set_conversation_announcement(&self, chat_id: &str, msg_id: &str, text: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET announced_msg_id = ?2, announced_text = ?3 WHERE id = ?1",
+                params![chat_id, msg_id, text],
+            );
+        }
+    }
+
+    pub fn clear_conversation_messages_local(&self, chat_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "DELETE FROM line_messages WHERE chat_id = ?1",
+                params![chat_id],
+            );
+            let _ = g.execute(
+                "UPDATE line_conversations SET last_text = '', unread = 0 WHERE id = ?1",
+                params![chat_id],
+            );
+        }
+    }
+
+    pub fn delete_message_local(&self, msg_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute("DELETE FROM line_messages WHERE id = ?1", params![msg_id]);
+        }
     }
 
     pub fn set_conversation_pinned(&self, chat_id: &str, pinned: bool) {

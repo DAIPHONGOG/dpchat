@@ -618,6 +618,9 @@ impl LineDirectClient {
                 unread,
                 pinned: false,
                 muted: false,
+                hidden: false,
+                announced_msg_id: String::new(),
+                announced_text: String::new(),
             });
         }
 
@@ -651,6 +654,9 @@ impl LineDirectClient {
                                 unread: 0,
                                 pinned: false,
                                 muted: false,
+                                hidden: false,
+                                announced_msg_id: String::new(),
+                                announced_text: String::new(),
                             });
                         }
                     }

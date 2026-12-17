@@ -68,7 +68,7 @@ pub fn clamp_submenu_pos(
     (sub_x as f32, sub_y as f32, flip)
 }
 
-fn live_viewport(store: &AppStore, window: &Window) -> (f64, f64) {
+pub(crate) fn live_viewport(store: &AppStore, window: &Window) -> (f64, f64) {
     let sz = window.viewport_size();
     let vw = f32::from(sz.width) as f64;
     let vh = f32::from(sz.height) as f64;
@@ -355,7 +355,7 @@ fn media_file_name(a: &api::Attachment, label: &str, url: &str) -> String {
 // Primitive dựng mục menu dùng chung (GPUI)
 // ---------------------------------------------------------------------------
 
-fn ctx_sep(pal: Palette) -> AnyElement {
+pub(crate) fn ctx_sep(pal: Palette) -> AnyElement {
     div()
         .w_full()
         .h(px(1.0))
@@ -365,7 +365,7 @@ fn ctx_sep(pal: Palette) -> AnyElement {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ctx_row(
+pub(crate) fn ctx_row(
     id: impl Into<ElementId>,
     kind: IconKind,
     label: impl Into<SharedString>,
@@ -440,7 +440,7 @@ fn ctx_row(
     row.into_any_element()
 }
 
-fn ctx_panel(x: f32, y: f32, w: f32, pal: Palette) -> gpui::Div {
+pub(crate) fn ctx_panel(x: f32, y: f32, w: f32, pal: Palette) -> gpui::Div {
     div()
         .absolute()
         .left(px(x))
@@ -461,7 +461,7 @@ fn ctx_panel(x: f32, y: f32, w: f32, pal: Palette) -> gpui::Div {
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
 }
 
-fn popover_backdrop(
+pub(crate) fn popover_backdrop(
     id: &'static str,
     on_close: impl Fn(&mut Window, &mut App) + Clone + 'static,
 ) -> gpui::Stateful<gpui::Div> {
