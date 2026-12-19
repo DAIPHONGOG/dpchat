@@ -4968,7 +4968,10 @@ pub fn render_person_card(
                 ms.preview.clone()
             };
             let is_vid = is_video_media(&item.kind, &item.url, &item.href, ms.video);
-            let clicked = LightboxItem::media(ms.full, preview.clone(), is_vid);
+            let mut clicked = LightboxItem::media(ms.full, preview.clone(), is_vid);
+            clicked.msg_id = item.msg_id.clone();
+            clicked.cli_id = item.cli_id.clone();
+            clicked.ts = item.ts;
             let st_lb = store.clone();
             let mut thumb_cell = div()
                 .id(SharedString::from(format!("pc-shph-{idx_p}")))
@@ -6736,7 +6739,10 @@ pub fn render_group_card(
                 } else {
                     ms.preview.clone()
                 };
-                let clicked = LightboxItem::media(ms.full, preview.clone(), ms.video);
+                let mut clicked = LightboxItem::media(ms.full, preview.clone(), ms.video);
+                clicked.msg_id = p.msg_id.clone();
+                clicked.cli_id = p.cli_id.clone();
+                clicked.ts = p.ts;
                 let st_lb = store.clone();
                 ph_row = ph_row.child(
                     div()

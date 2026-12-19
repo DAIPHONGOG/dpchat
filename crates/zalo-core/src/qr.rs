@@ -46,7 +46,7 @@ fn sanitize_hostname(raw: &str) -> String {
         .take(48)
         .collect();
     if cleaned.is_empty() {
-        "DPZalo".to_string()
+        "DPChat".to_string()
     } else {
         cleaned
     }
@@ -67,7 +67,7 @@ fn hostname() -> String {
             }
         }
     }
-    "DPZalo".to_string()
+    "DPChat".to_string()
 }
 
 fn json_uid_string(v: Option<&serde_json::Value>) -> Option<String> {
@@ -1062,7 +1062,7 @@ mod tests {
     #[test]
     fn sanitize_hostname_strips_non_ascii_and_spaces() {
         assert_eq!(sanitize_hostname("Máy Tính Của Tuấn"), "MyTnhCaTun");
-        assert_eq!(sanitize_hostname("   "), "DPZalo");
+        assert_eq!(sanitize_hostname("   "), "DPChat");
         assert_eq!(sanitize_hostname("work-pc_01.local"), "work-pc_01.local");
     }
 

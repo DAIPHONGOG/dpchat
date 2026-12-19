@@ -177,7 +177,7 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         }
         return out;
     }
-    let mut out = vec!["copy"];
+    let mut out = vec!["copy", "translate"];
     if !ctx.oa {
         out.push("forward");
     }
@@ -521,6 +521,17 @@ fn run_msg_action(
             });
         }
         "copy" => chat_actions::copy_msg(store.clone(), idx, cx),
+        "translate" => {
+            let pair = store.read(cx).messages.get(idx).map(|m| {
+                (
+                    crate::app::translate::zalo_msg_key(m),
+                    m.text.clone(),
+                )
+            });
+            if let Some((key, txt)) = pair {
+                crate::app::translate::translate_message(store.clone(), key, txt, None, cx);
+            }
+        }
         "select" => chat_actions::enter_select_mode(store.clone(), idx, cx),
         "pin" => chat_actions::pin_msg(store.clone(), idx, cx),
         "star" => chat_actions::star_msg(store.clone(), idx, cx),
@@ -731,6 +742,19 @@ pub fn render_message_menu(
                     pal,
                     Some(Box::new(close_more_hover)),
                     move |_, cx| run_msg_action(&st, idx, "copy", mx as f64, my as f64, cx),
+                ));
+            }
+            "translate" => {
+                panel = panel.child(ctx_row(
+                    "mctx-translate",
+                    IconKind::Sparkles,
+                    t(lang, "Dịch tin nhắn", "Translate message"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    Some(Box::new(close_more_hover)),
+                    move |_, cx| run_msg_action(&st, idx, "translate", mx as f64, my as f64, cx),
                 ));
             }
             "react" => {
@@ -1225,10 +1249,10 @@ pub fn render_thread_context_menu(
     };
 
     let mw = 248.0;
-    let est_h = if labels.is_empty() { 340.0 } else { 408.0 };
+    let est_h = if labels.is_empty() { 378.0 } else { 446.0 };
     let (mx, my) = clamp_popover_pos(raw_x + 2.0, raw_y + 2.0, mw, est_h, vp);
 
-    let mute_row_idx = if labels.is_empty() { 3 } else { 5 };
+    let mute_row_idx = if labels.is_empty() { 4 } else { 6 };
     let mute_sub_w = 224.0;
     let mute_sub_h = menu_h(4, 0);
     let (sub_x, sub_y, _) = clamp_submenu_pos(
@@ -1277,6 +1301,31 @@ pub fn render_thread_context_menu(
             move |_, cx| {
                 close_thread_menu(&st, cx);
                 social_actions::conv_for_thread(st.clone(), tid_p.clone(), "pin", !pinned, cx);
+            },
+        ));
+    }
+
+    // Tự động dịch phòng chat này
+    {
+        let st = store.clone();
+        let rk = format!("zalo:{tid}");
+        let auto_tr = crate::app::translate::is_auto_translate_room(store.read(cx), &rk);
+        panel = panel.child(ctx_row(
+            "tctx-auto-translate",
+            IconKind::Sparkles,
+            if auto_tr {
+                t(lang, "Tắt Tự động dịch phòng này", "Disable Auto-translate")
+            } else {
+                t(lang, "Tự động dịch phòng này", "Auto-translate this chat")
+            },
+            false,
+            false,
+            auto_tr,
+            pal,
+            Some(make_close_mute(store.clone())),
+            move |_, cx| {
+                close_thread_menu(&st, cx);
+                crate::app::translate::toggle_auto_translate_room(st.clone(), rk.clone(), cx);
             },
         ));
     }

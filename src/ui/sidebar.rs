@@ -5083,6 +5083,7 @@ impl SidebarView {
                     let m_tid = item.thread_id.clone();
                     let m_mid = item.msg_id.clone();
                     let m_cid = item.cli_id.clone();
+                    let m_ts = item.ts;
                     let st_lb = self.store.clone();
                     col_main = col_main.child(
                         div()
@@ -5123,6 +5124,7 @@ impl SidebarView {
                                 lb_item.thread_id = m_tid.clone();
                                 lb_item.msg_id = m_mid.clone();
                                 lb_item.cli_id = m_cid.clone();
+                                lb_item.ts = m_ts;
                                 chat_actions::open_media_lightbox(st_lb.clone(), lb_item, cx);
                             })
                             .child(icon(
@@ -5731,8 +5733,11 @@ fn render_thread_row(
     } else {
         pal.text
     };
+    let thread_title_one_line = crate::ui::common::single_line_text(&thread.name);
     let mut name_row = div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .items_center()
         .gap(px(5.0))
@@ -5740,6 +5745,8 @@ fn render_thread_row(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
                 .text_size(px(13.5))
                 .font_weight(if has_unread {
                     FontWeight::BOLD
@@ -5748,7 +5755,7 @@ fn render_thread_row(
                 })
                 .text_color(name_color)
                 .truncate()
-                .child(thread.name.clone()),
+                .child(thread_title_one_line),
         );
 
     if thread.oa {
@@ -5766,12 +5773,17 @@ fn render_thread_row(
         );
     }
     if thread.pinned {
-        name_row = name_row.child(icon(IconKind::Pin, 11.5, pal.accent_fg));
+        name_row = name_row.child(
+            div()
+                .flex_shrink_0()
+                .child(icon(IconKind::Pin, 11.5, pal.accent_fg)),
+        );
     }
     if !time.is_empty() {
         name_row = name_row.child(
             div()
                 .flex_shrink_0()
+                .whitespace_nowrap()
                 .text_size(px(10.5))
                 .text_color(if has_unread { pal.accent_fg } else { pal.faint })
                 .child(time),
@@ -5779,7 +5791,13 @@ fn render_thread_row(
     }
 
     // Hàng 2: Chấm nhãn phân loại + Icon loại tin + Nội dung xem trước (12.5px) + Mute/Hidden + Huy hiệu chưa đọc
-    let mut sub_row = div().w_full().flex().items_center().gap(px(5.0));
+    let mut sub_row = div()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .gap(px(5.0));
 
     for col in label_colors {
         sub_row = sub_row.child(
@@ -5884,6 +5902,7 @@ fn render_thread_row(
     let mut meta_col = div()
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .justify_center()
@@ -5896,6 +5915,8 @@ fn render_thread_row(
         meta_col = meta_col.child(
             div()
                 .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(4.0))
@@ -5904,10 +5925,12 @@ fn render_thread_row(
                     div()
                         .flex_1()
                         .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
                         .text_size(px(11.0))
                         .text_color(pal.muted)
                         .truncate()
-                        .child(rwho.clone()),
+                        .child(crate::ui::common::single_line_text(rwho)),
                 ),
         );
     }
@@ -6366,7 +6389,7 @@ fn render_threads_empty_state(
         )
     };
 
-    let logo_el: AnyElement = if let Some(logo) = media_cache::dpzalo_logo() {
+    let logo_el: AnyElement = if let Some(logo) = media_cache::dpchat_logo() {
         img(ImageSource::Render(logo))
             .size(px(44.0))
             .rounded(px(11.0))

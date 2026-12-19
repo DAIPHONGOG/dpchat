@@ -200,9 +200,9 @@ impl WsConnection {
                 .parse()
                 .map_err(|e| ZaloApiError::Message(format!("ws ua: {e}")))?,
         );
-        let (stream, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(req))
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(6), connect_async(req))
             .await
-            .map_err(|_| ZaloApiError::Message("ws connect timeout (15s)".into()))?
+            .map_err(|_| ZaloApiError::Message("ws connect timeout (6s)".into()))?
             .map_err(|e| ZaloApiError::Message(format!("ws connect: {e}")))?;
         Ok(Self { stream, codec: WsCodec::new() })
     }

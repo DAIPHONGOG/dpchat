@@ -131,40 +131,227 @@ pub fn start_event_pump(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Khởi động vòng làm mới hội thoại định kỳ 45s khi đã đăng nhập.
+/// Khởi động vòng làm mới hội thoại định kỳ (45s khi đang mở & focus, giãn 180s khi thu gọn khay hệ thống)
+/// và Canh gác RAM nhàn rỗi (Idle Memory Guard) mỗi ~3 phút.
 pub fn start_periodic_refresh(store: Entity<AppStore>, cx: &mut App) {
-    cx.spawn(async move |cx: &mut AsyncApp| loop {
-        cx.background_executor()
-            .timer(Duration::from_secs(45))
-            .await;
-        let logged_in = cx.update(|cx| store.read(cx).logged_in);
-        if logged_in {
-            load_threads_async(store.clone(), cx).await;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut tick: u32 = 0;
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_secs(45))
+                .await;
+            tick = tick.wrapping_add(1);
+            let is_focused = crate::system::SystemManager::is_window_focused();
+            // Khi cửa sổ đang thu gọn xuống khay hệ thống hoặc không focus, giãn chu kỳ làm mới HTTP
+            // sang 3 phút (4 × 45s) để giảm tải CPU/SQLite; tin nhắn mới vẫn nhận realtime qua WebSocket.
+            if is_focused || tick.is_multiple_of(4) {
+                let logged_in = cx.update(|cx| store.read(cx).logged_in);
+                if logged_in {
+                    load_threads_async(store.clone(), cx).await;
+                }
+            }
+            // Mỗi 4 chu kỳ (~3 phút): tự thu gọn RAM nhẹ (nếu cửa sổ đang mất focus thì thu gọn sâu hơn).
+            if tick.is_multiple_of(4) {
+                let is_unfocused = !is_focused;
+                cx.update(|cx| {
+                    let has_lightbox = store.read(cx).lightbox.is_some();
+                    if !has_lightbox {
+                        crate::app::reclaim_memory_now(store.clone(), is_unfocused, false, cx);
+                    }
+                });
+            }
         }
     })
     .detach();
 }
 
 /// Khôi phục phiên lúc mở app:
-/// - Đọc góc xoay media đã lưu
-/// - Gọi `api::restore()`
-/// - Nếu đã đăng nhập: hydrate tức thì từ SQLite -> nạp emoji + me + load_threads nền
+/// - Nạp nền các trạng thái phụ (góc xoay media, sticker đã lưu, nhãn, tin nhanh, hẹn giờ, cấu hình API Telegram)
+/// - Gọi `api::restore_local_only()` để hydrate tức thì 580+ hội thoại từ SQLite (0ms chờ mạng NUC)
+/// - Chạy song song handover NUC rồi mới bật WebSocket realtime + đồng bộ mạng
 /// - Nếu chưa đăng nhập: tự tạo mã QR đăng nhập.
 pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
     system::note_boot();
-    let saved_rot = chat_actions::load_media_rot_from_disk();
-    if !saved_rot.is_empty() {
-        store.update(cx, |s, cx| {
-            s.media_rot = saved_rot;
-            cx.notify();
-        });
-    }
+    crate::app::startup_sync::sync_setting_to_backends(&store.read(cx).shell_settings);
 
     let boot_gen = store.read(cx).session_gen;
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let st = spawn_bg(api::restore())
+    let boot_cfg = store.read(cx).shell_settings.clone();
+    let boot_cfg_tg_api = boot_cfg.clone();
+
+    // 0) Nạp song song ở luồng nền toàn bộ dữ liệu phụ trên đĩa/SQLite (không chặn mở cửa sổ đầu tiên).
+    {
+        let store_aux = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let aux = spawn_bg(async move {
+                tokio::task::spawn_blocking(|| {
+                    let saved_rot = chat_actions::load_media_rot_from_disk();
+                    let tg_init_api = crate::app::telegram_actions::tg_core().api_config();
+                    let saved_packs = api::saved_packs();
+                    let sticker_recent = api::recent_stickers();
+                    let conv_labels = api::cached_labels().labels;
+                    let quick_replies = crate::app::quick_replies::load_quick_replies();
+                    let scheduled_msgs = crate::app::scheduler::load_scheduled_msgs();
+                    (
+                        saved_rot,
+                        tg_init_api,
+                        saved_packs,
+                        sticker_recent,
+                        conv_labels,
+                        quick_replies,
+                        scheduled_msgs,
+                    )
+                })
+                .await
+                .ok()
+            })
             .await
-            .unwrap_or_else(|_| serde_json::json!({ "logged_in": false }));
+            .ok()
+            .flatten();
+
+            if let Some((
+                saved_rot,
+                tg_init_api,
+                saved_packs,
+                sticker_recent,
+                conv_labels,
+                quick_replies,
+                scheduled_msgs,
+            )) = aux
+            {
+                cx.update(|cx| {
+                    store_aux.update(cx, |s, cx| {
+                        let mut changed = false;
+                        if s.media_rot.is_empty() && !saved_rot.is_empty() {
+                            s.media_rot = saved_rot;
+                            changed = true;
+                        }
+                        if !s.tg_api_configured {
+                            if let Some(cfg) = tg_init_api.as_ref() {
+                                s.tg_api_configured = true;
+                                s.tg_api_id = cfg.api_id;
+                                changed = true;
+                            }
+                        }
+                        if s.saved_packs.is_empty() && !saved_packs.is_empty() {
+                            s.sticker_packs = saved_packs.clone();
+                            s.saved_packs = saved_packs;
+                            changed = true;
+                        }
+                        if s.sticker_recent.is_empty() && !sticker_recent.is_empty() {
+                            s.sticker_recent = sticker_recent;
+                            changed = true;
+                        }
+                        if s.conv_labels.is_empty() && !conv_labels.is_empty() {
+                            s.conv_labels = conv_labels;
+                            changed = true;
+                        }
+                        if s.quick_replies.is_empty() && !quick_replies.is_empty() {
+                            s.quick_replies = quick_replies;
+                            changed = true;
+                        }
+                        if s.scheduled_msgs.is_empty() && !scheduled_msgs.is_empty() {
+                            s.scheduled_msgs = scheduled_msgs;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    // Tách hoàn toàn độc lập 3 nền tảng (Zalo · LINE · Telegram) để 1 nền tảng chậm mạng
+    // KHÔNG BAO GIỜ chặn mở giao diện & nạp hội thoại cục bộ (< 10ms) của Zalo.
+
+    // 1) Đồng bộ dự phòng/xoay cấu hình API Telegram từ Trạm NUC hoàn toàn ở nền riêng (không chặn khởi động).
+    {
+        let store_tg_api = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let synced = spawn_bg(async move {
+                crate::app::nuc_vault::sync_tg_api_from_nuc_bg(&boot_cfg_tg_api, false)
+                    .await
+                    .ok()
+                    .flatten()
+            })
+            .await;
+            if let Ok(Some((_updated, eff_cfg))) = synced {
+                let _ = cx.update(|cx| {
+                    store_tg_api.update(cx, |s, cx| {
+                        s.tg_api_configured = true;
+                        s.tg_api_id = eff_cfg.api_id;
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
+    // 2) Khôi phục phiên LINE hoàn toàn độc lập ở nền (có trần 6s trong `restore_and_verify_session`).
+    {
+        let store_line = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let line_sess = spawn_bg(crate::app::line_actions::restore_line_session_bg())
+                .await
+                .ok()
+                .flatten();
+            if let Some(ls) = line_sess {
+                let _ = cx.update(|cx| {
+                    let activate_if_no_zalo = !store_line.read(cx).logged_in;
+                    crate::app::line_actions::apply_restored_line_session(
+                        store_line.clone(),
+                        ls,
+                        activate_if_no_zalo,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    // 3) Khôi phục phiên Telegram hoàn toàn độc lập ở nền.
+    {
+        let store_tg = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let tg_sess = spawn_bg(crate::app::telegram_actions::restore_tg_session_bg())
+                .await
+                .ok()
+                .flatten();
+            if let Some((tp, tf, td, tu, tdel)) = tg_sess {
+                let _ = cx.update(|cx| {
+                    store_tg.update(cx, |s, cx| {
+                        let was_any = s.logged_in || s.line_logged_in || s.tg_logged_in;
+                        if !s.logged_in && !s.line_logged_in {
+                            s.active_platform = crate::app::store::PlatformKind::Telegram;
+                        }
+                        if !was_any {
+                            cx.emit(AppEvent::LoggedInChanged(true));
+                        }
+                    });
+                    crate::app::telegram_actions::apply_restored_tg_session(
+                        store_tg.clone(),
+                        tp,
+                        tf,
+                        td,
+                        tu,
+                        tdel,
+                        cx,
+                    );
+                });
+            }
+        })
+        .detach();
+    }
+
+    // 4) Khôi phục phiên Zalo tức thì từ SQLite cục bộ (0ms chờ mạng NUC);
+    // lệnh handover LAN với NUC chạy song song rồi mới bật WebSocket realtime để tuyệt đối không đá phiên.
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let st_res = spawn_bg(api::restore_local_only()).await;
+        let st = st_res.unwrap_or_else(|_| serde_json::json!({ "logged_in": false }));
         let logged_in = st
             .get("logged_in")
             .and_then(|x| x.as_bool())
@@ -175,6 +362,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                 .and_then(|x| x.as_str())
                 .unwrap_or("?")
                 .to_string();
+            let uid_live = uid.clone();
             let accepted = store.update(cx, |s, cx| {
                 if s.session_gen != boot_gen && s.logged_in {
                     return false;
@@ -191,14 +379,51 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                 return;
             }
             let maint_gen = api::current_session_gen();
-            // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ.
+            // Bắn handover NUC chạy song song NGAY trong lúc đọc SQLite & vẽ giao diện cục bộ.
+            let handover_task = spawn_bg(async move {
+                crate::app::nuc_vault::zalo_handover_to_pc_bg(&boot_cfg).await;
+            });
+            // Tầng 1 tức thì (< 10ms) từ SQLite cục bộ — hiện ngay 580+ hội thoại và mở phòng đầu tiên.
             chat_actions::hydrate_threads_local_instant_async(store.clone(), cx).await;
-            cx.update(|cx| {
+            let local_threads = cx.update(|cx| {
+                let n = store.read(cx).threads.len();
                 if store.read(cx).logged_in {
                     load_emoji(store.clone(), cx);
+                }
+                n
+            });
+            tracing::info!(
+                "[perf] boot: zalo_local_ready={}ms (threads={local_threads})",
+                system::boot_elapsed_ms()
+            );
+
+            // Chờ handover NUC hoàn tất (LAN ~10ms, tối đa 600ms) rồi mới bật WebSocket & đồng bộ mạng.
+            let _ = handover_task.await;
+            let still_same_session = cx.update(|cx| {
+                let s = store.read(cx);
+                s.logged_in && api::current_session_gen() == maint_gen
+            });
+            if !still_same_session {
+                return;
+            }
+            api::start_live_after_restore(uid_live);
+            tracing::info!(
+                "[perf] boot: zalo_live_started={}ms",
+                system::boot_elapsed_ms()
+            );
+            cx.update(|cx| {
+                if store.read(cx).logged_in {
                     load_me(store.clone(), cx);
                     chat_actions::load_threads(store.clone(), cx);
                 }
+                crate::app::startup_sync::trigger_platform_silent_sync(
+                    store.clone(),
+                    crate::app::startup_sync::SyncPlatform::Zalo,
+                    "startup",
+                    cx,
+                );
+                crate::app::nuc_vault::start_zalo_heartbeat_loop(store.clone(), cx);
+                crate::app::nuc_vault::pull_zalo_recalled_silent(store.clone(), cx);
             });
             // Bảo trì lưu trữ & tối ưu DB âm thầm 1 lần sau khi UI đã khởi động xong (3s).
             spawn_bg(async move {
@@ -210,13 +435,18 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
             });
         } else {
             let should_qr = store.update(cx, |s, cx| {
-                if s.session_gen != boot_gen && s.logged_in {
+                if s.session_gen != boot_gen && (s.logged_in || s.line_logged_in || s.tg_logged_in)
+                {
                     return false;
                 }
                 s.logged_in = false;
-                cx.emit(AppEvent::LoggedInChanged(false));
+                if !s.line_logged_in && !s.tg_logged_in {
+                    cx.emit(AppEvent::LoggedInChanged(false));
+                }
                 cx.notify();
-                true
+                !s.line_logged_in
+                    && !s.tg_logged_in
+                    && s.active_platform == crate::app::store::PlatformKind::Zalo
             });
             if should_qr {
                 cx.update(|cx| start_qr(store.clone(), cx));
@@ -360,7 +590,12 @@ pub fn reset_session(store: Entity<AppStore>, cx: &mut App) {
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
         cx.emit(AppEvent::SyncIncomingCallWindow(None));
         cx.emit(AppEvent::SyncActiveCallWindow(ActiveCallSnapshot::None));
-        cx.emit(AppEvent::LoggedInChanged(false));
+        if s.line_logged_in {
+            // Vẫn đang đăng nhập LINE -> tự chuyển sang LINE thay vì đẩy ra màn hình đăng nhập khởi động
+            s.active_platform = crate::app::store::PlatformKind::Line;
+        } else {
+            cx.emit(AppEvent::LoggedInChanged(false));
+        }
         cx.notify();
     });
 }
@@ -506,10 +741,27 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
         "data-wiped" => reset_session(store.clone(), cx),
         "logged-out" => {
             reset_session(store.clone(), cx);
-            start_qr(store.clone(), cx);
+            if !store.read(cx).line_logged_in {
+                start_qr(store.clone(), cx);
+            }
         }
         "sync-progress" => handle_sync_progress(store, payload, cx),
-        "sync-postprocess-done" => handle_post_sync_or_reconnect(store, false, cx),
+        "sync-postprocess-done" => {
+            let ts = payload
+                .get("ts")
+                .and_then(|v| v.as_i64())
+                .filter(|&t| t > 0)
+                .unwrap_or_else(api::last_auto_sync_ts);
+            if ts > 0 {
+                crate::app::startup_sync::record_platform_sync_ts(
+                    store,
+                    crate::app::startup_sync::SyncPlatform::Zalo,
+                    ts,
+                    cx,
+                );
+            }
+            handle_post_sync_or_reconnect(store, false, cx);
+        }
         "ws-reconnected" | "ws_reconnected" => handle_post_sync_or_reconnect(store, true, cx),
         "session-expired" => {
             reset_session(store.clone(), cx);
@@ -1954,6 +2206,15 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_sys_msg = crate::ui::rows::is_system(&m);
             let is_local_group_event_msg = m.kind == "group.event";
+            if !m.mine && !is_sys_msg && !is_local_group_event_msg && !m.text.trim().is_empty() {
+                crate::app::translate::maybe_auto_translate(
+                    store.clone(),
+                    &format!("zalo:{tid}"),
+                    crate::app::translate::zalo_msg_key(&m),
+                    m.text.clone(),
+                    cx,
+                );
+            }
             if active {
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"

@@ -1,4 +1,4 @@
-name: DPZalo Windows Release (NUC Bundle)
+name: DPChat Windows Release (NUC Bundle)
 
 # Build chính thực hiện trên PC qua scripts/build-local.ps1 -Publish.
 # Workflow này giữ ở chế độ chạy tay (workflow_dispatch) để build dự phòng trên GitHub khi cần,
@@ -23,19 +23,19 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  DPZALO_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
-  UPDATE_BASE_URL: https://khanhhuyen.store/dpzalo
+  DPCHAT_UPDATER_PUBKEY: ${{ secrets.UPDATER_PUBLIC_KEY }}
+  UPDATE_BASE_URL: https://khanhhuyen.store/dpchat
 
 jobs:
   windows:
-    name: Build Windows x64 (DPZalo-Setup-x64.exe + dpzalo-windows-x64.zip)
+    name: Build Windows x64 (DPChat-Setup-x64.exe + dpchat-windows-x64.zip)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Enforce Ed25519 updater keys on tag release
         shell: pwsh
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:DPZALO_UPDATER_PUBKEY)) {
+          if ([string]::IsNullOrWhiteSpace($env:DPCHAT_UPDATER_PUBKEY)) {
             throw "Thiếu secret UPDATER_PUBLIC_KEY — chạy scripts/gen-updater-keys.py và nạp vào GitHub Secrets trước khi build release."
           }
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -44,7 +44,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          key: release-dpzalo-windows-x64
+          key: release-dpchat-windows-x64
       - name: Ensure LLVM (lld-link), Strawberry Perl, NASM, CMake & Inno Setup
         shell: pwsh
         run: |
@@ -87,12 +87,12 @@ jobs:
       - name: Build release binary (with embedded icon & Ed25519 pubkey)
         shell: pwsh
         run: |
-          cargo build --release --bin dpzalo
+          cargo build --release --bin dpchat
       - name: Run Windows unit tests
         shell: pwsh
         run: |
           cargo test -p zalo-core -p zalo-media -p line-app --lib
-          cargo test --bin dpzalo -- --skip live
+          cargo test --bin dpchat -- --skip live
       - name: Fetch pinned FFmpeg essentials for Windows (SHA-256 verified)
         shell: pwsh
         run: |
@@ -117,23 +117,23 @@ jobs:
             throw "ffmpeg.exe or ffprobe.exe not found inside FFmpeg archive"
           }
 
-          New-Item -ItemType Directory -Force -Path dist/dpzalo-windows-x64/bin | Out-Null
-          Copy-Item $ffmpegExe.FullName dist/dpzalo-windows-x64/bin/ffmpeg.exe -Force
-          Copy-Item $ffprobeExe.FullName dist/dpzalo-windows-x64/bin/ffprobe.exe -Force
+          New-Item -ItemType Directory -Force -Path dist/dpchat-windows-x64/bin | Out-Null
+          Copy-Item $ffmpegExe.FullName dist/dpchat-windows-x64/bin/ffmpeg.exe -Force
+          Copy-Item $ffprobeExe.FullName dist/dpchat-windows-x64/bin/ffprobe.exe -Force
           if ($ffmpegLic) {
-            Copy-Item $ffmpegLic.FullName dist/dpzalo-windows-x64/bin/FFMPEG-LICENSE.txt -Force
+            Copy-Item $ffmpegLic.FullName dist/dpchat-windows-x64/bin/FFMPEG-LICENSE.txt -Force
           }
-      - name: Package Windows Installer (DPZalo-Setup-x64.exe) & Portable (.zip)
+      - name: Package Windows Installer (DPChat-Setup-x64.exe) & Portable (.zip)
         shell: pwsh
         run: |
           $versionLine = Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
           $version = $versionLine.Matches[0].Groups[1].Value
-          Copy-Item target/release/dpzalo.exe dist/dpzalo-windows-x64/dpzalo.exe -Force
-          Copy-Item assets/dpzalo.ico dist/dpzalo-windows-x64/dpzalo.ico -Force
-          Copy-Item assets/dpzalo.png dist/dpzalo-windows-x64/dpzalo.png -Force
-          Set-Content -Path dist/dpzalo-windows-x64/portable.mode -Value "portable=1" -Encoding Ascii
-          Compress-Archive -Path dist/dpzalo-windows-x64/* -DestinationPath dist/dpzalo-windows-x64.zip -Force
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\dpzalo.iss"
+          Copy-Item target/release/dpchat.exe dist/dpchat-windows-x64/dpchat.exe -Force
+          Copy-Item assets/dpchat.ico dist/dpchat-windows-x64/dpchat.ico -Force
+          Copy-Item assets/dpchat.png dist/dpchat-windows-x64/dpchat.png -Force
+          Set-Content -Path dist/dpchat-windows-x64/portable.mode -Value "portable=1" -Encoding Ascii
+          Compress-Archive -Path dist/dpchat-windows-x64/* -DestinationPath dist/dpchat-windows-x64.zip -Force
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "packaging\windows\dpchat.iss"
       - name: Install signing dependency (isolated from secrets)
         shell: pwsh
         run: python -m pip install "cryptography==51.0.1"
@@ -148,8 +148,8 @@ jobs:
           $ver = if (-not [string]::IsNullOrWhiteSpace($env:INPUT_VER)) { $env:INPUT_VER.TrimStart('v','V') } elseif ($env:GITHUB_REF_NAME -like 'v*') { $env:GITHUB_REF_NAME.TrimStart('v','V') } else { $versionLine.Matches[0].Groups[1].Value }
           $tag = "v$ver"
           New-Item -ItemType Directory -Force -Path "dist/nuc-publish/$tag" | Out-Null
-          Copy-Item "dist/dpzalo-windows-x64.zip" "dist/nuc-publish/$tag/dpzalo-windows-x64.zip" -Force
-          Copy-Item "dist/DPZalo-Setup-x64.exe" "dist/nuc-publish/$tag/DPZalo-Setup-x64.exe" -Force
+          Copy-Item "dist/dpchat-windows-x64.zip" "dist/nuc-publish/$tag/dpchat-windows-x64.zip" -Force
+          Copy-Item "dist/DPChat-Setup-x64.exe" "dist/nuc-publish/$tag/DPChat-Setup-x64.exe" -Force
           $genArgs = @(
             "scripts/generate-latest-json.py",
             "--version", $ver,
@@ -164,5 +164,5 @@ jobs:
           python @genArgs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: dpzalo-nuc-bundle
+          name: dpchat-nuc-bundle
           path: dist/nuc-publish/**

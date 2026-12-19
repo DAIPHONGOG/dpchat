@@ -1,4 +1,4 @@
-//! Hạ tầng đa ngôn ngữ (i18n) cho DPZalo-R: hỗ trợ Tiếng Việt (`vi`) và Tiếng Anh (`en`).
+//! Hạ tầng đa ngôn ngữ (i18n) cho DPChat-R: hỗ trợ Tiếng Việt (`vi`) và Tiếng Anh (`en`).
 //!
 //! - Trong giao diện GPUI: đọc qua `store.read(cx).lang()` rồi dùng `i18n::t(lang, "…", "…")`
 //!   để toàn bộ giao diện cập nhật tức thì khi đổi ngôn ngữ trong Thiết lập (không cần restart).

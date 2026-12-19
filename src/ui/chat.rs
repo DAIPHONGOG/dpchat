@@ -1,5 +1,5 @@
 //! Khung hội thoại trung tâm (`ChatPaneView`) thuần GPUI:
-//! - Màn hình trống (logo DPZalo + lời chào song ngữ) khi chưa chọn hội thoại.
+//! - Màn hình trống (logo DPChat + lời chào song ngữ) khi chưa chọn hội thoại.
 //! - Header hội thoại: avatar + tên + trạng thái (online / last seen / đang nhập / sĩ số nhóm),
 //!   nút Gọi thoại, Gọi video, Tìm trong hội thoại, Bật/tắt Panel Thông tin, Menu hội thoại (`⋮`).
 //! - Thanh tìm kiếm trong hội thoại (`chat_search_open`) với `gpui_component::input::Input`,
@@ -1071,10 +1071,17 @@ impl ChatPaneView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = thread
-            .map(|x| x.name.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| tid.to_string());
+        let raw_title = thread
+            .map(|x| x.name.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(tid);
+        let title_clean = crate::ui::common::single_line_text(raw_title);
+        let title = if title_clean.is_empty() {
+            tid.to_string()
+        } else {
+            title_clean
+        };
+        let title_tooltip = title.clone();
         let avatar = thread.map(|x| x.avatar.clone()).unwrap_or_default();
 
         let _ = typing;
@@ -1161,11 +1168,13 @@ impl ChatPaneView {
             .gap(px(10.0))
             .min_w(px(0.0))
             .flex_1()
+            .overflow_hidden()
             .px(px(4.0))
             .py(px(3.0))
             .rounded(px(10.0))
             .cursor_pointer()
             .hover(move |s| s.bg(pal.hover_subtle))
+            .tooltip(move |window, cx| Tooltip::new(title_tooltip.clone()).build(window, cx))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 if is_group {
@@ -1182,16 +1191,21 @@ impl ChatPaneView {
                     social_actions::open_thread_profile(st_id.clone(), tid_open.clone(), cx);
                 }
             })
-            .child(header_avatar_el)
+            .child(div().flex_shrink_0().child(header_avatar_el))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(1.0))
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(pal.text)
@@ -1199,8 +1213,13 @@ impl ChatPaneView {
                             .child(title),
                     )
                     .when(!sub.is_empty(), |el| {
+                        let sub_clean = crate::ui::common::single_line_text(&sub);
                         el.child(
                             div()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
                                 .text_size(px(11.5))
                                 .text_color(if typing {
                                     pal.accent_fg
@@ -1210,7 +1229,7 @@ impl ChatPaneView {
                                     pal.muted
                                 })
                                 .truncate()
-                                .child(sub),
+                                .child(sub_clean),
                         )
                     }),
             );
@@ -2363,6 +2382,52 @@ impl ChatPaneView {
             ));
 
             if is_group {
+                let st_mem = self.store.clone();
+                menu = menu.child(menu_row(
+                    "cmenu-group-members",
+                    IconKind::Users,
+                    t(lang, "Thành viên nhóm", "Group members"),
+                    Box::new(move |cx| {
+                        st_mem.update(cx, |s, cx| {
+                            s.chat_menu = false;
+                            s.group_popup_open = true;
+                            s.group_popup_members = true;
+                            s.group_popup_settings = false;
+                            cx.notify();
+                        });
+                    }),
+                ));
+
+                let st_inv = self.store.clone();
+                menu = menu.child(menu_row(
+                    "cmenu-group-invite",
+                    IconKind::Users,
+                    t(lang, "Mời thêm thành viên", "Invite members"),
+                    Box::new(move |cx| {
+                        st_inv.update(cx, |s, cx| {
+                            s.chat_menu = false;
+                            s.invite_group_open = true;
+                            cx.notify();
+                        });
+                    }),
+                ));
+
+                let st_gset = self.store.clone();
+                menu = menu.child(menu_row(
+                    "cmenu-group-settings",
+                    IconKind::Settings,
+                    t(lang, "Cài đặt nhóm", "Group settings"),
+                    Box::new(move |cx| {
+                        st_gset.update(cx, |s, cx| {
+                            s.chat_menu = false;
+                            s.group_popup_open = true;
+                            s.group_popup_settings = true;
+                            s.group_popup_members = false;
+                            cx.notify();
+                        });
+                    }),
+                ));
+
                 let st_poll = self.store.clone();
                 menu = menu.child(menu_row(
                     "cmenu-poll",
@@ -2374,6 +2439,27 @@ impl ChatPaneView {
                             s.poll_modal_open = true;
                             cx.notify();
                         });
+                    }),
+                ));
+            }
+
+            {
+                let st_tr = self.store.clone();
+                let rk = format!("zalo:{tid}");
+                menu = menu.child(menu_row(
+                    "cmenu-auto-translate",
+                    IconKind::Sparkles,
+                    t(lang, "Bật/tắt Tự động dịch phòng", "Toggle Auto-translate"),
+                    Box::new(move |cx| {
+                        st_tr.update(cx, |s, cx| {
+                            s.chat_menu = false;
+                            cx.notify();
+                        });
+                        crate::app::translate::toggle_auto_translate_room(
+                            st_tr.clone(),
+                            rk.clone(),
+                            cx,
+                        );
                     }),
                 ));
             }
@@ -2502,7 +2588,7 @@ fn render_empty_pane(
     lang: Lang,
     pal: Palette,
 ) -> AnyElement {
-    let logo = media_cache::dpzalo_logo();
+    let logo = media_cache::dpchat_logo();
     let logo_el: AnyElement = if let Some(img_arc) = logo {
         div()
             .size(px(64.0))

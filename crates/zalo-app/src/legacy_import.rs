@@ -1,7 +1,7 @@
-//! Tự động quét toàn ổ cứng và nhập dữ liệu từ thư mục Zalo cũ vào DPZalo:
-//! - Hỗ trợ cả thư mục DPZalo / DPZalo cũ (`zalo-lite.db`, `files\`, `thumbs\`)
+//! Tự động quét toàn ổ cứng và nhập dữ liệu từ thư mục Zalo cũ vào DPChat:
+//! - Hỗ trợ cả thư mục DPChat / DPChat cũ (`zalo-lite.db`, `files\`, `thumbs\`)
 //!   lẫn thư mục Zalo PC chính thức (`Zalo Received Files`, `ZaloPC`, `ZaloData`).
-//! - An toàn tuyệt đối: chỉ sao chép & gộp sang thư mục dữ liệu DPZalo hiện tại,
+//! - An toàn tuyệt đối: chỉ sao chép & gộp sang thư mục dữ liệu DPChat hiện tại,
 //!   không xoá hay chỉnh sửa dữ liệu gốc; có chống trùng lặp theo tên + kích thước.
 
 use std::collections::{HashSet, VecDeque};
@@ -15,8 +15,8 @@ use crate::db::{Db, LocalFileRow};
 /// Phân loại nguồn dữ liệu Zalo cũ phát hiện được.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LegacySourceKind {
-    /// Thư mục dữ liệu DPZalo hoặc DPZalo cũ (có `zalo-lite.db`, `files\`, `thumbs\`).
-    DpZaloData,
+    /// Thư mục dữ liệu DPChat hoặc DPChat cũ (có `zalo-lite.db`, `files\`, `thumbs\`).
+    DpChatData,
     /// Thư mục `Zalo Received Files` (hoặc thư mục chứa ảnh/video/tài liệu Zalo cũ).
     ZaloReceivedFiles,
     /// Thư mục dữ liệu ứng dụng Zalo PC chính thức (`ZaloPC` / `ZaloData`).
@@ -176,6 +176,7 @@ pub fn list_scannable_drives() -> Vec<PathBuf> {
         const DRIVE_REMOVABLE: u32 = 2;
         const DRIVE_FIXED: u32 = 3;
 
+        // SAFETY: `GetLogicalDrives` không nhận con trỏ và trả về bitmask 26 ổ đĩa logic của Windows.
         let mask = unsafe { GetLogicalDrives() };
         let mut drives = Vec::new();
         for i in 0..26u32 {
@@ -185,6 +186,7 @@ pub fn list_scannable_drives() -> Vec<PathBuf> {
             let letter = (b'A' + i as u8) as char;
             let root = format!("{letter}:\\");
             let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` là chuỗi UTF-16 kết thúc bằng NUL hợp lệ trong suốt lời gọi `GetDriveTypeW`.
             let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
             if dtype == DRIVE_FIXED || dtype == DRIVE_REMOVABLE {
                 drives.push(PathBuf::from(root));
@@ -202,18 +204,22 @@ pub fn list_scannable_drives() -> Vec<PathBuf> {
     }
 }
 
-/// Các thư mục mặc định phổ biến của Zalo PC và DPZalo/DPZalo cũ (ưu tiên quét trước).
+/// Các thư mục mặc định phổ biến của Zalo PC và DPChat/DPChat cũ (ưu tiên quét trước).
 fn well_known_legacy_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         let b = PathBuf::from(local);
         out.push(b.join("ZaloPC"));
+        out.push(b.join("dpchat"));
+        out.push(b.join("DPChat"));
         out.push(b.join("dpzalo"));
         out.push(b.join("DPZalo"));
     }
     if let Ok(roaming) = std::env::var("APPDATA") {
         let b = PathBuf::from(roaming);
         out.push(b.join("ZaloData"));
+        out.push(b.join("dpchat"));
+        out.push(b.join("DPChat"));
         out.push(b.join("dpzalo"));
         out.push(b.join("DPZalo"));
     }
@@ -231,16 +237,16 @@ fn detect_source_kind(dir: &Path) -> Option<LegacySourceKind> {
     if !dir.is_dir() {
         return None;
     }
-    // 1. Thư mục DPZalo / DPZalo cũ: có `zalo-lite.db` trực tiếp hoặc `accounts/<uid>/zalo-lite.db`.
+    // 1. Thư mục DPChat / DPChat cũ: có `zalo-lite.db` trực tiếp hoặc `accounts/<uid>/zalo-lite.db`.
     if dir.join("zalo-lite.db").is_file() {
-        return Some(LegacySourceKind::DpZaloData);
+        return Some(LegacySourceKind::DpChatData);
     }
     let accounts_dir = dir.join("accounts");
     if accounts_dir.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&accounts_dir) {
             for ent in rd.flatten() {
                 if ent.path().join("zalo-lite.db").is_file() {
-                    return Some(LegacySourceKind::DpZaloData);
+                    return Some(LegacySourceKind::DpChatData);
                 }
             }
         }
@@ -271,7 +277,7 @@ fn summarize_source(dir: &Path, kind: LegacySourceKind) -> Option<DiscoveredLega
     let mut media_count = 0usize;
     let mut total_bytes = 0u64;
 
-    if kind == LegacySourceKind::DpZaloData {
+    if kind == LegacySourceKind::DpChatData {
         let root_db = dir.join("zalo-lite.db");
         if root_db.is_file() {
             total_bytes += std::fs::metadata(&root_db).map(|m| m.len()).unwrap_or(0);
@@ -403,7 +409,7 @@ fn register_source(
 }
 
 /// Quét toàn bộ các ổ đĩa cứng trên máy để tìm tất cả nguồn dữ liệu Zalo cũ.
-/// - `exclude_dir`: thư mục dữ liệu DPZalo hiện tại (bỏ qua để không tự nhập chính mình).
+/// - `exclude_dir`: thư mục dữ liệu DPChat hiện tại (bỏ qua để không tự nhập chính mình).
 /// - `cancel`: cờ dừng quét bất cứ lúc nào.
 pub fn scan_all_drives<F>(
     exclude_dir: Option<&Path>,
@@ -418,7 +424,7 @@ where
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut dirs_scanned = 0usize;
 
-    // Pha 1: Kiểm tra tức thì các vị trí chuẩn của Zalo PC & DPZalo/DPZalo
+    // Pha 1: Kiểm tra tức thì các vị trí chuẩn của Zalo PC & DPChat/DPChat
     for p in well_known_legacy_paths() {
         if cancel.load(Ordering::Relaxed) {
             return found;
@@ -498,7 +504,7 @@ where
                     continue;
                 }
                 // Không bỏ qua thư mục `.` nói chung nếu là thư mục người dùng, nhưng bỏ qua `.cache`, `.vscode`, `.npm`...
-                if name.starts_with('.') && name != ".dpzalo" {
+                if name.starts_with('.') && name != ".dpchat" {
                     continue;
                 }
                 queue.push_back((ent.path(), depth + 1));
@@ -560,8 +566,8 @@ where
         }
 
         match src.kind {
-            LegacySourceKind::DpZaloData => {
-                // 1. Gộp toàn bộ `zalo-lite.db` tìm thấy trong nguồn DPZalo/DPZalo cũ
+            LegacySourceKind::DpChatData => {
+                // 1. Gộp toàn bộ `zalo-lite.db` tìm thấy trong nguồn DPChat/DPChat cũ
                 for db_path_str in &src.db_files {
                     if cancel.load(Ordering::Relaxed) {
                         break;
@@ -826,7 +832,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo_legacy_import_{tag}_{}_{stamp}",
+            "dpchat_legacy_import_{tag}_{}_{stamp}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&dir);
@@ -834,29 +840,29 @@ mod tests {
     }
 
     #[test]
-    fn detect_and_import_dpzalo_and_zalo_received_files_idempotently() {
+    fn detect_and_import_dpchat_and_zalo_received_files_idempotently() {
         let root = temp_test_dir("roundtrip");
-        let old_dpzalo = root.join("OldDPZalo");
+        let old_dpchat = root.join("OldDPChat");
         let old_received = root.join("Zalo Received Files");
-        let dst_data = root.join("CurrentDPZaloData");
+        let dst_data = root.join("CurrentDPChatData");
 
-        // 1. Tạo dữ liệu DPZalo cũ với 1 DB và 1 ảnh
-        let old_db = Db::open(&old_dpzalo).expect("open old db");
-        old_db.save_message("t100", "in", Some("u1"), "Xin chào từ bản cũ", 1700000001000);
-        old_db.save_message("t100", "out", Some("me"), "Đã nhận nhé", 1700000002000);
-        old_db.save_user_name("u1", "Nguyễn Văn A");
+        // 1. Tạo dữ liệu DPChat cũ với 1 DB và 1 ảnh
+        let old_db = Db::open(&old_dpchat).expect("open old db");
+        old_db.cache_message("t100", "in", "u1", "Xin chào từ bản cũ", 1700000001000, None, None, "webchat", "");
+        old_db.cache_message("t100", "out", "me", "Đã nhận nhé", 1700000002000, None, None, "webchat", "");
+        old_db.remember_user("u1", "Nguyễn Văn A");
         drop(old_db);
 
-        std::fs::create_dir_all(old_dpzalo.join("files")).unwrap();
-        std::fs::write(old_dpzalo.join("files").join("doc1.pdf"), b"PDF_DATA_123").unwrap();
+        std::fs::create_dir_all(old_dpchat.join("files")).unwrap();
+        std::fs::write(old_dpchat.join("files").join("doc1.pdf"), b"PDF_DATA_123").unwrap();
 
         // 2. Tạo dữ liệu Zalo Received Files cũ
         std::fs::create_dir_all(&old_received).unwrap();
         std::fs::write(old_received.join("photo_old.jpg"), b"JPEG_BYTES_456").unwrap();
 
         // Kiểm tra nhận diện loại nguồn
-        let src_dp = inspect_manual_folder(&old_dpzalo).expect("detect DPZaloData");
-        assert_eq!(src_dp.kind, LegacySourceKind::DpZaloData);
+        let src_dp = inspect_manual_folder(&old_dpchat).expect("detect DPChatData");
+        assert_eq!(src_dp.kind, LegacySourceKind::DpChatData);
         assert_eq!(src_dp.db_files.len(), 1);
         assert_eq!(src_dp.media_file_count, 1);
 
@@ -877,7 +883,7 @@ mod tests {
 
         // Đảm bảo tệp gốc KHÔNG bị xoá
         assert!(old_received.join("photo_old.jpg").is_file());
-        assert!(old_dpzalo.join("files").join("doc1.pdf").is_file());
+        assert!(old_dpchat.join("files").join("doc1.pdf").is_file());
 
         // 4. Nhập lần 2 phải chống trùng lặp hoàn toàn
         let r2 = import_legacy_sources(&sources, "", &dst_data, &cur_db, cancel, |_| {})

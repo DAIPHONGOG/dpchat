@@ -575,7 +575,7 @@ fn find_group_mention_byte_ranges(
                 }
             }
         }
-        for all_tok in ["Mọi người", "All", "all"] {
+        for all_tok in ["Tất cả", "tất cả", "Mọi người", "All", "all"] {
             if rest.len() >= all_tok.len()
                 && rest.is_char_boundary(all_tok.len())
                 && rest[..all_tok.len()].eq_ignore_ascii_case(all_tok)
@@ -611,8 +611,9 @@ fn compute_mention_candidates(
     let q_ascii = fold_vi_ascii(q);
     let include_all = ql.is_empty()
         || "all".starts_with(&ql)
+        || "tất cả".contains(&ql)
         || "mọi người".contains(&ql)
-        || (!q_ascii.is_empty() && "moi nguoi".contains(&q_ascii));
+        || (!q_ascii.is_empty() && ("tat ca".contains(&q_ascii) || "moi nguoi".contains(&q_ascii)));
 
     let mut list: Vec<api::GroupMember> = group_members
         .iter()
@@ -752,7 +753,7 @@ pub struct ComposerView {
     screenshot_menu_open: bool,
     screenshot_menu_gen: u64,
     screenshot_menu_closed_at: Option<Instant>,
-    /// `true`: ẩn cửa sổ DPZalo trước khi chụp; `false`: chụp bao gồm cửa sổ DPZalo.
+    /// `true`: ẩn cửa sổ DPChat trước khi chụp; `false`: chụp bao gồm cửa sổ DPChat.
     screenshot_hide_window: bool,
     screenshot_monitors: Vec<crate::system::screenshot::MonitorInfo>,
     suppress_change: bool,
@@ -2137,7 +2138,7 @@ impl ComposerView {
                         cx.notify();
                     }
                 }))
-                // Chuyển nhanh: Ẩn cửa sổ DPZalo hay chụp kèm cửa sổ DPZalo
+                // Chuyển nhanh: Ẩn cửa sổ DPChat hay chụp kèm cửa sổ DPChat
                 .child(
                     div()
                         .flex()
@@ -2148,14 +2149,14 @@ impl ComposerView {
                         .bg(pal.hover_subtle)
                         .child(mode_pill(
                             "ss-mode-hide",
-                            t(lang, "Ẩn DPZalo", "Hide DPZalo"),
+                            t(lang, "Ẩn DPChat", "Hide DPChat"),
                             hide_win,
                             true,
                             cx,
                         ))
                         .child(mode_pill(
                             "ss-mode-include",
-                            t(lang, "Kèm DPZalo", "Include DPZalo"),
+                            t(lang, "Kèm DPChat", "Include DPChat"),
                             !hide_win,
                             false,
                             cx,
@@ -2875,7 +2876,7 @@ impl ComposerView {
                     chat_actions::pick_image(store_img.clone(), cx);
                 }),
             ))
-            // 2b. Chụp ảnh màn hình (vùng chọn / từng màn hình · ẩn hoặc kèm cửa sổ DPZalo)
+            // 2b. Chụp ảnh màn hình (vùng chọn / từng màn hình · ẩn hoặc kèm cửa sổ DPChat)
             .child(self.render_screenshot_button(lang, pal, cx))
             // 3. Gửi tệp / thư mục (menu chọn)
             .child(self.render_attach_button(lang, pal, cx))
@@ -3144,6 +3145,89 @@ impl Render for ComposerView {
                 pal,
                 cx,
             ));
+        } else if let Some(slash_q) = crate::app::quick_replies::leading_slash_query(&draft) {
+            let qr_items = self.store.read(cx).quick_replies.clone();
+            let hits: Vec<crate::app::quick_replies::QuickReplyItem> =
+                crate::app::quick_replies::filter_quick_replies(&qr_items, slash_q)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+            if !hits.is_empty() {
+                let mut pop = div()
+                    .id("zalo-quick-reply-popup")
+                    .w_full()
+                    .mb(px(6.0))
+                    .p(px(6.0))
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border_strong)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.muted)
+                            .child("Tin nhắn nhanh (/phím_tắt) — nhấn để chèn"),
+                    );
+                for (qi, item) in hits.into_iter().enumerate() {
+                    let body = item.content.clone();
+                    let inp_set = self.draft_input.clone();
+                    pop = pop.child(
+                        div()
+                            .id(SharedString::from(format!("zalo-qr-sug-{qi}")))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .hover(move |s| s.bg(pal.surface2))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                cx.stop_propagation();
+                                let expanded = crate::app::quick_replies::expand_variables(&body);
+                                inp_set.update(cx, |i, cx| {
+                                    i.set_value(expanded, window, cx);
+                                    i.focus(window, cx);
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.5))
+                                    .rounded(px(5.0))
+                                    .bg(pal.accent_soft)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.accent_fg)
+                                    .child(format!("/{}", item.shortcut)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(item.title),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(item.content),
+                            ),
+                    );
+                }
+                root = root.child(pop);
+            }
         }
 
         // Gợi ý sticker dạng thẻ nổi overlay (hiện cả khi đang mở Emoji Picker để bổ sung ngay khi chọn emoji!).
@@ -3399,7 +3483,7 @@ impl Render for ComposerView {
             div()
                 .id("composer-like-btn")
                 .size(px(34.0))
-                .rounded_full()
+                .rounded(px(10.0))
                 .bg(pal.accent_soft)
                 .border_1()
                 .border_color(pal.accent_border)
@@ -3421,6 +3505,117 @@ impl Render for ComposerView {
                 .into_any_element()
         };
 
+        let (zalo_rec_active, zalo_rec_sending) = {
+            let s = self.store.read(cx);
+            (
+                s.voice_rec_target == Some(crate::system::voice_recorder::VoiceTarget::Zalo),
+                s.voice_rec_sending,
+            )
+        };
+        if zalo_rec_active {
+            let rec_snap = crate::system::voice_recorder::snapshot();
+            let st_rc = self.store.clone();
+            let st_rs = self.store.clone();
+            shell = shell.child(
+                div()
+                    .px(px(10.0))
+                    .pt(px(8.0))
+                    .child(crate::ui::common::render_voice_recorder_bar(
+                        "zalo",
+                        pal,
+                        pal.accent_rgb,
+                        &rec_snap,
+                        zalo_rec_sending,
+                        move |cx| crate::app::cancel_voice_recording(st_rc.clone(), cx),
+                        move |cx| chat_actions::finish_and_send_zalo_voice(st_rs.clone(), cx),
+                    )),
+            );
+        }
+
+        let st_mic_zalo = self.store.clone();
+        let mic_btn = div()
+            .id("composer-mic-btn")
+            .size(px(34.0))
+            .rounded(px(10.0))
+            .bg(if zalo_rec_active {
+                hexa(0xEF4444, 0.2)
+            } else {
+                gpui::transparent_black()
+            })
+            .hover(move |s| s.bg(pal.surface3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .tooltip(move |window, cx| {
+                Tooltip::new(if zalo_rec_active {
+                    "Đang ghi âm — bấm để dừng và gửi"
+                } else {
+                    "Ghi âm tin nhắn thoại Zalo"
+                })
+                .build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                if zalo_rec_active {
+                    chat_actions::finish_and_send_zalo_voice(st_mic_zalo.clone(), cx);
+                } else {
+                    crate::app::start_voice_recording_with_ticker(
+                        st_mic_zalo.clone(),
+                        crate::system::voice_recorder::VoiceTarget::Zalo,
+                        cx,
+                    );
+                }
+            })
+            .child(icon(
+                IconKind::Mic,
+                16.5,
+                if zalo_rec_active {
+                    hex(0xEF4444)
+                } else {
+                    pal.muted
+                },
+            ));
+
+        let st_sched_zalo = self.store.clone();
+        let draft_sched_zalo = draft.clone();
+        let sched_btn = div()
+            .id("zalo-composer-schedule-btn")
+            .size(px(34.0))
+            .rounded(px(10.0))
+            .hover(move |s| s.bg(pal.surface3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .cursor_pointer()
+            .tooltip(|window, cx| Tooltip::new("Hẹn giờ gửi tin nhắn Zalo").build(window, cx))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                let (tid_opt, tname) = {
+                    let s = st_sched_zalo.read(cx);
+                    let tid = s.active.clone();
+                    let nm = tid
+                        .as_ref()
+                        .and_then(|id| s.threads.iter().find(|c| &c.id == id))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Zalo".to_string());
+                    (tid, nm)
+                };
+                if let Some(tid) = tid_opt {
+                    crate::app::scheduler::open_schedule_modal(
+                        st_sched_zalo.clone(),
+                        "zalo",
+                        tid,
+                        tname,
+                        draft_sched_zalo.clone(),
+                        cx,
+                    );
+                }
+            })
+            .child(icon(IconKind::Clock, 16.0, pal.muted));
+
         shell = shell.child(
             div()
                 .flex()
@@ -3431,6 +3626,8 @@ impl Render for ComposerView {
                 .pt(px(5.0))
                 .pb(px(6.0))
                 .child(textarea_wrap)
+                .child(sched_btn)
+                .child(mic_btn)
                 .child(right_btn),
         );
 

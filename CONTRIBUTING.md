@@ -1,6 +1,6 @@
-# Đóng góp cho DPZalo (`dpzalo`)
+# Đóng góp cho DPChat (`dpchat`)
 
-Cảm ơn bạn đã quan tâm và muốn cải thiện DPZalo. Mọi báo lỗi, góp ý trải nghiệm và Pull Request giúp ứng dụng nhanh, gọn và ổn định hơn đều rất được hoan nghênh.
+Cảm ơn bạn đã quan tâm và muốn cải thiện DPChat. Mọi báo lỗi, góp ý trải nghiệm và Pull Request giúp ứng dụng nhanh, gọn và ổn định hơn đều rất được hoan nghênh.
 
 ## Quy trình nhanh trước khi gửi PR
 
@@ -11,7 +11,7 @@ Cảm ơn bạn đã quan tâm và muốn cải thiện DPZalo. Mọi báo lỗi
 cargo check
 cargo test
 cargo test -p zalo-app
-cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_future
+cargo clippy --bin dpchat -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
 3. Mô tả ngắn gọn vấn đề, cách sửa và kết quả đã kiểm thử trong phần mô tả PR (nếu sửa giao diện, hãy đính kèm ảnh chụp trước/sau).
@@ -25,7 +25,7 @@ cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_fu
 
 ## Quy chuẩn về Quyền riêng tư, Giới hạn nền tảng & Phạm vi không tiếp nhận
 
-DPZalo được xây dựng cho nhu cầu nhắn tin và làm việc hằng ngày của người dùng máy tính, chỉ tập trung tối ưu trải nghiệm và quản lý **dữ liệu hợp lệ của chính tài khoản đang đăng nhập**. Dự án tôn trọng tuyệt đối thiết lập quyền riêng tư của người dùng khác và các giới hạn an toàn từ phía nền tảng.
+DPChat được xây dựng cho nhu cầu nhắn tin và làm việc hằng ngày của người dùng máy tính, chỉ tập trung tối ưu trải nghiệm và quản lý **dữ liệu hợp lệ của chính tài khoản đang đăng nhập**. Dự án tôn trọng tuyệt đối thiết lập quyền riêng tư của người dùng khác và các giới hạn an toàn từ phía nền tảng.
 
 Các yêu cầu tính năng (Issue) hoặc Pull Request thuộc những nhóm sau sẽ **không được tiếp nhận** và sẽ bị đóng với nhãn `wontfix`:
 

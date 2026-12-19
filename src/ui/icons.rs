@@ -1,4 +1,4 @@
-//! Hệ thống biểu tượng vector sắc nét (`gpui::svg().data(...)`) dùng chung toàn DPZalo.
+//! Hệ thống biểu tượng vector sắc nét (`gpui::svg().data(...)`) dùng chung toàn DPChat.
 //!
 //! Bộ biểu tượng SVG 24×24 (`stroke-width="1.8"`, `stroke-linecap="round"`,
 //! `stroke-linejoin="round"`) được raster hoá trực tiếp trên GPU và tô màu theo `text_color(color)`.
@@ -180,7 +180,7 @@ pub fn svg_bytes(kind: IconKind) -> &'static [u8] {
         IconKind::Unmute => icon_svg!(
             r#"<polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>"#
         ),
-        // Concept C ("Soft Squircle Gem"): mũi tên giấy đặc sắc nét bo mềm độc quyền DPZalo
+        // Concept C ("Soft Squircle Gem"): mũi tên giấy đặc sắc nét bo mềm độc quyền DPChat
         IconKind::Send => r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M4.2 5.4C3.7 4.2 5.0 3.0 6.2 3.6L20.3 10.6C21.4 11.2 21.4 12.8 20.3 13.4L6.2 20.4C5.0 21.0 3.7 19.8 4.2 18.6L6.7 13.1L13.4 12.0L6.7 10.9L4.2 5.4Z"/></svg>"#.as_bytes(),
         IconKind::Smile => icon_svg!(
             r#"<circle cx="12" cy="12" r="9"/><path d="M8 14s1.5 2 4 2 4-2 4-2"/><line x1="9" y1="9" x2="9.01" y2="9"/><line x1="15" y1="9" x2="15.01" y2="9"/>"#
@@ -576,10 +576,10 @@ fn icon_from_path(path: &str) -> Option<IconKind> {
     })
 }
 
-/// Nguồn tài nguyên tĩnh cho toàn bộ icon SVG DPZalo — 0 cấp phát, 0 hash lại mỗi frame.
-pub struct DPZaloAssets;
+/// Nguồn tài nguyên tĩnh cho toàn bộ icon SVG DPChat — 0 cấp phát, 0 hash lại mỗi frame.
+pub struct DPChatAssets;
 
-impl AssetSource for DPZaloAssets {
+impl AssetSource for DPChatAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
         Ok(icon_from_path(path).map(|kind| Cow::Borrowed(svg_bytes(kind))))
     }

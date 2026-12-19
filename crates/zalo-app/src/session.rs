@@ -17,7 +17,7 @@ use zalo_core::qr::{self, HttpClient};
 use crate::core::AppCore;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "local.dpzalo.vault";
+const KEYRING_SERVICE: &str = "local.dpchat.vault";
 #[cfg(not(test))]
 const KEYRING_USER: &str = "session";
 const SESSION_FILE: &str = "session.json";
@@ -765,6 +765,13 @@ impl AppCore {
     /// Cấu trúc trả về: `{logged_in, uid}` / `{logged_in: false}` /
     /// `{logged_in:false, expired:true}`.
     pub async fn session_status(&self) -> Value {
+        self.session_status_with_live(true).await
+    }
+
+    /// Khôi phục phiên cục bộ (`session.json` + Keyring + mở SQLite riêng tài khoản).
+    /// Khi `start_live_now = false`, chưa khởi chạy WebSocket realtime để UI kịp hiển thị
+    /// tức thì 580+ hội thoại từ SQLite cục bộ trong khi lệnh handover NUC hoàn tất ở nền.
+    pub async fn session_status_with_live(&self, start_live_now: bool) -> Value {
         // 1) Fast path: RAM đã có phiên dùng được.
         {
             let ram_uid = {
@@ -782,7 +789,9 @@ impl AppCore {
                     .map(|c| !c.is_empty())
                     .unwrap_or(false);
                 if cookies_ok {
-                    crate::live::start(Arc::new(self.clone()));
+                    if start_live_now {
+                        crate::live::start(Arc::new(self.clone()));
+                    }
                     return json!({"logged_in": true, "uid": uid});
                 }
             }
@@ -863,19 +872,23 @@ impl AppCore {
         // từ SQLite trong < 50ms mà không bị treo chờ HTTP `validate_session()` tới 6 giây.
         // Kiểm tra tính hợp lệ phiên chạy ngầm; nếu server báo hết hạn (code 600) → `force_logout()`
         // tự phát `session-expired` đưa UI về QR.
+        if start_live_now {
+            self.start_live_after_restore(sess.uid.clone());
+        }
+        json!({"logged_in": true, "uid": sess.uid})
+    }
+
+    /// Khởi động WebSocket realtime, đồng bộ ngầm và kiểm tra hợp lệ phiên sau khi
+    /// đã khôi phục cục bộ (`session_status_with_live(false)`) và hoàn tất handover NUC.
+    pub fn start_live_after_restore(&self, uid: String) {
         let core_arc = Arc::new(self.clone());
         crate::live::start(Arc::clone(&core_arc));
-        crate::sync::spawn_silent_startup_sync(
-            Arc::clone(&core_arc),
-            sess.uid.clone(),
-            "startup",
-        );
+        crate::sync::spawn_silent_startup_sync(Arc::clone(&core_arc), uid, "startup");
         tokio::spawn(async move {
             if matches!(core_arc.validate_session().await, Some(false)) {
                 core_arc.force_logout();
             }
         });
-        json!({"logged_in": true, "uid": sess.uid})
     }
 
     /// Gọi API nhẹ để kiểm tra phiên. `None` = không kết luận được (lỗi mạng).
@@ -1063,7 +1076,7 @@ impl AppCore {
                     "group.log",
                     "ui.log",
                     "app.log.old",
-                    "dpzalo-packs.json",
+                    "dpchat-packs.json",
                 ] {
                     if is_isolated_account_dir {
                         let removed = std::fs::remove_file(acct_dir.join(name));

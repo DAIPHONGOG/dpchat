@@ -2227,6 +2227,119 @@ impl AppCore {
             .and_then(|r| r.ok())
     }
 
+    /// Gửi tin nhắn thoại `.m4a` lên Zalo: tải chunk lên `asyncfile/upload` lấy `fileUrl`,
+    /// gọi `/api/message/voice` (1-1) hoặc `/api/group/voice` (nhóm), và tự fallback sang gửi tệp `.m4a`
+    /// nếu máy chủ Zalo từ chối endpoint voice để không bao giờ mất bản ghi âm.
+    pub async fn send_voice_m4a(
+        &self,
+        thread_id: &str,
+        m4a_path: &str,
+        duration_ms: u64,
+    ) -> Result<Value, String> {
+        let p = std::path::PathBuf::from(m4a_path);
+        let p_plan = p.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_upload(&p_plan))
+            .await
+            .map_err(|e| format!("lập kế hoạch gửi tin nhắn thoại: {e}"))??;
+        let parts = self.session_parts()?;
+        let guard = self.session_guard_for_uid(parts.uid.clone());
+        let up = self.upload_chunks(thread_id, &p, &plan, &parts).await?;
+        let is_group = self.is_group(thread_id);
+        let base = if is_group { "/api/group" } else { "/api/message" };
+        let host = zalo_core::api::resolve_host(&self.service_map_value(), &["file"])
+            .unwrap_or_else(|| "https://tt-files-wpa.chat.zalo.me".to_string());
+        let file_id = up
+            .get("fileId")
+            .and_then(|x| match x {
+                Value::String(s) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let file_url = match up
+            .get("fileUrl")
+            .or_else(|| up.get("url"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(u) => u.to_string(),
+            None => {
+                if file_id.is_empty() {
+                    return Err("Máy chủ Zalo không trả fileId sau khi tải tin nhắn thoại".into());
+                }
+                self.wait_file_done(&file_id)
+                    .await
+                    .ok_or_else(|| "Hết thời gian chờ xác nhận tệp thoại từ máy chủ Zalo".to_string())?
+            }
+        };
+        let mut ctx = parts.ctx.clone();
+        ctx.api_type = zalo_core::context::PC_API_TYPE;
+        ctx.api_version = zalo_core::context::PC_API_VERSION;
+        let cli_id = now_ms();
+        let mut payload = json!({
+            "voiceUrl": file_url,
+            "clientId": cli_id,
+            "ttl": 0,
+            "imei": parts.imei,
+        });
+        if is_group {
+            payload["grid"] = json!(thread_id);
+            payload["visibility"] = json!(0);
+        } else {
+            payload["toid"] = json!(thread_id);
+        }
+        let voice_api = format!("{base}/voice");
+        if let Ok(resp) = zalo_core::api::pc_post(
+            &ctx,
+            &parts.secret,
+            &host,
+            &voice_api,
+            &payload,
+            Some(&parts.cookies),
+        )
+        .await
+        {
+            let ec = resp.get("error_code").and_then(|x| x.as_i64()).unwrap_or(-1);
+            if ec == 0 {
+                if self.check_session_guard(&guard) {
+                    let params_json = json!({
+                        "duration": duration_ms,
+                        "size": plan.size,
+                    })
+                    .to_string();
+                    self.cache_sent_media(
+                        thread_id,
+                        "chat.voice",
+                        &cli_id.to_string(),
+                        json!({
+                            "href": file_url,
+                            "title": "",
+                            "params": params_json,
+                        }),
+                        &resp,
+                    );
+                }
+                return Ok(resp);
+            }
+        }
+        // Fallback chắc chắn: gửi dưới dạng tệp .m4a qua asyncfile/msg nếu endpoint /voice bị từ chối
+        let mut file_plan = plan;
+        file_plan.kind = UploadKind::File;
+        self.send_uploaded_message(
+            thread_id,
+            &p,
+            &file_plan,
+            &up,
+            &parts,
+            &guard,
+            "",
+            None,
+            None,
+        )
+        .await
+    }
+
     /// Gửi tin thoại (A2). WAV PCM → Opus 16k mono qua `zalo-media`
     /// (đúng tham số thoại Zalo), phát `upload-progress`, rồi cùng TODO upload
     /// như `send_file` khi kết nối đường truyền tải tệp âm thanh.
@@ -2473,7 +2586,7 @@ pub(crate) fn normalize_image_for_upload(path: &Path, tmp_dir: &Path) -> PathBuf
         .file_stem()
         .and_then(|s| s.to_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("dpzalo-cloud");
+        .unwrap_or("dpchat-cloud");
     let has_alpha = img.color().has_alpha();
     if has_alpha {
         let out = tmp_dir.join(format!("{stem}-upload.png"));
@@ -3481,6 +3594,7 @@ fn disk_space_of(path: &Path) -> (u64, u64) {
     let Ok(cpath) = CString::new(probe.as_os_str().as_bytes()) else {
         return (0, 0);
     };
+    // SAFETY: `cpath` là chuỗi C kết thúc bằng NUL hợp lệ và `st` là struct POD khởi tạo bằng 0 hợp lệ cho `libc::statvfs`.
     unsafe {
         let mut st: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(cpath.as_ptr(), &mut st) == 0 {
@@ -3526,6 +3640,7 @@ fn disk_space_of(path: &Path) -> (u64, u64) {
     let mut avail: u64 = 0;
     let mut total: u64 = 0;
     let mut free: u64 = 0;
+    // SAFETY: `wide` kết thúc bằng NUL và ba con trỏ `u64` trỏ tới biến stack hợp lệ trong suốt lời gọi Win32.
     let ok = unsafe {
         GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free)
     };
@@ -3771,7 +3886,7 @@ mod tests {
     #[test]
     fn media_from_rows_with_ts_detects_synced_files_and_links() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-media-sync-test-{}",
+            "dpchat-media-sync-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -3796,8 +3911,8 @@ mod tests {
             ),
             (
                 "chat.recommended".to_string(),
-                "DPZalo Docs".to_string(),
-                r#"{"title":"DPZalo Docs","href":"https://example.com/docs","thumb":"https://example.com/icon.png"}"#.to_string(),
+                "DPChat Docs".to_string(),
+                r#"{"title":"DPChat Docs","href":"https://example.com/docs","thumb":"https://example.com/icon.png"}"#.to_string(),
                 1_700_000_002_000i64,
             ),
         ];
@@ -3810,7 +3925,7 @@ mod tests {
         let links = v["links"].as_array().unwrap();
         assert_eq!(links.len(), 1);
         assert_eq!(links[0]["host"], "example.com");
-        assert_eq!(links[0]["title"], "DPZalo Docs");
+        assert_eq!(links[0]["title"], "DPChat Docs");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4288,7 +4403,7 @@ mod tests {
     #[test]
     fn normalize_image_for_upload_converts_misnamed_image_to_uploadable_image_and_leaves_docs_alone() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-norm-img-{}",
+            "dpchat-norm-img-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()

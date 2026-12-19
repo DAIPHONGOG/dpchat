@@ -1,4 +1,4 @@
-//! CSDL SQLite cục bộ độc lập cho nền tảng LINE trong DPZalo:
+//! CSDL SQLite cục bộ độc lập cho nền tảng LINE trong DPChat:
 //! lưu tại `<data_dir>/platforms/line/line.db` (tách biệt 100% với `data/accounts/` của Zalo).
 
 use std::path::{Path, PathBuf};
@@ -25,6 +25,13 @@ pub struct LineContact {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LineStickerItem {
+    pub pkg_id: String,
+    pub stk_id: String,
+    pub stk_ver: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LineConversation {
     pub id: String,
     pub name: String,
@@ -43,6 +50,8 @@ pub struct LineConversation {
     pub announced_msg_id: String,
     #[serde(default)]
     pub announced_text: String,
+    #[serde(default)]
+    pub member_count: i64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +71,14 @@ pub struct LineMessage {
     pub reactions: String,
     #[serde(default)]
     pub unsent: bool,
+    #[serde(default)]
+    pub orig_text: String,
+    #[serde(default)]
+    pub orig_msg_type: String,
+    #[serde(default)]
+    pub orig_media_url: String,
+    #[serde(default)]
+    pub deleted_local: bool,
 }
 
 #[derive(Clone)]
@@ -80,6 +97,8 @@ impl LineDb {
         let _ = conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA cache_size = -2000;
+             PRAGMA journal_size_limit = 16777216;
              PRAGMA busy_timeout = 5000;",
         );
         conn.execute_batch(
@@ -129,6 +148,12 @@ impl LineDb {
                 mid TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
                 avatar TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS line_recent_stickers (
+                stk_id TEXT PRIMARY KEY,
+                pkg_id TEXT NOT NULL DEFAULT '1',
+                stk_ver TEXT NOT NULL DEFAULT '1',
+                last_ts INTEGER NOT NULL DEFAULT 0
             );",
         )
         .map_err(|e| format!("Lỗi khởi tạo schema line.db: {e}"))?;
@@ -139,9 +164,15 @@ impl LineDb {
             "ALTER TABLE line_conversations ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE line_conversations ADD COLUMN announced_msg_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_conversations ADD COLUMN announced_text TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_conversations ADD COLUMN member_count INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_conversations ADD COLUMN cleared_before_ts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE line_messages ADD COLUMN reply_to_id TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_messages ADD COLUMN reactions TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE line_messages ADD COLUMN unsent INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE line_messages ADD COLUMN orig_text TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_messages ADD COLUMN orig_msg_type TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_messages ADD COLUMN orig_media_url TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE line_messages ADD COLUMN deleted_local INTEGER NOT NULL DEFAULT 0",
         ] {
             let _ = conn.execute(sql, []);
         }
@@ -183,15 +214,20 @@ impl LineDb {
             return;
         };
         if let Ok(mut st) = tx.prepare(
-            "INSERT INTO line_conversations (id, name, avatar, is_group, last_text, last_ts, unread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO line_conversations (id, name, avatar, is_group, last_text, last_ts, unread, member_count)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(id) DO UPDATE SET
                  name = CASE WHEN trim(excluded.name) != '' THEN excluded.name ELSE line_conversations.name END,
                  avatar = CASE WHEN trim(excluded.avatar) != '' THEN excluded.avatar ELSE line_conversations.avatar END,
                  is_group = excluded.is_group,
-                 last_text = CASE WHEN excluded.last_ts >= line_conversations.last_ts AND trim(excluded.last_text) != '' THEN excluded.last_text ELSE line_conversations.last_text END,
+                 last_text = CASE
+                     WHEN line_conversations.cleared_before_ts > 0 AND excluded.last_ts <= line_conversations.cleared_before_ts THEN line_conversations.last_text
+                     WHEN excluded.last_ts >= line_conversations.last_ts AND trim(excluded.last_text) != '' THEN excluded.last_text
+                     ELSE line_conversations.last_text
+                 END,
                  last_ts = MAX(line_conversations.last_ts, excluded.last_ts),
-                 unread = excluded.unread",
+                 unread = excluded.unread,
+                 member_count = CASE WHEN excluded.member_count > 0 THEN excluded.member_count ELSE line_conversations.member_count END",
         ) {
             for c in items {
                 if c.id.trim().is_empty() {
@@ -205,10 +241,23 @@ impl LineDb {
                     c.last_text,
                     c.last_ts,
                     c.unread,
+                    c.member_count,
                 ]);
             }
         }
         let _ = tx.commit();
+    }
+
+    pub fn set_conversation_member_count(&self, chat_id: &str, count: i64) {
+        if count <= 0 {
+            return;
+        }
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET member_count = ?2 WHERE id = ?1",
+                params![chat_id, count],
+            );
+        }
     }
 
     pub fn list_conversations(&self) -> Vec<LineConversation> {
@@ -216,7 +265,7 @@ impl LineDb {
             return Vec::new();
         };
         let Ok(mut st) = g.prepare(
-            "SELECT id, name, avatar, is_group, last_text, last_ts, unread, pinned, muted, hidden, announced_msg_id, announced_text
+            "SELECT id, name, avatar, is_group, last_text, last_ts, unread, pinned, muted, hidden, announced_msg_id, announced_text, member_count
              FROM line_conversations WHERE hidden = 0 ORDER BY pinned DESC, last_ts DESC, name ASC",
         ) else {
             return Vec::new();
@@ -235,6 +284,7 @@ impl LineDb {
                 hidden: r.get::<_, i64>(9).unwrap_or(0) != 0,
                 announced_msg_id: r.get::<_, String>(10).unwrap_or_default(),
                 announced_text: r.get::<_, String>(11).unwrap_or_default(),
+                member_count: r.get::<_, i64>(12).unwrap_or(0),
             })
         })
         .map(|rows| rows.flatten().collect())
@@ -261,21 +311,301 @@ impl LineDb {
 
     pub fn clear_conversation_messages_local(&self, chat_id: &str) {
         if let Ok(g) = self.conn.lock() {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let max_msg_ts: i64 = g
+                .query_row(
+                    "SELECT COALESCE(MAX(ts), 0) FROM line_messages WHERE chat_id = ?1",
+                    params![chat_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let conv_last_ts: i64 = g
+                .query_row(
+                    "SELECT COALESCE(last_ts, 0) FROM line_conversations WHERE id = ?1",
+                    params![chat_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            let cut_ts = now_ms.max(max_msg_ts).max(conv_last_ts);
             let _ = g.execute(
                 "DELETE FROM line_messages WHERE chat_id = ?1",
                 params![chat_id],
             );
             let _ = g.execute(
-                "UPDATE line_conversations SET last_text = '', unread = 0 WHERE id = ?1",
-                params![chat_id],
+                "UPDATE line_conversations
+                 SET last_text = '',
+                     unread = 0,
+                     cleared_before_ts = MAX(cleared_before_ts, ?2)
+                 WHERE id = ?1",
+                params![chat_id, cut_ts],
             );
         }
     }
 
-    pub fn delete_message_local(&self, msg_id: &str) {
-        if let Ok(g) = self.conn.lock() {
-            let _ = g.execute("DELETE FROM line_messages WHERE id = ?1", params![msg_id]);
+    /// Cập nhật lại `last_text` của hội thoại theo tin nhắn hợp lệ gần nhất (`deleted_local = 0`).
+    fn refresh_conversation_preview_conn(g: &Connection, chat_id: &str) {
+        if chat_id.trim().is_empty() {
+            return;
         }
+        let latest: Option<(String, i64)> = g
+            .query_row(
+                "SELECT text, ts FROM line_messages
+                 WHERE chat_id = ?1 AND deleted_local = 0
+                 ORDER BY ts DESC LIMIT 1",
+                params![chat_id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .ok();
+        match latest {
+            Some((txt, ts)) => {
+                let _ = g.execute(
+                    "UPDATE line_conversations SET last_text = ?2, last_ts = MAX(last_ts, ?3) WHERE id = ?1",
+                    params![chat_id, txt, ts],
+                );
+            }
+            None => {
+                let _ = g.execute(
+                    "UPDATE line_conversations SET last_text = '' WHERE id = ?1",
+                    params![chat_id],
+                );
+            }
+        }
+    }
+
+    /// Xoá mềm tin nhắn ở phía cục bộ (chuyển vào Thùng rác LINE để có thể khôi phục)
+    /// và cập nhật ngay `last_text` của phòng chat nếu vừa xoá tin mới nhất.
+    pub fn delete_message_local(&self, msg_id: &str) -> Option<String> {
+        let Ok(g) = self.conn.lock() else {
+            return None;
+        };
+        let chat_id: Option<String> = g
+            .query_row(
+                "SELECT chat_id FROM line_messages WHERE id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let _ = g.execute(
+            "UPDATE line_messages SET deleted_local = 1 WHERE id = ?1 AND deleted_local = 0",
+            params![msg_id],
+        );
+        if let Some(ref cid) = chat_id {
+            Self::refresh_conversation_preview_conn(&g, cid);
+        }
+        chat_id
+    }
+
+    /// Khôi phục một tin nhắn từ Thùng rác cục bộ về lại khung chat.
+    pub fn restore_message_local(&self, msg_id: &str) -> Option<String> {
+        let Ok(g) = self.conn.lock() else {
+            return None;
+        };
+        let chat_id: Option<String> = g
+            .query_row(
+                "SELECT chat_id FROM line_messages WHERE id = ?1 AND deleted_local = 1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let _ = g.execute(
+            "UPDATE line_messages SET deleted_local = 0 WHERE id = ?1 AND deleted_local = 1",
+            params![msg_id],
+        );
+        if let Some(ref cid) = chat_id {
+            Self::refresh_conversation_preview_conn(&g, cid);
+        }
+        chat_id
+    }
+
+    /// Xoá vĩnh viễn một tin nhắn khỏi Thùng rác: xoá sạch nội dung và đặt tombstone `deleted_local = 2`
+    /// để lần đồng bộ sau từ máy chủ LINE không bao giờ hồi sinh lại tin nhắn này.
+    pub fn purge_message_local(&self, msg_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_messages
+                 SET deleted_local = 2,
+                     text = '',
+                     media_url = '',
+                     orig_text = '',
+                     orig_msg_type = '',
+                     orig_media_url = '',
+                     reactions = ''
+                 WHERE id = ?1",
+                params![msg_id],
+            );
+        }
+    }
+
+    /// Dọn sạch toàn bộ tin nhắn đang nằm trong Thùng rác cục bộ (chuyển sang tombstone `deleted_local = 2`).
+    pub fn clear_trash_local(&self) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_messages
+                 SET deleted_local = 2,
+                     text = '',
+                     media_url = '',
+                     orig_text = '',
+                     orig_msg_type = '',
+                     orig_media_url = '',
+                     reactions = ''
+                 WHERE deleted_local = 1",
+                [],
+            );
+        }
+    }
+
+    /// Danh sách tin nhắn LINE đã bị thu hồi (còn lưu nội dung gốc cục bộ nếu có).
+    pub fn list_recalled_messages(&self, limit: usize) -> Vec<LineMessage> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
+             FROM line_messages
+             WHERE unsent = 1 AND deleted_local = 0
+             ORDER BY ts DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map(params![limit as i64], row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Danh sách tin nhắn LINE đã bị thu hồi có `ts >= since_ts` (dùng cho Trạm NUC 24/7 đồng bộ về PC).
+    pub fn list_recalled_since(&self, since_ts: i64, limit: usize) -> Vec<LineMessage> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
+             FROM line_messages
+             WHERE unsent = 1 AND deleted_local = 0 AND ts >= ?1
+             ORDER BY ts DESC LIMIT ?2",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map(params![since_ts, limit as i64], row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Hợp nhất một tin nhắn đã bị thu hồi (kèm nội dung gốc `orig_text`/`orig_media_url`) kéo về từ Trạm NUC 24/7:
+    /// - Nếu tin chưa tồn tại trên PC -> chèn mới với `unsent = 1` để hiện ngay trong Tab Tin thu hồi.
+    /// - Nếu tin đã tồn tại trên PC (`deleted_local = 0`) -> điền bù `orig_text` / `orig_msg_type` / `orig_media_url` nếu còn thiếu.
+    /// - Tuyệt đối không khôi phục các tin người dùng đã xoá (`deleted_local IN (1, 2)`).
+    pub fn upsert_recalled_from_vault(&self, m: &LineMessage) -> bool {
+        if m.id.trim().is_empty() || m.chat_id.trim().is_empty() {
+            return false;
+        }
+        let Ok(g) = self.conn.lock() else {
+            return false;
+        };
+        let orig_text = if !m.orig_text.trim().is_empty() {
+            m.orig_text.as_str()
+        } else {
+            m.text.as_str()
+        };
+        let orig_type = if !m.orig_msg_type.trim().is_empty() {
+            m.orig_msg_type.as_str()
+        } else if !m.msg_type.trim().is_empty() {
+            m.msg_type.as_str()
+        } else {
+            "text"
+        };
+        let orig_media = if !m.orig_media_url.trim().is_empty() {
+            m.orig_media_url.as_str()
+        } else {
+            m.media_url.as_str()
+        };
+        g.execute(
+            "INSERT INTO line_messages (
+                 id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts,
+                 reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, 'text', '[Tin nhắn đã thu hồi]', '', ?6, ?7, '', 1, ?8, ?9, ?10, 0)
+             ON CONFLICT(id) DO UPDATE SET
+                 sender_name = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.sender_name WHEN trim(excluded.sender_name) != '' AND trim(line_messages.sender_name) = '' THEN excluded.sender_name ELSE line_messages.sender_name END,
+                 unsent = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.unsent ELSE 1 END,
+                 msg_type = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.msg_type ELSE 'text' END,
+                 text = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.text ELSE '[Tin nhắn đã thu hồi]' END,
+                 media_url = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.media_url ELSE '' END,
+                 orig_text = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.orig_text WHEN trim(line_messages.orig_text) = '' THEN excluded.orig_text ELSE line_messages.orig_text END,
+                 orig_msg_type = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.orig_msg_type WHEN trim(line_messages.orig_msg_type) = '' THEN excluded.orig_msg_type ELSE line_messages.orig_msg_type END,
+                 orig_media_url = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.orig_media_url WHEN trim(line_messages.orig_media_url) = '' THEN excluded.orig_media_url ELSE line_messages.orig_media_url END",
+            params![
+                m.id,
+                m.chat_id,
+                m.sender_id,
+                m.sender_name,
+                if m.mine { 1i64 } else { 0i64 },
+                m.ts,
+                m.reply_to_id,
+                orig_text,
+                orig_type,
+                orig_media,
+            ],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
+
+    /// Dọn bớt tin nhắn thường cũ hơn `cutoff_ts` trên NUC (giữ nguyên 100% tin đã thu hồi `unsent = 1`).
+    pub fn prune_non_recalled_before(&self, cutoff_ts: i64) -> usize {
+        if cutoff_ts <= 0 {
+            return 0;
+        }
+        let Ok(g) = self.conn.lock() else {
+            return 0;
+        };
+        g.execute(
+            "DELETE FROM line_messages WHERE unsent = 0 AND deleted_local = 0 AND ts > 0 AND ts < ?1",
+            params![cutoff_ts],
+        )
+        .unwrap_or(0)
+    }
+
+    /// Danh sách tin nhắn LINE trong Thùng rác cục bộ (đã xoá ở phía tôi).
+    pub fn list_trashed_messages(&self, limit: usize) -> Vec<LineMessage> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
+             FROM line_messages
+             WHERE deleted_local = 1
+             ORDER BY ts DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        st.query_map(params![limit as i64], row_to_message)
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    /// Trả về `(số_tin_thu_hồi, số_tin_thùng_rác)` trong `line.db`.
+    pub fn recalled_and_trash_counts(&self) -> (i64, i64) {
+        let Ok(g) = self.conn.lock() else {
+            return (0, 0);
+        };
+        let recalled = g
+            .query_row(
+                "SELECT COUNT(*) FROM line_messages WHERE unsent = 1 AND deleted_local = 0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        let trashed = g
+            .query_row(
+                "SELECT COUNT(*) FROM line_messages WHERE deleted_local = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0);
+        (recalled, trashed)
     }
 
     pub fn set_conversation_pinned(&self, chat_id: &str, pinned: bool) {
@@ -337,20 +667,33 @@ impl LineDb {
         let Ok(tx) = g.transaction() else {
             return 0;
         };
+        let mut cleared_cache: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
         let mut inserted = 0usize;
         if let Ok(mut st) = tx.prepare(
             "INSERT INTO line_messages (id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(id) DO UPDATE SET
-                 sender_name = CASE WHEN trim(excluded.sender_name) != '' THEN excluded.sender_name ELSE line_messages.sender_name END,
-                 text = CASE WHEN line_messages.unsent = 1 THEN line_messages.text WHEN trim(excluded.text) != '' THEN excluded.text ELSE line_messages.text END,
-                 media_url = CASE WHEN line_messages.unsent = 1 THEN '' WHEN trim(excluded.media_url) != '' THEN excluded.media_url ELSE line_messages.media_url END,
-                 reply_to_id = CASE WHEN trim(excluded.reply_to_id) != '' THEN excluded.reply_to_id ELSE line_messages.reply_to_id END,
-                 reactions = CASE WHEN trim(excluded.reactions) != '' THEN excluded.reactions ELSE line_messages.reactions END,
-                 unsent = MAX(line_messages.unsent, excluded.unsent)",
+                 sender_name = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.sender_name WHEN trim(excluded.sender_name) != '' THEN excluded.sender_name ELSE line_messages.sender_name END,
+                 text = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.text WHEN line_messages.unsent = 1 THEN line_messages.text WHEN trim(excluded.text) != '' THEN excluded.text ELSE line_messages.text END,
+                 media_url = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.media_url WHEN line_messages.unsent = 1 THEN '' WHEN trim(excluded.media_url) != '' THEN excluded.media_url ELSE line_messages.media_url END,
+                 reply_to_id = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.reply_to_id WHEN trim(excluded.reply_to_id) != '' THEN excluded.reply_to_id ELSE line_messages.reply_to_id END,
+                 reactions = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.reactions WHEN trim(excluded.reactions) != '' THEN excluded.reactions ELSE line_messages.reactions END,
+                 unsent = CASE WHEN line_messages.deleted_local != 0 THEN line_messages.unsent ELSE MAX(line_messages.unsent, excluded.unsent) END",
         ) {
             for m in items {
                 if m.id.trim().is_empty() || m.chat_id.trim().is_empty() {
+                    continue;
+                }
+                let cleared_before = *cleared_cache.entry(m.chat_id.clone()).or_insert_with(|| {
+                    tx.query_row(
+                        "SELECT COALESCE(cleared_before_ts, 0) FROM line_conversations WHERE id = ?1",
+                        params![&m.chat_id],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap_or(0)
+                });
+                if cleared_before > 0 && m.ts > 0 && m.ts <= cleared_before {
                     continue;
                 }
                 if st
@@ -384,10 +727,10 @@ impl LineDb {
             return Vec::new();
         };
         let Ok(mut st) = g.prepare(
-            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
+            "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
              FROM (
-                 SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
-                 FROM line_messages WHERE chat_id = ?1 ORDER BY ts DESC LIMIT ?2
+                 SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
+                 FROM line_messages WHERE chat_id = ?1 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2
              ) ORDER BY ts ASC",
         ) else {
             return Vec::new();
@@ -400,20 +743,154 @@ impl LineDb {
     pub fn oldest_message_for(&self, chat_id: &str) -> Option<(String, i64)> {
         let g = self.conn.lock().ok()?;
         g.query_row(
-            "SELECT id, ts FROM line_messages WHERE chat_id = ?1 AND ts > 0 ORDER BY ts ASC LIMIT 1",
+            "SELECT id, ts FROM line_messages WHERE chat_id = ?1 AND deleted_local = 0 AND ts > 0 ORDER BY ts ASC LIMIT 1",
             params![chat_id],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
         .ok()
     }
 
-    pub fn mark_message_unsent(&self, msg_id: &str) {
-        if let Ok(g) = self.conn.lock() {
-            let _ = g.execute(
-                "UPDATE line_messages SET unsent = 1, msg_type = 'text', text = '[Tin nhắn đã thu hồi]', media_url = '' WHERE id = ?1",
-                params![msg_id],
-            );
+    pub fn newest_ts_for(&self, chat_id: &str) -> i64 {
+        let Ok(g) = self.conn.lock() else {
+            return 0;
+        };
+        g.query_row(
+            "SELECT COALESCE(MAX(ts), 0) FROM line_messages WHERE chat_id = ?1 AND deleted_local = 0",
+            params![chat_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
+
+    pub fn message_count_for(&self, chat_id: &str) -> usize {
+        let Ok(g) = self.conn.lock() else {
+            return 0;
+        };
+        g.query_row(
+            "SELECT COUNT(*) FROM line_messages WHERE chat_id = ?1 AND deleted_local = 0",
+            params![chat_id],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        .max(0) as usize
+    }
+
+    /// Upsert danh sách tin nhắn và trả về ĐÚNG số lượng tin mới thực sự (chưa từng tồn tại trong DB).
+    pub fn upsert_messages_returning_new(&self, items: &[LineMessage]) -> usize {
+        if items.is_empty() {
+            return 0;
         }
+        let existing_ids: std::collections::HashSet<String> = {
+            let Ok(g) = self.conn.lock() else {
+                return 0;
+            };
+            let mut set = std::collections::HashSet::with_capacity(items.len());
+            if let Ok(mut st) = g.prepare("SELECT 1 FROM line_messages WHERE id = ?1 LIMIT 1") {
+                for m in items {
+                    let id = m.id.trim();
+                    if !id.is_empty() && st.exists(params![id]).unwrap_or(false) {
+                        set.insert(id.to_string());
+                    }
+                }
+            }
+            set
+        };
+        let _ = self.upsert_messages(items);
+        let mut new_cnt = 0usize;
+        let mut seen_new = std::collections::HashSet::new();
+        for m in items {
+            let id = m.id.trim();
+            if !id.is_empty() && !existing_ids.contains(id) && seen_new.insert(id.to_string()) {
+                new_cnt += 1;
+            }
+        }
+        new_cnt
+    }
+
+    /// Giải phóng bộ nhớ đệm SQLite & checkpoint WAL nhẹ nhàng khi app nhàn rỗi hoặc thu nhỏ khay.
+    pub fn shrink_memory(&self) {
+        if let Ok(g) = self.conn.try_lock() {
+            let _ = g.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
+        }
+    }
+
+    pub fn mark_message_unsent(&self, msg_id: &str) -> Option<String> {
+        let Ok(g) = self.conn.lock() else {
+            return None;
+        };
+        let chat_id: Option<String> = g
+            .query_row(
+                "SELECT chat_id FROM line_messages WHERE id = ?1",
+                params![msg_id],
+                |r| r.get(0),
+            )
+            .ok();
+        let _ = g.execute(
+            "UPDATE line_messages
+             SET orig_text = CASE WHEN trim(orig_text) = '' AND unsent = 0 THEN text ELSE orig_text END,
+                 orig_msg_type = CASE WHEN trim(orig_msg_type) = '' AND unsent = 0 THEN msg_type ELSE orig_msg_type END,
+                 orig_media_url = CASE WHEN trim(orig_media_url) = '' AND unsent = 0 THEN media_url ELSE orig_media_url END,
+                 unsent = 1,
+                 msg_type = 'text',
+                 text = '[Tin nhắn đã thu hồi]',
+                 media_url = ''
+             WHERE id = ?1 AND deleted_local = 0",
+            params![msg_id],
+        );
+        if let Some(ref cid) = chat_id {
+            Self::refresh_conversation_preview_conn(&g, cid);
+        }
+        chat_id
+    }
+
+    /// Đối chiếu cửa sổ tin nhắn mới nhất trả về từ máy chủ LINE (`getRecentMessagesV2`):
+    /// mọi tin nhắn hợp lệ (ID dạng số của LINE) có `ts > min_ts` từng lưu cục bộ
+    /// nhưng đã biến mất khỏi danh sách mới nhất từ máy chủ LINE (bao gồm CẢ tin nhắn mới nhất
+    /// vừa bị thu hồi lúc tắt app) sẽ được tự động đánh dấu thu hồi (`unsent = 1`, giữ nội dung gốc).
+    pub fn reconcile_unsent_in_window(&self, chat_id: &str, fetched: &[LineMessage]) -> Vec<String> {
+        if fetched.is_empty() {
+            return Vec::new();
+        }
+        let mut min_ts = i64::MAX;
+        let mut fetched_ids = std::collections::HashSet::with_capacity(fetched.len());
+        for m in fetched {
+            if m.ts > 0 {
+                min_ts = min_ts.min(m.ts);
+            }
+            if !m.id.is_empty() {
+                fetched_ids.insert(m.id.as_str());
+            }
+        }
+        if min_ts == i64::MAX {
+            return Vec::new();
+        }
+        let missing_ids: Vec<String> = {
+            let Ok(g) = self.conn.lock() else {
+                return Vec::new();
+            };
+            let Ok(mut st) = g.prepare(
+                "SELECT id FROM line_messages
+                 WHERE chat_id = ?1 AND deleted_local = 0 AND unsent = 0
+                   AND ts > ?2",
+            ) else {
+                return Vec::new();
+            };
+            st.query_map(params![chat_id, min_ts], |r| r.get::<_, String>(0))
+                .map(|rows| {
+                    rows.flatten()
+                        .filter(|id| {
+                            !id.is_empty()
+                                && id.chars().all(|c| c.is_ascii_digit())
+                                && !fetched_ids.contains(id.as_str())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        for mid in &missing_ids {
+            let _ = self.mark_message_unsent(mid);
+        }
+        missing_ids
     }
 
     pub fn append_message_reaction(&self, msg_id: &str, emoji: &str) {
@@ -458,9 +935,9 @@ impl LineDb {
         };
         if let Some(cid) = chat_id {
             let Ok(mut st) = g.prepare(
-                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
+                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
                  FROM line_messages
-                 WHERE chat_id = ?1 AND (text LIKE ?2 COLLATE NOCASE OR sender_name LIKE ?2 COLLATE NOCASE)
+                 WHERE chat_id = ?1 AND deleted_local = 0 AND (text LIKE ?2 COLLATE NOCASE OR sender_name LIKE ?2 COLLATE NOCASE)
                  ORDER BY ts DESC LIMIT ?3",
             ) else {
                 return Vec::new();
@@ -470,9 +947,9 @@ impl LineDb {
                 .unwrap_or_default()
         } else {
             let Ok(mut st) = g.prepare(
-                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent
+                "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local
                  FROM line_messages
-                 WHERE text LIKE ?1 COLLATE NOCASE OR sender_name LIKE ?1 COLLATE NOCASE
+                 WHERE deleted_local = 0 AND (text LIKE ?1 COLLATE NOCASE OR sender_name LIKE ?1 COLLATE NOCASE)
                  ORDER BY ts DESC LIMIT ?2",
             ) else {
                 return Vec::new();
@@ -488,10 +965,12 @@ impl LineDb {
             return Vec::new();
         };
         let sql = match kind {
-            "image" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type = 'image' AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
-            "video" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type = 'video' AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
-            "file" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('file','voice') AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
-            _ => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('image','video','file','voice') AND unsent = 0 ORDER BY ts DESC LIMIT ?2",
+            "image" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND msg_type = 'image' AND unsent = 0 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2",
+            "video" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND msg_type = 'video' AND unsent = 0 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2",
+            "media" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('image','video') AND unsent = 0 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2",
+            "file" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('file','voice') AND unsent = 0 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2",
+            "link" => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND unsent = 0 AND deleted_local = 0 AND (text LIKE '%http://%' COLLATE NOCASE OR text LIKE '%https://%' COLLATE NOCASE) ORDER BY ts DESC LIMIT ?2",
+            _ => "SELECT id, chat_id, sender_id, sender_name, mine, msg_type, text, media_url, ts, reply_to_id, reactions, unsent, orig_text, orig_msg_type, orig_media_url, deleted_local FROM line_messages WHERE chat_id = ?1 AND msg_type IN ('image','video','file','voice') AND unsent = 0 AND deleted_local = 0 ORDER BY ts DESC LIMIT ?2",
         };
         let Ok(mut st) = g.prepare(sql) else {
             return Vec::new();
@@ -699,6 +1178,91 @@ impl LineDb {
             priv_key,
         })
     }
+
+    pub fn rename_conversation(&self, chat_id: &str, new_name: &str) {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "UPDATE line_conversations SET name = ?2 WHERE id = ?1",
+                params![chat_id, clean],
+            );
+        }
+    }
+
+    pub fn remove_conversation(&self, chat_id: &str) {
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute("DELETE FROM line_conversations WHERE id = ?1", params![chat_id]);
+        }
+    }
+
+    pub fn record_recent_sticker(&self, pkg_id: &str, stk_id: &str, stk_ver: &str, ts: i64) {
+        let sid = stk_id.trim();
+        if sid.is_empty() {
+            return;
+        }
+        let pid = if pkg_id.trim().is_empty() { "1" } else { pkg_id.trim() };
+        let ver = if stk_ver.trim().is_empty() { "1" } else { stk_ver.trim() };
+        if let Ok(g) = self.conn.lock() {
+            let _ = g.execute(
+                "INSERT INTO line_recent_stickers (stk_id, pkg_id, stk_ver, last_ts)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(stk_id) DO UPDATE SET pkg_id = excluded.pkg_id, stk_ver = excluded.stk_ver, last_ts = excluded.last_ts",
+                params![sid, pid, ver, ts],
+            );
+        }
+    }
+
+    pub fn list_recent_stickers(&self, limit: usize) -> Vec<LineStickerItem> {
+        let Ok(g) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut st) = g.prepare(
+            "SELECT pkg_id, stk_id, stk_ver FROM line_recent_stickers ORDER BY last_ts DESC LIMIT ?1",
+        ) else {
+            return Vec::new();
+        };
+        let mut out: Vec<LineStickerItem> = st
+            .query_map(params![limit as i64], |r| {
+                Ok(LineStickerItem {
+                    pkg_id: r.get(0)?,
+                    stk_id: r.get(1)?,
+                    stk_ver: r.get(2)?,
+                })
+            })
+            .ok()
+            .map(|rows| rows.flatten().collect())
+            .unwrap_or_default();
+        // Bổ sung các sticker từng xuất hiện trong lịch sử chat nếu bảng recent còn ít
+        if out.len() < limit {
+            if let Ok(mut st2) = g.prepare(
+                "SELECT media_url, MAX(ts) AS mts FROM line_messages
+                 WHERE msg_type = 'sticker' AND media_url LIKE 'line-stk://%'
+                 GROUP BY media_url ORDER BY mts DESC LIMIT ?1",
+            ) {
+                if let Ok(rows) = st2.query_map(params![limit as i64], |r| r.get::<_, String>(0)) {
+                    for url in rows.flatten() {
+                        if let Some(sid) = url.strip_prefix("line-stk://") {
+                            let clean = sid.trim();
+                            if !clean.is_empty() && !out.iter().any(|x| x.stk_id == clean) {
+                                out.push(LineStickerItem {
+                                    pkg_id: "1".into(),
+                                    stk_id: clean.to_string(),
+                                    stk_ver: "1".into(),
+                                });
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<LineMessage> {
@@ -715,6 +1279,10 @@ fn row_to_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<LineMessage> {
         reply_to_id: r.get::<_, String>(9).unwrap_or_default(),
         reactions: r.get::<_, String>(10).unwrap_or_default(),
         unsent: r.get::<_, i64>(11).unwrap_or(0) != 0,
+        orig_text: r.get::<_, String>(12).unwrap_or_default(),
+        orig_msg_type: r.get::<_, String>(13).unwrap_or_default(),
+        orig_media_url: r.get::<_, String>(14).unwrap_or_default(),
+        deleted_local: r.get::<_, i64>(15).unwrap_or(0) != 0,
     })
 }
 

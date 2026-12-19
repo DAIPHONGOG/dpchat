@@ -1,5 +1,5 @@
 ---
-description: Core architecture, GPUI UI-thread isolation, RAM/media discipline, and cross-platform boundaries for dpzalo.
+description: Core architecture, GPUI UI-thread isolation, RAM/media discipline, and cross-platform boundaries for dpchat.
 ---
 
 # Architecture & Cross-Platform Rules

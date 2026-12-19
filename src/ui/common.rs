@@ -1,4 +1,4 @@
-//! Widget & hàm định dạng dùng chung cho toàn bộ giao diện GPUI của DPZalo:
+//! Widget & hàm định dạng dùng chung cho toàn bộ giao diện GPUI của DPChat:
 //! - Định dạng thời gian, kích thước tệp, thời lượng, chữ cái đầu avatar, màu avatar theo seed.
 //! - Phân tách `@mention` chuẩn UTF-16 & bộ phân tách URL + mã emoji Zalo.
 //! - Thành phần GPUI tái sử dụng: `render_avatar`, `render_async_img`, `render_sticker_img`,
@@ -410,7 +410,10 @@ pub fn split_mentions(
                     out.push(MentionSegment::Text(text[cursor..start_b].to_string()));
                 }
                 let slice = &text[start_b..end_b];
-                let is_all = uid == "-1" || slice.eq_ignore_ascii_case("@all");
+                let is_all = uid == "-1"
+                    || slice.eq_ignore_ascii_case("@all")
+                    || slice.eq_ignore_ascii_case("@tất cả")
+                    || slice.eq_ignore_ascii_case("@mọi người");
                 out.push(MentionSegment::Mention {
                     text: slice.to_string(),
                     uid,
@@ -931,9 +934,9 @@ pub fn render_avatar(
 ) -> AnyElement {
     let clean_url = url.trim();
     let usable_url = !clean_url.is_empty() && !clean_url.ends_with("/default");
-    // Dùng bucket `128px` cho avatar nhỏ (< 64px: Rail, Sidebar, Header, Bong bóng)
-    // và bucket `256px` cho avatar lớn (>= 64px: thẻ hồ sơ 84px @2x = 168px) để ảnh luôn sắc nét (#38).
-    let bucket = if size_px >= 64.0 { 256 } else { 128 };
+    // Dùng bucket `96px` cho avatar nhỏ (< 64px: Rail, Sidebar, Header, Bong bóng)
+    // và bucket `192px` cho avatar lớn (>= 64px: thẻ hồ sơ 84px @2x = 168px) — giữ sắc nét nhưng giảm ~45% RAM avatar.
+    let bucket = if size_px >= 64.0 { 192 } else { 96 };
     let loaded = if usable_url {
         request_avatar_image_for_store(store, clean_url, bucket, cx)
     } else {
@@ -1023,9 +1026,40 @@ pub fn render_group_avatar(
     pal: Palette,
     cx: &mut App,
 ) -> AnyElement {
+    let with_group_badge = |base: AnyElement| -> AnyElement {
+        let badge_sz = (size_px * 0.36).clamp(13.0, 18.0);
+        let icon_sz = (badge_sz * 0.60).clamp(8.0, 11.5);
+        div()
+            .relative()
+            .flex_shrink_0()
+            .size(px(size_px))
+            .child(base)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(-1.0))
+                    .right(px(-1.0))
+                    .size(px(badge_sz))
+                    .rounded_full()
+                    .bg(pal.accent)
+                    .border(px(1.5))
+                    .border_color(ring_color)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(crate::ui::icons::icon(
+                        crate::ui::icons::IconKind::Users,
+                        icon_sz,
+                        pal.accent_ink,
+                    )),
+            )
+            .into_any_element()
+    };
+
     let clean_src = src.trim();
     if !clean_src.is_empty() && !clean_src.ends_with("/default") {
-        return render_avatar(store, clean_src, name, size_px, false, pal, cx);
+        let base = render_avatar(store, clean_src, name, size_px, false, pal, cx);
+        return with_group_badge(base);
     }
 
     let avatars: Vec<&str> = member_avatars
@@ -1034,7 +1068,8 @@ pub fn render_group_avatar(
         .filter(|s| !s.is_empty() && !s.ends_with("/default"))
         .collect();
     if avatars.is_empty() {
-        return render_avatar(store, "", name, size_px, false, pal, cx);
+        let base = render_avatar(store, "", name, size_px, false, pal, cx);
+        return with_group_badge(base);
     }
 
     let cell_bg = if pal.is_dark {
@@ -2083,6 +2118,324 @@ pub fn clamp_popover_pos(x: f64, y: f64, pop_w: f64, pop_h: f64, vp: (f64, f64))
     (clamped_x as f32, clamped_y as f32)
 }
 
+/// Thanh ghi âm giọng nói dùng chung cho cả 3 nền tảng (Zalo · LINE · Telegram):
+/// hiển thị chấm đỏ đang ghi, đồng hồ `00:XX`, 20 cột sóng âm trực quan theo biên độ micro,
+/// nút Huỷ và nút Gửi ghi âm.
+pub fn render_voice_recorder_bar(
+    id_prefix: &'static str,
+    pal: Palette,
+    accent_rgb: u32,
+    snap: &crate::system::voice_recorder::RecordingSnapshot,
+    sending: bool,
+    on_cancel: impl Fn(&mut App) + 'static,
+    on_send: impl Fn(&mut App) + 'static,
+) -> AnyElement {
+    let timer_str = crate::system::voice_recorder::format_rec_timer(snap.elapsed_ms);
+    let mut wave = div()
+        .flex_1()
+        .min_w_0()
+        .h(px(26.0))
+        .flex()
+        .items_center()
+        .gap(px(3.0))
+        .overflow_hidden();
+    for i in 0..22usize {
+        let lvl = snap
+            .bars
+            .get(snap.bars.len().saturating_sub(22) + i)
+            .copied()
+            .unwrap_or(4);
+        let h_px = (4.0 + (lvl as f32 / 31.0) * 18.0).clamp(4.0, 22.0);
+        wave = wave.child(
+            div()
+                .w(px(3.0))
+                .h(px(h_px))
+                .rounded_full()
+                .bg(hexa(0xEF4444, 0.85)),
+        );
+    }
+    div()
+        .w_full()
+        .px(px(12.0))
+        .py(px(8.0))
+        .rounded(px(10.0))
+        .bg(hexa(0xEF4444, if pal.is_dark { 0.16 } else { 0.09 }))
+        .border_1()
+        .border_color(hexa(0xEF4444, 0.35))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(
+            div()
+                .size(px(10.0))
+                .rounded_full()
+                .bg(hex(0xEF4444))
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .font_weight(FontWeight::BOLD)
+                .text_color(hex(0xEF4444))
+                .flex_shrink_0()
+                .child(if sending {
+                    "Đang nén…".to_string()
+                } else {
+                    format!("Đang ghi {timer_str}")
+                }),
+        )
+        .child(wave)
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-rec-cancel")))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(pal.surface2)
+                .hover(move |s| s.bg(pal.surface3))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(pal.text)
+                .cursor_pointer()
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    on_cancel(cx);
+                })
+                .child("Huỷ"),
+        )
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-rec-send")))
+                .px(px(12.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(hex(accent_rgb))
+                .hover(|s| s.opacity(0.9))
+                .text_size(px(12.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_ink)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.0))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    if !sending {
+                        on_send(cx);
+                    }
+                })
+                .child(icon(IconKind::Send, 13.0, pal.accent_ink))
+                .child(if sending { "Đang gửi…" } else { "Gửi thoại" }),
+        )
+        .into_any_element()
+}
+
+/// Chuẩn hoá tiêu đề/tên hiển thị thành đúng 1 dòng gọn
+/// (loại bỏ `\r`/`\n`/`\t` và gộp khoảng trắng thừa để tránh nhảy xuống dòng ngoài ý muốn).
+pub fn single_line_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') || ch.is_whitespace() {
+            if !out.is_empty() && !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Thanh xem trước ảnh / video / tệp chờ gửi dùng chung cho LINE và Telegram:
+/// - Ảnh hiện thumbnail bo góc `54×54`, video hiện icon Video + nhãn `VIDEO`, tệp hiện icon File.
+/// - Có nút `×` tròn đỏ xoá từng mục và nút `Xoá tất cả`, hỗ trợ bấm Enter hoặc Gửi kèm chú thích.
+#[allow(clippy::too_many_arguments)]
+pub fn render_pending_attachments_strip(
+    prefix: &'static str,
+    store: &Entity<AppStore>,
+    items: &[crate::app::types::PendingAttachment],
+    pal: Palette,
+    on_remove: impl Fn(String, &mut App) + Clone + 'static,
+    on_clear: impl Fn(&mut App) + 'static,
+    cx: &mut App,
+) -> AnyElement {
+    let count_lbl = format!("{} tệp đính kèm · nhấn Enter hoặc Gửi", items.len());
+    let mut list = div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.0));
+
+    for (idx, item) in items.iter().enumerate() {
+        let rm_path = item.path.clone();
+        let on_rm = on_remove.clone();
+        let is_vid = crate::app::is_video_file_path(&item.path);
+        let size_lbl = std::fs::metadata(&item.path)
+            .map(|m| fmt_size(i64::try_from(m.len()).unwrap_or(i64::MAX)))
+            .unwrap_or_default();
+
+        let tile_inner: AnyElement = if item.is_image && !item.preview_url.is_empty() {
+            render_async_img(
+                store,
+                &item.preview_url,
+                128,
+                0,
+                54.0,
+                54.0,
+                8.0,
+                pal,
+                cx,
+            )
+        } else {
+            let kind = if is_vid {
+                crate::ui::icons::IconKind::Video
+            } else {
+                crate::ui::icons::IconKind::File
+            };
+            div()
+                .w(px(148.0))
+                .h(px(54.0))
+                .px(px(8.0))
+                .rounded(px(8.0))
+                .bg(pal.surface2)
+                .border_1()
+                .border_color(pal.border)
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    div()
+                        .size(px(30.0))
+                        .rounded_full()
+                        .bg(pal.accent_soft)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(crate::ui::icons::icon(kind, 15.0, pal.accent_fg)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(item.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(pal.muted)
+                                .truncate()
+                                .child(if is_vid {
+                                    if size_lbl.is_empty() {
+                                        "Video".to_string()
+                                    } else {
+                                        format!("Video · {size_lbl}")
+                                    }
+                                } else if size_lbl.is_empty() {
+                                    "Tệp đính kèm".to_string()
+                                } else {
+                                    size_lbl
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        list = list.child(
+            div()
+                .id(SharedString::from(format!("{prefix}-pa-{idx}")))
+                .relative()
+                .flex_shrink_0()
+                .child(tile_inner)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-pa-rm-{idx}")))
+                        .absolute()
+                        .top(px(-5.0))
+                        .right(px(-5.0))
+                        .size(px(18.0))
+                        .rounded_full()
+                        .bg(pal.danger)
+                        .text_color(hex(0xffffff))
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_rm(rm_path.clone(), cx);
+                        })
+                        .child("×"),
+                ),
+        );
+    }
+
+    div()
+        .w_full()
+        .px(px(10.0))
+        .py(px(7.0))
+        .border_b_1()
+        .border_color(pal.border)
+        .bg(pal.panel2)
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.muted)
+                        .child(count_lbl),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("{prefix}-pa-clear")))
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded_full()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.danger)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hexa(0xf05d67, 0.14)))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            on_clear(cx);
+                        })
+                        .child("Xoá tất cả"),
+                ),
+        )
+        .child(list)
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2144,5 +2497,15 @@ mod tests {
     #[test]
     fn avatar_bg_is_deterministic() {
         assert_eq!(avatar_bg("Nguyễn Văn A"), avatar_bg("Nguyễn Văn A"));
+    }
+
+    #[test]
+    fn single_line_text_collapses_newlines_and_spaces() {
+        assert_eq!(
+            single_line_text("  Nhóm Dự Án\r\n   DPChat\t2026  "),
+            "Nhóm Dự Án DPChat 2026"
+        );
+        assert_eq!(single_line_text("\n\t  \r\n"), "");
+        assert_eq!(single_line_text("Khu Phối 🔴🔴🔴 (16)"), "Khu Phối 🔴🔴🔴 (16)");
     }
 }

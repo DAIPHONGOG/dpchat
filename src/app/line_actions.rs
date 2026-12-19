@@ -1,14 +1,17 @@
 //! Điều phối toàn bộ tác vụ nền tảng LINE cá nhân kết nối TRỰC TIẾP (Pure Rust Direct):
 //! - Đăng nhập QR trực tiếp tới `https://legy.line-apps.com` từ bất cứ đâu (không cần NUC).
-//! - Hiển thị mã xác nhận 6 số E2EE trên DPZalo, lưu phiên cục bộ tại `<data_dir>/platforms/line/`.
+//! - Hiển thị mã xác nhận 6 số E2EE trên DPChat, lưu phiên cục bộ tại `<data_dir>/platforms/line/`.
 //! - Đồng bộ hội thoại, tin nhắn, gửi chữ và long-poll realtime đẩy thông báo Windows `[LINE]`.
 
+use std::collections::HashSet;
 use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{App, AsyncApp, Entity};
+use tokio::sync::Semaphore;
 
 use crate::app::spawn_bg;
 use crate::app::store::{AppStore, LineMediaMenuTarget, LineNotifItem, PlatformKind};
@@ -18,6 +21,16 @@ use crate::system;
 static LINE_CORE: OnceLock<RwLock<line_app::LineCore>> = OnceLock::new();
 static LINE_POLLER_RUNNING: AtomicBool = AtomicBool::new(false);
 static LINE_QR_GEN: AtomicU64 = AtomicU64::new(0);
+static LINE_STK_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static LINE_STK_SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn line_stk_inflight() -> &'static Mutex<HashSet<String>> {
+    LINE_STK_INFLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn line_stk_sem() -> Arc<Semaphore> {
+    LINE_STK_SEM.get_or_init(|| Arc::new(Semaphore::new(4))).clone()
+}
 
 fn log_qr_step(msg: &str) {
     let dir = line_core().line_dir.clone();
@@ -38,9 +51,9 @@ fn log_qr_step(msg: &str) {
 fn line_core_lock() -> &'static RwLock<line_app::LineCore> {
     LINE_CORE.get_or_init(|| {
         let base = zalo_app::default_data_dir()
-            .unwrap_or_else(|_| std::env::temp_dir().join("dpzalo"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("dpchat"));
         let core = line_app::LineCore::open(&base).unwrap_or_else(|_| {
-            line_app::LineCore::open(&std::env::temp_dir().join("dpzalo-line-fallback"))
+            line_app::LineCore::open(&std::env::temp_dir().join("dpchat-line-fallback"))
                 .expect("open fallback LineCore")
         });
         RwLock::new(core)
@@ -60,30 +73,151 @@ fn swap_line_core(new_core: line_app::LineCore) {
     }
 }
 
-/// Chuyển qua lại giữa nền tảng Zalo và LINE trên thanh Rail bên trái.
-pub fn switch_platform(store: Entity<AppStore>, platform: PlatformKind, cx: &mut App) {
-    let should_init_line = store.update(cx, |s, cx| {
-        if s.active_platform == platform {
-            return false;
+/// Khôi phục phiên LINE ở tác vụ nền (dùng chung cho `boot_session` lúc mở phần mềm).
+/// Đặt trần 6 giây cho bước xác thực mạng: nếu mạng LINE chậm, vẫn trả ngay phiên cục bộ đã lưu rồi đồng bộ ngầm sau.
+pub async fn restore_line_session_bg() -> Option<line_app::LineSession> {
+    let core = line_core();
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        core.restore_and_verify_session(),
+    )
+    .await
+    {
+        Ok(sess) => sess,
+        Err(_) => core.current_session(),
+    }
+}
+
+/// Áp dụng phiên LINE đã xác thực thành công vào `AppStore` và bắt đầu đồng bộ hội thoại + realtime.
+pub fn apply_restored_line_session(
+    store: Entity<AppStore>,
+    s_line: line_app::LineSession,
+    activate_if_no_zalo: bool,
+    cx: &mut App,
+) {
+    let prof = s_line.profile.clone();
+    let core = line_core();
+    let has_e2ee = core.has_e2ee_keys();
+    let accounts = core.list_accounts();
+    let convs = core.db.list_conversations();
+    let unread = core.db.total_unread();
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let contacts = core.list_contacts();
+    store.update(cx, |s, cx| {
+        let was_any = s.logged_in || s.line_logged_in;
+        s.line_bridge_online = true;
+        s.line_logged_in = true;
+        s.line_has_e2ee_keys = has_e2ee;
+        s.line_accounts = accounts;
+        s.line_profile = Some(prof.clone());
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        if s.line_conversations.is_empty() {
+            s.line_conversations = convs;
+            s.line_unread_total = unread;
         }
-        s.active_platform = platform;
-        if platform == PlatformKind::Line {
-            let core = line_core();
-            s.line_has_e2ee_keys = core.has_e2ee_keys();
-            s.line_accounts = core.list_accounts();
-            if s.line_conversations.is_empty() {
-                s.line_conversations = core.db.list_conversations();
-                s.line_unread_total = core.db.total_unread();
-            }
-            if s.line_contacts.is_empty() {
-                s.line_contacts = core.list_contacts();
-            }
+        if s.line_contacts.is_empty() {
+            s.line_contacts = contacts;
+        }
+        s.line_status_msg = format!("Đã kết nối trực tiếp LINE ({})", prof.name);
+        if activate_if_no_zalo && !s.logged_in {
+            s.active_platform = PlatformKind::Line;
+        }
+        if !was_any {
+            cx.emit(crate::app::AppEvent::LoggedInChanged(true));
         }
         cx.notify();
-        platform == PlatformKind::Line
     });
+    let auto_sync_on = crate::app::startup_sync::is_enabled(&store.read(cx).shell_settings);
+    if auto_sync_on {
+        crate::app::startup_sync::trigger_platform_silent_sync(
+            store.clone(),
+            crate::app::startup_sync::SyncPlatform::Line,
+            "line_restore",
+            cx,
+        );
+    } else {
+        line_sync_conversations(store.clone(), cx);
+    }
+    ensure_line_ops_poller(store, cx);
+}
+
+/// Huỷ phiên quét mã QR LINE đang chờ.
+pub fn line_cancel_qr(store: Entity<AppStore>, cx: &mut App) {
+    LINE_QR_GEN.fetch_add(1, Ordering::AcqRel);
+    store.update(cx, |s, cx| {
+        s.line_qr_busy = false;
+        s.line_qr_png_b64 = None;
+        s.line_qr_pin.clear();
+        s.line_qr_session = None;
+        s.line_status_msg =
+            "Đã huỷ phiên quét QR LINE. Bấm \"Tạo mã QR\" để bắt đầu lại.".to_string();
+        cx.notify();
+    });
+}
+
+/// Chuyển qua lại giữa nền tảng Zalo và LINE trên thanh Rail bên trái (hoặc trên màn hình đăng nhập).
+pub fn switch_platform(store: Entity<AppStore>, platform: PlatformKind, cx: &mut App) {
+    let (should_init_line, should_start_zalo_qr, should_start_line_qr, should_init_tg) =
+        store.update(cx, |s, cx| {
+            if s.active_platform == platform {
+                return (false, false, false, false);
+            }
+            s.active_platform = platform;
+            s.trim_inactive_platform_state();
+            let mut init_line = false;
+            let mut start_zalo_qr = false;
+            let mut start_line_qr = false;
+            let mut init_tg = false;
+            if platform == PlatformKind::Line {
+                let core = line_core();
+                s.line_has_e2ee_keys = core.has_e2ee_keys();
+                s.line_accounts = core.list_accounts();
+                let (rc, tc) = core.recalled_and_trash_counts();
+                s.line_recalled_count = rc;
+                s.line_trash_count = tc;
+                if s.line_conversations.is_empty() {
+                    s.line_conversations = core.db.list_conversations();
+                    s.line_unread_total = core.db.total_unread();
+                }
+                if s.line_contacts.is_empty() {
+                    s.line_contacts = core.list_contacts();
+                }
+                if !s.line_logged_in {
+                    if !s.logged_in {
+                        start_line_qr = s.line_qr_png_b64.is_none() && !s.line_qr_busy;
+                    } else {
+                        init_line = true;
+                    }
+                }
+            } else if platform == PlatformKind::Telegram {
+                let tcore = crate::app::telegram_actions::tg_core();
+                let api_cfg = tcore.api_config();
+                s.tg_api_configured = api_cfg.is_some();
+                s.tg_api_id = api_cfg.as_ref().map(|c| c.api_id).unwrap_or(0);
+                if s.tg_dialogs.is_empty() {
+                    s.tg_folders = tcore.db.list_folders();
+                    s.tg_dialogs = tcore.db.list_dialogs();
+                    s.tg_unread_total = tcore.db.total_unread();
+                    s.tg_deleted_count = tcore.db.deleted_count();
+                }
+                if !s.tg_logged_in {
+                    init_tg = true;
+                }
+            } else if !s.logged_in && s.qr_image.is_none() && !s.qr_busy {
+                start_zalo_qr = true;
+            }
+            cx.notify();
+            (init_line, start_zalo_qr, start_line_qr, init_tg)
+        });
     if should_init_line {
         line_restore_session_and_sync(store, cx);
+    } else if should_start_line_qr {
+        line_start_qr(store, cx);
+    } else if should_init_tg {
+        crate::app::telegram_actions::restore_session_and_sync(store, cx);
+    } else if should_start_zalo_qr {
+        crate::app::events::start_qr(store, cx);
     }
 }
 
@@ -96,20 +230,8 @@ pub fn line_restore_session_and_sync(store: Entity<AppStore>, cx: &mut App) {
             .flatten();
         match sess {
             Some(s_line) => {
-                let prof = s_line.profile.clone();
-                let has_e2ee = line_core().has_e2ee_keys();
                 let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.line_bridge_online = true;
-                        s.line_logged_in = true;
-                        s.line_has_e2ee_keys = has_e2ee;
-                        s.line_accounts = line_core().list_accounts();
-                        s.line_profile = Some(prof.clone());
-                        s.line_status_msg = format!("Đã kết nối trực tiếp LINE ({})", prof.name);
-                        cx.notify();
-                    });
-                    line_sync_conversations(store.clone(), cx);
-                    ensure_line_ops_poller(store.clone(), cx);
+                    apply_restored_line_session(store.clone(), s_line, true, cx);
                 });
             }
             None => {
@@ -347,19 +469,30 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                 log_qr_step(&format!("gen={gen} finish_qr_login OK has_e2ee={has_e2ee}"));
                 let prof = sess.profile.clone();
                 let _ = cx.update(|cx| {
+                    let accounts = line_core().list_accounts();
+                    let (rc, tc) = line_core().recalled_and_trash_counts();
                     store.update(cx, |s, cx| {
+                        let was_any = s.logged_in || s.line_logged_in;
                         s.line_logged_in = true;
                         s.line_bridge_online = true;
                         s.line_has_e2ee_keys = has_e2ee;
+                        s.line_accounts = accounts;
+                        s.line_recalled_count = rc;
+                        s.line_trash_count = tc;
                         s.line_profile = Some(prof);
+                        s.line_qr_busy = false;
                         s.line_qr_session = None;
                         s.line_qr_png_b64 = None;
                         s.line_qr_pin.clear();
+                        s.active_platform = PlatformKind::Line;
                         s.line_status_msg = if has_e2ee {
                             "Đã đăng nhập LINE & đồng bộ khoá E2EE thành công!".to_string()
                         } else {
                             "Đã đăng nhập LINE thành công!".to_string()
                         };
+                        if !was_any {
+                            cx.emit(crate::app::AppEvent::LoggedInChanged(true));
+                        }
                         s.show_toast(
                             if has_e2ee {
                                 "Đã đăng nhập LINE & đồng bộ khoá E2EE thành công!"
@@ -371,7 +504,18 @@ pub fn line_start_qr(store: Entity<AppStore>, cx: &mut App) {
                         );
                         cx.notify();
                     });
-                    line_sync_conversations(store.clone(), cx);
+                    let auto_sync_on =
+                        crate::app::startup_sync::is_enabled(&store.read(cx).shell_settings);
+                    if auto_sync_on {
+                        crate::app::startup_sync::trigger_platform_silent_sync(
+                            store.clone(),
+                            crate::app::startup_sync::SyncPlatform::Line,
+                            "line_qr_login",
+                            cx,
+                        );
+                    } else {
+                        line_sync_conversations(store.clone(), cx);
+                    }
                     ensure_line_ops_poller(store.clone(), cx);
                 });
             }
@@ -411,6 +555,7 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
         match res {
             Ok(Ok(list)) => {
                 let unread = line_core().db.total_unread();
+                let (recalled_cnt, trash_cnt) = line_core().recalled_and_trash_counts();
                 let count = list.len();
                 let avatars: Vec<(String, String)> = list
                     .iter()
@@ -421,6 +566,8 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
                     store.update(cx, |s, cx| {
                         s.line_conversations = list;
                         s.line_unread_total = unread;
+                        s.line_recalled_count = recalled_cnt;
+                        s.line_trash_count = trash_cnt;
                         s.line_status_msg = format!("Đã đồng bộ {count} hội thoại LINE");
                         cx.notify();
                     });
@@ -444,12 +591,21 @@ pub fn line_sync_conversations(store: Entity<AppStore>, cx: &mut App) {
 /// Chọn 1 hội thoại LINE: hiện ngay tin nhắn cục bộ trong `line.db`, đồng bộ trực tiếp từ LINE
 /// và tự động tải/giải mã nền hình ảnh, thumbnail video & sticker để hiển thị trực tiếp trong khung chat.
 pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) {
-    let cached = line_core().db.messages_for(&chat_id, 60);
+    let cached = line_core().db.messages_for(&chat_id, 200);
     line_core().db.mark_conversation_read(&chat_id);
     let unread = line_core().db.total_unread();
     let cached_for_media = cached.clone();
-    store.update(cx, |s, cx| {
+    let (recalled_cnt, trash_cnt) = line_core().recalled_and_trash_counts();
+    let is_group_chat = chat_id.starts_with('c') || chat_id.starts_with('r');
+    let need_members = store.update(cx, |s, cx| {
+        let unread_before = s
+            .line_conversations
+            .iter()
+            .find(|c| c.id == chat_id)
+            .map(|c| c.unread.max(0) as usize)
+            .unwrap_or(0);
         s.line_active_chat = Some(chat_id.clone());
+        s.line_pending_attachments.clear();
         s.line_album_open = false;
         s.line_active_album = None;
         s.line_selected_imgs.clear();
@@ -457,21 +613,74 @@ pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) 
         s.line_msg_menu = None;
         s.line_conv_menu = None;
         s.line_media_menu = None;
+        s.line_header_menu = None;
+        s.line_emoji_open = false;
+        s.line_attach_menu_open = false;
+        s.line_capture_menu_open = false;
+        s.line_new_chat_open = false;
+        s.line_chat_search_open = false;
+        s.line_chat_search_q.clear();
+        s.line_chat_search_idx = 0;
+        s.line_unread_divider_count = unread_before;
         s.line_scroll_seq = s.line_scroll_seq.wrapping_add(1);
         s.line_messages = cached;
+        s.line_recalled_count = recalled_cnt;
+        s.line_trash_count = trash_cnt;
         for c in &mut s.line_conversations {
             if c.id == chat_id {
                 c.unread = 0;
             }
         }
         s.line_unread_total = unread;
+        let need_m = is_group_chat && s.line_members_chat_id != chat_id;
+        if !is_group_chat {
+            s.line_members_chat_id.clear();
+            s.line_group_members.clear();
+        }
         cx.notify();
+        need_m
     });
     prefetch_line_chat_media(store.clone(), chat_id.clone(), cached_for_media, cx);
+    if need_members {
+        let st_mem = store.clone();
+        let cid_mem = chat_id.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let cid_bg = cid_mem.clone();
+            if let Ok(Ok(members)) =
+                spawn_bg(async move { line_core().fetch_group_members(&cid_bg).await }).await
+            {
+                let m_cnt = members.len() as i64;
+                if m_cnt > 0 {
+                    line_core().set_conversation_member_count(&cid_mem, m_cnt);
+                }
+                let avs: Vec<(String, String)> = members
+                    .iter()
+                    .filter(|m| !m.avatar.trim().is_empty())
+                    .map(|m| (m.mid.clone(), m.avatar.clone()))
+                    .collect();
+                let _ = cx.update(|cx| {
+                    st_mem.update(cx, |s, cx| {
+                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == cid_mem) {
+                            if m_cnt > 0 {
+                                c.member_count = m_cnt;
+                            }
+                        }
+                        if s.line_active_chat.as_deref() == Some(cid_mem.as_str()) {
+                            s.line_members_chat_id = cid_mem.clone();
+                            s.line_group_members = members;
+                            cx.notify();
+                        }
+                    });
+                    prefetch_line_avatars(st_mem.clone(), avs, cx);
+                });
+            }
+        })
+        .detach();
+    }
 
     cx.spawn(async move |cx: &mut AsyncApp| {
         let cid = chat_id.clone();
-        let res = spawn_bg(async move { line_core().sync_messages(&cid, 60).await }).await;
+        let res = spawn_bg(async move { line_core().sync_messages(&cid, 200).await }).await;
         if let Ok(Ok(msgs)) = res {
             let msgs_for_media = msgs.clone();
             let _ = cx.update(|cx| {
@@ -489,6 +698,14 @@ pub fn line_select_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) 
 }
 
 /// Tải nền ảnh đại diện (Avatar) của danh sách hội thoại LINE vào `media-cache/`.
+pub fn prefetch_line_avatars_public(
+    store: Entity<AppStore>,
+    avatars: Vec<(String, String)>,
+    cx: &mut App,
+) {
+    prefetch_line_avatars(store, avatars, cx);
+}
+
 fn prefetch_line_avatars(
     store: Entity<AppStore>,
     avatars: Vec<(String, String)>,
@@ -523,7 +740,31 @@ fn prefetch_line_avatars(
     .detach();
 }
 
-/// Tải & giải mã nền hình ảnh, ảnh bìa video và sticker cho phòng chat LINE đang mở.
+fn line_media_inflight() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static SET: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+fn format_line_media_err_short(err: &str) -> String {
+    let up = err.to_ascii_uppercase();
+    if up.contains("HẾT HẠN") || up.contains("HTTP 404") || up.contains("HTTP 410") {
+        "Ảnh đã hết hạn trên LINE".to_string()
+    } else if up.contains("HTTP 401") || up.contains("HTTP 403") {
+        "Không có quyền tải ảnh".to_string()
+    } else if up.contains("TIMED OUT") || up.contains("TIMEOUT") {
+        "Hết thời gian tải · Bấm thử lại".to_string()
+    } else if up.contains("E2EE") || up.contains("GIẢI MÃ") {
+        "Lỗi giải mã ảnh E2EE".to_string()
+    } else {
+        "Không tải được ảnh · Bấm thử lại".to_string()
+    }
+}
+
+/// Tải & giải mã nền hình ảnh, ảnh bìa video và sticker cho phòng chat LINE đang mở:
+/// - Nạp tức thì (< 1ms) mọi tệp đã có sẵn trong `media-cache/` trên đĩa.
+/// - Không cắt cụt ở 60 tin: quét toàn bộ danh sách đang hiển thị (ưu tiên mới nhất trước).
+/// - Tải song song tối đa 4 luồng, khử trùng inflight và ghi trạng thái lỗi vào `line_media_failed`
+///   để không bao giờ treo vô hạn ở chữ "Đang tải ảnh…".
 pub fn prefetch_line_chat_media(
     store: Entity<AppStore>,
     chat_id: String,
@@ -533,110 +774,217 @@ pub fn prefetch_line_chat_media(
     if msgs.is_empty() {
         return;
     }
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        // Ưu tiên tải từ tin mới nhất ngược lên (tối đa 40 mục media/lần mở phòng)
-        for m in msgs.into_iter().rev().take(60) {
-            let still_active = store.read_with(cx, |s, _| {
-                s.line_active_chat.as_deref() == Some(chat_id.as_str())
-            });
-            if !still_active {
-                break;
+    let core = line_core();
+    let mut disk_hits: Vec<(String, std::path::PathBuf)> = Vec::new();
+    #[derive(Clone)]
+    enum MediaJobKind {
+        Image,
+        VideoThumb,
+        Sticker(String),
+    }
+    let mut jobs: Vec<(String, String, String, MediaJobKind)> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    {
+        let s = store.read(cx);
+        for m in msgs.iter().rev() {
+            if m.unsent {
+                continue;
             }
-            if m.msg_type == "image"
+            let (key, kind) = if m.msg_type == "image"
                 && (m.media_url.starts_with("line-e2ee-img://")
                     || m.media_url.starts_with("line-obs://"))
             {
-                let key = m.id.clone();
-                let already = store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
-                if already {
-                    continue;
-                }
-                let mid = m.id.clone();
-                let murl = m.media_url.clone();
-                if let Ok(Ok(path)) = spawn_bg(async move {
-                    line_core()
-                        .cache_message_image_preview_jpg(&mid, &murl)
-                        .await
-                })
-                .await
-                {
-                    let _ = cx.update(|cx| {
-                        store.update(cx, |s, cx| {
-                            s.line_media_thumbs.insert(key, path);
-                            cx.notify();
-                        });
-                    });
-                }
+                (m.id.clone(), MediaJobKind::Image)
             } else if m.msg_type == "video"
                 && (m.media_url.starts_with("line-e2ee-vid://")
                     || m.media_url.starts_with("line-obs-vid://"))
             {
-                let key = m.id.clone();
-                let already = store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
-                if already {
-                    continue;
-                }
-                let mid = m.id.clone();
-                let murl = m.media_url.clone();
-                if let Ok(Ok(path)) = spawn_bg(async move {
-                    line_core().cache_video_thumb_jpg(&mid, &murl).await
-                })
-                .await
-                {
-                    let _ = cx.update(|cx| {
-                        store.update(cx, |s, cx| {
-                            s.line_media_thumbs.insert(key, path);
-                            cx.notify();
-                        });
-                    });
-                }
+                (m.id.clone(), MediaJobKind::VideoThumb)
             } else if m.msg_type == "sticker" {
                 if let Some(stkid) = m.media_url.strip_prefix("line-stk://") {
-                    let key = format!("stk:{stkid}");
-                    let already =
-                        store.read_with(cx, |s, _| s.line_media_thumbs.contains_key(&key));
-                    if already {
-                        continue;
-                    }
-                    let stk_owned = stkid.to_string();
-                    if let Ok(Ok(path)) = spawn_bg(async move {
-                        line_core().cache_sticker_png(&stk_owned).await
-                    })
-                    .await
-                    {
-                        let _ = cx.update(|cx| {
-                            store.update(cx, |s, cx| {
-                                s.line_media_thumbs.insert(key, path);
-                                cx.notify();
-                            });
-                        });
-                    }
+                    (format!("stk:{stkid}"), MediaJobKind::Sticker(stkid.to_string()))
+                } else {
+                    continue;
                 }
+            } else {
+                continue;
+            };
+            if !seen_keys.insert(key.clone()) || s.line_media_thumbs.contains_key(&key) {
+                continue;
             }
+            if let Some(existing) = core.existing_cached_media_path(&m.msg_type, &m.id, &m.media_url) {
+                disk_hits.push((key, existing));
+                continue;
+            }
+            if s.line_media_failed.contains_key(&key) {
+                continue;
+            }
+            jobs.push((key, m.id.clone(), m.media_url.clone(), kind));
+        }
+    }
+
+    if !disk_hits.is_empty() {
+        store.update(cx, |s, cx| {
+            for (k, p) in disk_hits {
+                s.line_media_failed.remove(&k);
+                s.line_media_thumbs.insert(k, p);
+            }
+            cx.notify();
+        });
+    }
+    if jobs.is_empty() {
+        return;
+    }
+
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, Result<std::path::PathBuf, String>)>();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut dispatched = 0usize;
+
+        for (key, mid, murl, kind) in jobs {
+            let claimed = line_media_inflight()
+                .lock()
+                .map(|mut g| g.insert(key.clone()))
+                .unwrap_or(false);
+            if !claimed {
+                continue;
+            }
+            dispatched += 1;
+            let sem_c = std::sync::Arc::clone(&sem);
+            let tx_c = tx.clone();
+            let key_c = key.clone();
+            spawn_bg(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let res = match kind {
+                    MediaJobKind::Image => {
+                        line_core()
+                            .cache_message_image_preview_jpg(&mid, &murl)
+                            .await
+                    }
+                    MediaJobKind::VideoThumb => {
+                        line_core().cache_video_thumb_jpg(&mid, &murl).await
+                    }
+                    MediaJobKind::Sticker(stkid) => {
+                        line_core().cache_sticker_png(&stkid).await
+                    }
+                };
+                if let Ok(mut g) = line_media_inflight().lock() {
+                    g.remove(&key_c);
+                }
+                let _ = tx_c.send((key_c, res));
+            });
+        }
+        drop(tx);
+        if dispatched == 0 {
+            return;
+        }
+        while let Some((key, res)) = rx.recv().await {
+            let still_same_or_gallery = store.read_with(cx, |s, _| {
+                s.line_active_chat.as_deref() == Some(chat_id.as_str())
+                    || s.line_media_gallery_open
+            });
+            let _ = cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    match res {
+                        Ok(path) => {
+                            s.line_media_failed.remove(&key);
+                            s.line_media_thumbs.insert(key, path);
+                        }
+                        Err(err) => {
+                            s.line_media_failed
+                                .insert(key, format_line_media_err_short(&err));
+                        }
+                    }
+                    if still_same_or_gallery {
+                        cx.notify();
+                    }
+                });
+            });
         }
     })
     .detach();
 }
 
-/// Mở xem ảnh LINE ở độ phân giải gốc ngay trong **Lightbox nội bộ** của DPZalo (hỗ trợ zoom, xoay, lướt ảnh, lưu `.jpg`).
+/// Thử tải lại 1 ảnh/thumbnail video LINE khi người dùng bấm vào ô bị lỗi.
+pub fn line_retry_media_thumb(
+    store: Entity<AppStore>,
+    msg_id: String,
+    media_url: String,
+    is_video: bool,
+    cx: &mut App,
+) {
+    let key = msg_id.clone();
+    store.update(cx, |s, cx| {
+        s.line_media_failed.remove(&key);
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mid = msg_id.clone();
+        let murl = media_url.clone();
+        let res = spawn_bg(async move {
+            if is_video {
+                line_core().cache_video_thumb_jpg(&mid, &murl).await
+            } else {
+                line_core()
+                    .cache_message_image_preview_jpg(&mid, &murl)
+                    .await
+            }
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                match res {
+                    Ok(Ok(path)) => {
+                        s.line_media_failed.remove(&msg_id);
+                        s.line_media_thumbs.insert(msg_id, path);
+                    }
+                    Ok(Err(err)) => {
+                        let short = format_line_media_err_short(&err);
+                        s.line_media_failed.insert(msg_id, short.clone());
+                        s.show_toast(short, true, cx);
+                    }
+                    Err(e) => {
+                        s.line_media_failed
+                            .insert(msg_id, "Không tải được ảnh · Bấm thử lại".to_string());
+                        s.show_toast(format!("Lỗi tải lại ảnh LINE: {e}"), true, cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+/// Mở xem ảnh LINE ở độ phân giải gốc ngay trong **Lightbox nội bộ** của DPChat (hỗ trợ zoom, xoay, lướt ảnh, lưu `.jpg`).
 pub fn line_open_message_image_full(
     store: Entity<AppStore>,
     msg_id: String,
     media_url: String,
     cx: &mut App,
 ) {
-    let existing_items: Vec<(String, std::path::PathBuf)> = {
+    let (existing_items, clicked_ts): (Vec<(String, std::path::PathBuf, i64)>, i64) = {
         let s = store.read(cx);
-        s.line_messages
+        let clicked_ts = s
+            .line_messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .map(|m| m.ts)
+            .unwrap_or(0);
+        let list = s
+            .line_messages
             .iter()
             .filter(|m| m.msg_type == "image" && !m.unsent)
             .filter_map(|m| {
                 s.line_media_thumbs
                     .get(&m.id)
                     .cloned()
-                    .map(|p| (m.id.clone(), p))
+                    .map(|p| (m.id.clone(), p, m.ts))
             })
-            .collect()
+            .collect();
+        (list, clicked_ts)
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mid = msg_id.clone();
@@ -653,18 +1001,24 @@ pub fn line_open_message_image_full(
                         let mut lb_items: Vec<LightboxItem> = Vec::new();
                         let mut target_idx = 0usize;
                         let mut found = false;
-                        for (id, p) in &existing_items {
-                            if id == &msg_id {
+                        for (id, p, ts) in &existing_items {
+                            let mut it = if id == &msg_id {
                                 target_idx = lb_items.len();
                                 found = true;
-                                lb_items.push(LightboxItem::photo(full_str.clone()));
+                                LightboxItem::photo(full_str.clone())
                             } else {
-                                lb_items.push(LightboxItem::photo(p.to_string_lossy().to_string()));
-                            }
+                                LightboxItem::photo(p.to_string_lossy().to_string())
+                            };
+                            it.msg_id = id.clone();
+                            it.ts = *ts;
+                            lb_items.push(it);
                         }
                         if !found {
                             target_idx = lb_items.len();
-                            lb_items.push(LightboxItem::photo(full_str));
+                            let mut it = LightboxItem::photo(full_str);
+                            it.msg_id = msg_id.clone();
+                            it.ts = clicked_ts;
+                            lb_items.push(it);
                         }
                         s.lightbox = Some(LightboxState {
                             items: lb_items,
@@ -723,7 +1077,56 @@ pub fn line_play_video(
         });
         match res {
             Ok(Ok(path)) => {
-                crate::app::open_local(&path.to_string_lossy());
+                let full_str = path.to_string_lossy().to_string();
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        let thumb_str = s
+                            .line_media_thumbs
+                            .get(&msg_id)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let clicked_ts = s
+                            .line_messages
+                            .iter()
+                            .find(|m| m.id == msg_id)
+                            .map(|m| m.ts)
+                            .unwrap_or(0);
+                        let mut lb_items: Vec<LightboxItem> = Vec::new();
+                        let mut target_idx = 0usize;
+                        let mut inserted_target = false;
+                        for m in &s.line_messages {
+                            if m.id == msg_id {
+                                target_idx = lb_items.len();
+                                inserted_target = true;
+                                let mut it =
+                                    LightboxItem::media(full_str.clone(), thumb_str.clone(), true);
+                                it.msg_id = m.id.clone();
+                                it.ts = m.ts;
+                                lb_items.push(it);
+                            } else if m.msg_type == "image" {
+                                if let Some(p) = s.line_media_thumbs.get(&m.id) {
+                                    let mut it =
+                                        LightboxItem::photo(p.to_string_lossy().to_string());
+                                    it.msg_id = m.id.clone();
+                                    it.ts = m.ts;
+                                    lb_items.push(it);
+                                }
+                            }
+                        }
+                        if !inserted_target {
+                            target_idx = lb_items.len();
+                            let mut it = LightboxItem::media(full_str, thumb_str, true);
+                            it.msg_id = msg_id.clone();
+                            it.ts = clicked_ts;
+                            lb_items.push(it);
+                        }
+                        s.lightbox = Some(LightboxState {
+                            items: lb_items,
+                            index: target_idx,
+                        });
+                        cx.notify();
+                    });
+                });
             }
             Ok(Err(err)) => {
                 let _ = cx.update(|cx| {
@@ -896,6 +1299,16 @@ pub fn line_download_selected_images(store: Entity<AppStore>, cx: &mut App) {
 
 /// Gửi tin nhắn chữ trực tiếp sang hội thoại LINE đang mở (hỗ trợ trả lời `line_reply_to`).
 pub fn line_send_text(store: Entity<AppStore>, text: String, cx: &mut App) {
+    line_send_text_with_mentions(store, text, Vec::new(), cx);
+}
+
+/// Gửi tin nhắn chữ kèm danh sách `@mention` (`@Tên` / `@Tất cả`) sang hội thoại LINE đang mở.
+pub fn line_send_text_with_mentions(
+    store: Entity<AppStore>,
+    text: String,
+    mentions: Vec<line_app::LineMentionTarget>,
+    cx: &mut App,
+) {
     let clean = text.trim().to_string();
     if clean.is_empty() {
         return;
@@ -914,9 +1327,10 @@ pub fn line_send_text(store: Entity<AppStore>, text: String, cx: &mut App) {
         let cid = chat_id.clone();
         let txt = clean.clone();
         let rid = reply_id.clone();
+        let m_list = mentions;
         let res = spawn_bg(async move {
             line_core()
-                .send_text_reply(&cid, &txt, rid.as_deref())
+                .send_text_with_mentions(&cid, &txt, rid.as_deref(), &m_list)
                 .await
         })
         .await;
@@ -969,18 +1383,27 @@ pub fn line_logout(store: Entity<AppStore>, cx: &mut App) {
         s.line_active_album = None;
         s.line_album_photos.clear();
         s.line_album_thumbs.clear();
+        s.line_album_failed.clear();
         s.line_album_downloading = false;
         s.line_has_e2ee_keys = false;
         s.line_media_thumbs.clear();
+        s.line_media_failed.clear();
         s.line_video_loading.clear();
         s.line_selected_imgs.clear();
+        s.line_recalled_msgs.clear();
+        s.line_trashed_msgs.clear();
+        s.line_recalled_count = 0;
+        s.line_trash_count = 0;
         s.line_status_msg = "Đã đăng xuất LINE".to_string();
         s.show_toast("Đã đăng xuất LINE", false, cx);
+        if !s.logged_in {
+            cx.emit(crate::app::AppEvent::LoggedInChanged(false));
+        }
         cx.notify();
     });
 }
 
-/// Quét lại mã QR 1 lần (vẫn giữ nguyên `certificate` thiết bị) để điện thoại chuyển bộ khoá E2EE sang DPZalo.
+/// Quét lại mã QR 1 lần (vẫn giữ nguyên `certificate` thiết bị) để điện thoại chuyển bộ khoá E2EE sang DPChat.
 pub fn line_resync_e2ee_qr(store: Entity<AppStore>, cx: &mut App) {
     line_core().reset_session_for_e2ee_resync();
     store.update(cx, |s, cx| {
@@ -1015,7 +1438,7 @@ pub fn line_pick_and_send_image(store: Entity<AppStore>, cx: &mut App) {
                 let fname = std::path::Path::new(&path_clone)
                     .file_name()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("dpzalo.jpg")
+                    .unwrap_or("dpchat.jpg")
                     .to_string();
                 line_core().send_image_bytes(&cid, &bytes, &fname).await
             })
@@ -1055,31 +1478,63 @@ pub fn line_pick_and_send_image(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Chụp ảnh vùng chọn trên màn hình, tự copy clipboard và gửi thẳng sang phòng chat LINE đang mở.
+/// Chụp ảnh vùng chọn trên màn hình (mặc định ẩn cửa sổ DPChat), tự copy clipboard và thêm vào thanh xem trước LINE.
 pub fn line_capture_and_send_screenshot(store: Entity<AppStore>, cx: &mut App) {
+    line_capture_screenshot(
+        store,
+        crate::system::screenshot::CaptureMode::Region,
+        true,
+        cx,
+    );
+}
+
+/// Chụp ảnh vùng chọn trên màn hình với tuỳ chọn `hide_window` (ẩn hoặc giữ nguyên cửa sổ DPChat).
+pub fn line_capture_and_send_screenshot_mode(
+    store: Entity<AppStore>,
+    hide_window: bool,
+    cx: &mut App,
+) {
+    line_capture_screenshot(
+        store,
+        crate::system::screenshot::CaptureMode::Region,
+        hide_window,
+        cx,
+    );
+}
+
+/// Chụp ảnh màn hình đa chế độ (kéo chuột crop vùng chọn / 1 màn hình / tất cả màn hình),
+/// tự động sao chép vào Clipboard và đưa vào thanh xem trước chờ gửi của LINE.
+pub fn line_capture_screenshot(
+    store: Entity<AppStore>,
+    mode: crate::system::screenshot::CaptureMode,
+    hide_window: bool,
+    cx: &mut App,
+) {
     let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
         return;
     };
+    store.update(cx, |s, cx| {
+        s.line_capture_menu_open = false;
+        cx.notify();
+    });
     let hwnd = crate::system::screenshot::capture_active_window_hwnd();
     cx.spawn(async move |cx: &mut AsyncApp| {
         let cap = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
-                let outcome = crate::system::screenshot::capture_screen(
-                    crate::system::screenshot::CaptureMode::Region,
-                    true,
-                    hwnd,
-                )?;
+                let outcome =
+                    crate::system::screenshot::capture_screen(mode, hide_window, hwnd)?;
                 match outcome {
                     crate::system::screenshot::CaptureOutcome::Captured(shot) => {
-                        let _ = crate::app::copy_image_to_clipboard(
+                        let copied = crate::app::copy_image_to_clipboard(
                             &[],
                             shot.width as usize,
                             shot.height as usize,
                             shot.rgba,
                         );
-                        let bytes = std::fs::read(&shot.path)
-                            .map_err(|e| format!("Không đọc được ảnh chụp màn hình: {e}"))?;
-                        Ok::<Option<Vec<u8>>, String>(Some(bytes))
+                        Ok::<Option<(PathBuf, bool)>, String>(Some((
+                            PathBuf::from(shot.path),
+                            copied,
+                        )))
                     }
                     crate::system::screenshot::CaptureOutcome::Cancelled => Ok(None),
                 }
@@ -1089,57 +1544,32 @@ pub fn line_capture_and_send_screenshot(store: Entity<AppStore>, cx: &mut App) {
         })
         .await;
 
-        let img_bytes = match cap {
-            Ok(Ok(Some(b))) => b,
-            Ok(Ok(None)) => return,
+        match cap {
+            Ok(Ok(Some((path, copied)))) => {
+                let _ = cx.update(|cx| {
+                    if store.read(cx).line_active_chat.as_deref() == Some(chat_id.as_str()) {
+                        line_queue_pending_files(store.clone(), vec![path], cx);
+                        store.update(cx, |s, cx| {
+                            let msg = if copied {
+                                "Đã chụp màn hình (copy Clipboard) & thêm vào khung chat LINE"
+                            } else {
+                                "Đã chụp màn hình & thêm vào khung chat LINE"
+                            };
+                            s.show_toast(msg, false, cx);
+                        });
+                    }
+                });
+            }
+            Ok(Ok(None)) => {}
             Ok(Err(err)) => {
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| s.show_toast(err, true, cx));
                 });
-                return;
             }
             Err(e) => {
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.show_toast(format!("Lỗi chụp màn hình: {e}"), true, cx);
-                    });
-                });
-                return;
-            }
-        };
-
-        let cid = chat_id.clone();
-        let res = spawn_bg(async move {
-            line_core()
-                .send_image_bytes(&cid, &img_bytes, "dpzalo-screenshot.jpg")
-                .await
-        })
-        .await;
-        match res {
-            Ok(Ok(msg)) => {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
-                            s.line_messages.push(msg.clone());
-                        }
-                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
-                            c.last_text = msg.text;
-                            c.last_ts = msg.ts;
-                        }
-                        s.show_toast("Đã chụp màn hình (copy Clipboard) & gửi sang LINE", false, cx);
-                        cx.notify();
-                    });
-                });
-            }
-            Ok(Err(err)) => {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
-                });
-            }
-            Err(e) => {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.show_toast(format!("Lỗi gửi ảnh chụp LINE: {e}"), true, cx);
                     });
                 });
             }
@@ -1265,12 +1695,14 @@ pub fn line_open_albums(store: Entity<AppStore>, all_mode: bool, cx: &mut App) {
     .detach();
 }
 
-/// Đóng trình xem Album ảnh LINE quay lại khung chat.
+/// Đóng trình xem Album ảnh LINE quay lại khung chat và giải phóng danh sách ảnh Album khỏi RAM.
 pub fn line_close_albums(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.line_album_open = false;
         s.line_active_album = None;
         s.line_album_photos.clear();
+        s.line_album_thumbs.clear();
+        s.line_album_failed.clear();
         cx.notify();
     });
 }
@@ -1280,6 +1712,8 @@ pub fn line_back_to_album_list(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.line_active_album = None;
         s.line_album_photos.clear();
+        s.line_album_thumbs.clear();
+        s.line_album_failed.clear();
         cx.notify();
     });
 }
@@ -1336,8 +1770,52 @@ pub fn line_select_album(store: Entity<AppStore>, album: line_app::LineAlbum, cx
             });
         });
 
-        // Tải nền tối đa 30 ảnh đầu tiên vào cache `.jpg` để hiện lưới xem trước ngay
-        for photo in photos_for_thumbs.into_iter().filter(|p| !p.is_video).take(30) {
+        // Nạp tức thì các ảnh Album đã có trên đĩa rồi tải song song 4 luồng toàn bộ ảnh còn lại (không cắt 30 ảnh).
+        let core = line_core();
+        let mut disk_hits: Vec<(String, std::path::PathBuf)> = Vec::new();
+        let mut net_jobs: Vec<line_app::LineAlbumPhoto> = Vec::new();
+        for photo in photos_for_thumbs.into_iter().filter(|p| !p.is_video) {
+            if let Some(existing) = core.existing_album_photo_path(&album_id, &photo.oid) {
+                disk_hits.push((photo.oid.clone(), existing));
+            } else {
+                net_jobs.push(photo);
+            }
+        }
+        if !disk_hits.is_empty() {
+            let _ = cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    for (oid_k, p) in disk_hits {
+                        s.line_album_failed.remove(&oid_k);
+                        s.line_album_thumbs.insert(oid_k, p);
+                    }
+                    cx.notify();
+                });
+            });
+        }
+        if net_jobs.is_empty() {
+            return;
+        }
+
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, Result<std::path::PathBuf, String>)>();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        for photo in net_jobs {
+            let sem_c = std::sync::Arc::clone(&sem);
+            let tx_c = tx.clone();
+            let cid_p = chat_id.clone();
+            let aid_p = album_id.clone();
+            let oid_key = photo.oid.clone();
+            spawn_bg(async move {
+                let _permit = sem_c.acquire_owned().await;
+                let res = line_core()
+                    .cache_album_photo_jpg(&cid_p, &aid_p, &photo)
+                    .await;
+                let _ = tx_c.send((oid_key, res));
+            });
+        }
+        drop(tx);
+
+        while let Some((oid_key, res)) = rx.recv().await {
             let still_same = store.read_with(cx, |s, _| {
                 s.line_active_album
                     .as_ref()
@@ -1346,22 +1824,69 @@ pub fn line_select_album(store: Entity<AppStore>, album: line_app::LineAlbum, cx
             if !still_same {
                 break;
             }
-            let cid_p = chat_id.clone();
-            let aid_p = album_id.clone();
-            let oid_key = photo.oid.clone();
-            let cached = spawn_bg(async move {
-                line_core().cache_album_photo_jpg(&cid_p, &aid_p, &photo).await
-            })
-            .await;
-            if let Ok(Ok(path)) = cached {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.line_album_thumbs.insert(oid_key, path);
-                        cx.notify();
-                    });
+            let _ = cx.update(|cx| {
+                store.update(cx, |s, cx| {
+                    match res {
+                        Ok(path) => {
+                            s.line_album_failed.remove(&oid_key);
+                            s.line_album_thumbs.insert(oid_key, path);
+                        }
+                        Err(err) => {
+                            s.line_album_failed
+                                .insert(oid_key, format_line_media_err_short(&err));
+                        }
+                    }
+                    cx.notify();
                 });
-            }
+            });
         }
+    })
+    .detach();
+}
+
+/// Thử tải lại 1 ảnh Album LINE bị lỗi khi người dùng bấm trực tiếp vào ô ảnh.
+pub fn line_retry_album_photo(
+    store: Entity<AppStore>,
+    photo: line_app::LineAlbumPhoto,
+    cx: &mut App,
+) {
+    let Some(album) = store.read(cx).line_active_album.clone() else {
+        return;
+    };
+    let oid = photo.oid.clone();
+    store.update(cx, |s, cx| {
+        s.line_album_failed.remove(&oid);
+        cx.notify();
+    });
+    let chat_id = album.chat_id;
+    let album_id = album.album_id;
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let oid_c = photo.oid.clone();
+        let res = spawn_bg(async move {
+            line_core()
+                .cache_album_photo_jpg(&chat_id, &album_id, &photo)
+                .await
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                match res {
+                    Ok(Ok(path)) => {
+                        s.line_album_failed.remove(&oid_c);
+                        s.line_album_thumbs.insert(oid_c, path);
+                    }
+                    Ok(Err(err)) => {
+                        s.line_album_failed
+                            .insert(oid_c, format_line_media_err_short(&err));
+                    }
+                    Err(_) => {
+                        s.line_album_failed
+                            .insert(oid_c, "Không tải được ảnh · Bấm thử lại".to_string());
+                    }
+                }
+                cx.notify();
+            });
+        });
     })
     .detach();
 }
@@ -1548,13 +2073,72 @@ pub fn ensure_line_ops_poller(store: Entity<AppStore>, cx: &mut App) {
                 LINE_POLLER_RUNNING.store(false, Ordering::Release);
                 return;
             }
-            let res = spawn_bg(async move { line_core().poll_operations().await }).await;
+            let need_trash_tab = store.read_with(cx, |s, _| s.line_rail_tab == 4);
+            let res = spawn_bg(async move {
+                let core = line_core();
+                let batch = core.poll_operations().await?;
+                if batch.incoming.is_empty() && batch.unsent_ids.is_empty() {
+                    return Ok::<_, String>((batch, None, (0i64, 0i64), None, None));
+                }
+                let refreshed_convs =
+                    (!batch.unsent_ids.is_empty()).then(|| core.db.list_conversations());
+                let counts = if !batch.unsent_ids.is_empty() {
+                    core.recalled_and_trash_counts()
+                } else {
+                    (0, 0)
+                };
+                let (recalled_list, trashed_list) = if !batch.unsent_ids.is_empty() && need_trash_tab
+                {
+                    (
+                        Some(core.list_recalled_messages(200)),
+                        Some(core.list_trashed_messages(200)),
+                    )
+                } else {
+                    (None, None)
+                };
+                Ok((batch, refreshed_convs, counts, recalled_list, trashed_list))
+            })
+            .await;
             match res {
-                Ok(Ok(incoming_msgs)) if !incoming_msgs.is_empty() => {
+                Ok(Ok((batch, refreshed_convs, (rc, tc), recalled_list, trashed_list)))
+                    if !batch.incoming.is_empty() || !batch.unsent_ids.is_empty() =>
+                {
+                    let incoming_msgs = batch.incoming;
+                    let unsent_ids = batch.unsent_ids;
                     let active_for_prefetch = store.read_with(cx, |s, _| s.line_active_chat.clone());
                     let msgs_for_prefetch = incoming_msgs.clone();
                     let _ = cx.update(|cx| {
                         store.update(cx, |s, cx| {
+                            // 1. Áp dụng ngay các tin nhắn vừa bị thu hồi/xoá (`op 132 / 133`) lên khung chat đang mở
+                            if !unsent_ids.is_empty() {
+                                for uid in &unsent_ids {
+                                    if let Some(m) = s.line_messages.iter_mut().find(|x| &x.id == uid) {
+                                        if m.orig_text.trim().is_empty() && !m.unsent {
+                                            m.orig_text = m.text.clone();
+                                            m.orig_msg_type = m.msg_type.clone();
+                                            m.orig_media_url = m.media_url.clone();
+                                        }
+                                        m.unsent = true;
+                                        m.msg_type = "text".into();
+                                        m.text = "[Tin nhắn đã thu hồi]".into();
+                                        m.media_url.clear();
+                                    }
+                                }
+                                if let Some(convs) = refreshed_convs {
+                                    s.line_conversations = convs;
+                                }
+                                s.line_recalled_count = rc;
+                                s.line_trash_count = tc;
+                                if s.line_rail_tab == 4 {
+                                    if let Some(rl) = recalled_list {
+                                        s.line_recalled_msgs = rl;
+                                    }
+                                    if let Some(tl) = trashed_list {
+                                        s.line_trashed_msgs = tl;
+                                    }
+                                }
+                            }
+                            // 2. Áp dụng các tin nhắn mới đến (`op 25 / 26`)
                             for m in &incoming_msgs {
                                 if s.line_active_chat.as_deref() == Some(m.chat_id.as_str())
                                     && !s.line_messages.iter().any(|x| x.id == m.id)
@@ -1601,7 +2185,10 @@ pub fn ensure_line_ops_poller(store: Entity<AppStore>, cx: &mut App) {
                                         s.line_unread_total += 1;
                                     }
                                 }
-                                if !m.mine && s.shell_settings.notifications {
+                                if !m.mine
+                                    && s.shell_settings.notifications
+                                    && s.shell_settings.line_notifications
+                                {
                                     let conv_opt = s
                                         .line_conversations
                                         .iter()
@@ -1630,8 +2217,21 @@ pub fn ensure_line_ops_poller(store: Entity<AppStore>, cx: &mut App) {
                             }
                             cx.notify();
                         });
-                        if let Some(acid) = active_for_prefetch {
-                            prefetch_line_chat_media(store.clone(), acid, msgs_for_prefetch, cx);
+                        if !msgs_for_prefetch.is_empty() {
+                            if let Some(acid) = active_for_prefetch {
+                                prefetch_line_chat_media(store.clone(), acid, msgs_for_prefetch, cx);
+                            }
+                        }
+                        for m in &incoming_msgs {
+                            if !m.mine && !m.text.trim().is_empty() {
+                                crate::app::translate::maybe_auto_translate(
+                                    store.clone(),
+                                    &format!("line:{}", m.chat_id),
+                                    crate::app::translate::line_msg_key(&m.id),
+                                    m.text.clone(),
+                                    cx,
+                                );
+                            }
                         }
                     });
                 }
@@ -1729,21 +2329,29 @@ pub fn line_pick_and_send_file_or_video(store: Entity<AppStore>, is_video: bool,
     .detach();
 }
 
-/// Tải & giải mã tin nhắn thoại LINE (`.m4a`) rồi mở phát ngay.
+/// Tải & giải mã tin nhắn thoại LINE (`.m4a`) rồi phát trực tiếp ngay trong DPChat (không mở app ngoài).
 pub fn line_play_voice(store: Entity<AppStore>, msg_id: String, media_url: String, cx: &mut App) {
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        let _ = cx.update(|cx| {
-            store.update(cx, |s, cx| {
-                s.show_toast("Đang tải & giải mã tin nhắn thoại LINE…", false, cx);
-            });
+    let voice_key = format!("line-voice:{msg_id}");
+    if store.read(cx).playing_voice_url.as_deref() == Some(voice_key.as_str()) {
+        crate::system::sound::stop_preview();
+        store.update(cx, |s, cx| {
+            s.playing_voice_url = None;
+            s.playing_voice_started_at = None;
+            cx.notify();
         });
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mid_bg = msg_id.clone();
         let res = spawn_bg(async move {
-            line_core().cache_voice_m4a(&msg_id, &media_url).await
+            line_core().cache_voice_m4a(&mid_bg, &media_url).await
         })
         .await;
         match res {
             Ok(Ok(path)) => {
-                crate::app::open_local(&path.to_string_lossy());
+                let _ = cx.update(|cx| {
+                    crate::app::play_or_toggle_local_voice(store.clone(), voice_key, path, cx);
+                });
             }
             Ok(Err(err)) => {
                 let _ = cx.update(|cx| {
@@ -1758,6 +2366,65 @@ pub fn line_play_voice(store: Entity<AppStore>, msg_id: String, media_url: Strin
                 });
             }
         }
+    })
+    .detach();
+}
+
+/// Hoàn tất ghi âm micro, nén `.m4a` và gửi tin nhắn thoại E2EE lên phòng chat LINE đang mở.
+pub fn line_finish_and_send_voice(store: Entity<AppStore>, cx: &mut App) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        crate::app::cancel_voice_recording(store, cx);
+        return;
+    };
+    store.update(cx, |s, cx| {
+        s.voice_rec_sending = true;
+        s.show_toast("Đang nén & gửi tin nhắn thoại (E2EE) sang LINE…", false, cx);
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let res = spawn_bg(async move {
+            let rec = tokio::task::spawn_blocking(crate::system::voice_recorder::finish_recording)
+                .await
+                .map_err(|e| format!("Lỗi luồng ghi âm: {e}"))??;
+            let wav = rec.wav_path.clone();
+            let dur = rec.duration_ms as i64;
+            let m4a = tokio::task::spawn_blocking(move || {
+                crate::system::voice_recorder::encode_m4a(&wav)
+            })
+            .await
+            .map_err(|e| format!("Lỗi nén .m4a: {e}"))??;
+            let bytes = std::fs::read(&m4a)
+                .map_err(|e| format!("Không đọc được tệp thoại .m4a: {e}"))?;
+            let _ = std::fs::remove_file(&rec.wav_path);
+            let _ = std::fs::remove_file(&m4a);
+            line_core().send_voice_m4a(&cid, &bytes, dur).await
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.voice_rec_target = None;
+                s.voice_rec_sending = false;
+                match res {
+                    Ok(Ok((msg, _cache_p))) => {
+                        if s.line_active_chat.as_deref() == Some(chat_id.as_str())
+                            && !s.line_messages.iter().any(|m| m.id == msg.id)
+                        {
+                            s.line_messages.push(msg.clone());
+                            s.line_scroll_seq = s.line_scroll_seq.wrapping_add(1);
+                        }
+                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
+                            c.last_text = msg.text.clone();
+                            c.last_ts = msg.ts;
+                        }
+                        s.show_toast("Đã gửi tin nhắn thoại sang LINE!", false, cx);
+                    }
+                    Ok(Err(err)) => s.show_toast(err, true, cx),
+                    Err(e) => s.show_toast(format!("Gửi tin nhắn thoại LINE lỗi: {e}"), true, cx),
+                }
+                cx.notify();
+            });
+        });
     })
     .detach();
 }
@@ -1883,10 +2550,23 @@ pub fn line_unsend_message(store: Entity<AppStore>, msg_id: String, cx: &mut App
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         if let Some(m) = s.line_messages.iter_mut().find(|x| x.id == msg_id) {
+                            if m.orig_text.trim().is_empty() && !m.unsent {
+                                m.orig_text = m.text.clone();
+                                m.orig_msg_type = m.msg_type.clone();
+                                m.orig_media_url = m.media_url.clone();
+                            }
                             m.unsent = true;
                             m.msg_type = "text".into();
                             m.text = "[Tin nhắn đã thu hồi]".into();
                             m.media_url.clear();
+                        }
+                        let (rc, tc) = line_core().recalled_and_trash_counts();
+                        s.line_conversations = line_core().db.list_conversations();
+                        s.line_recalled_count = rc;
+                        s.line_trash_count = tc;
+                        if s.line_rail_tab == 4 {
+                            s.line_recalled_msgs = line_core().list_recalled_messages(200);
+                            s.line_trashed_msgs = line_core().list_trashed_messages(200);
                         }
                         s.show_toast("Đã thu hồi tin nhắn LINE", false, cx);
                         cx.notify();
@@ -1976,7 +2656,7 @@ pub fn line_load_older_messages(store: Entity<AppStore>, cx: &mut App) {
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let cid = chat_id.clone();
-        let res = spawn_bg(async move { line_core().load_older_messages(&cid, 50).await }).await;
+        let res = spawn_bg(async move { line_core().load_older_messages(&cid, 100).await }).await;
         match res {
             Ok(Ok((added, all))) => {
                 let msgs_for_prefetch = all.clone();
@@ -2096,11 +2776,17 @@ pub fn line_sync_contacts(store: Entity<AppStore>, cx: &mut App) {
         let res = spawn_bg(async move { line_core().sync_contacts().await }).await;
         match res {
             Ok(Ok(list)) => {
+                let avs: Vec<(String, String)> = list
+                    .iter()
+                    .filter(|c| !c.avatar.trim().is_empty())
+                    .map(|c| (c.mid.clone(), c.avatar.clone()))
+                    .collect();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
                         s.line_contacts = list;
                         cx.notify();
                     });
+                    prefetch_line_avatars(store.clone(), avs, cx);
                 });
             }
             Ok(Err(err)) => {
@@ -2133,6 +2819,7 @@ pub fn line_open_chat_with_contact(
         hidden: false,
         announced_msg_id: String::new(),
         announced_text: String::new(),
+        member_count: 0,
     };
     let core = line_core();
     core.db.upsert_conversations(std::slice::from_ref(&conv));
@@ -2166,6 +2853,7 @@ pub fn line_open_media_gallery(store: Entity<AppStore>, kind: String, cx: &mut A
 pub fn line_close_media_gallery(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         s.line_media_gallery_open = false;
+        s.line_media_gallery_items.clear();
         cx.notify();
     });
 }
@@ -2174,20 +2862,47 @@ pub fn line_open_group_members(store: Entity<AppStore>, cx: &mut App) {
     let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
         return;
     };
-    store.update(cx, |s, cx| {
+    let already_loaded = store.update(cx, |s, cx| {
+        s.line_album_open = false;
+        s.line_media_gallery_open = false;
         s.line_members_open = true;
-        s.line_group_members.clear();
+        let same = s.line_members_chat_id == chat_id && !s.line_group_members.is_empty();
+        if !same {
+            s.line_group_members.clear();
+        }
         cx.notify();
+        same
     });
+    if already_loaded {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { line_core().fetch_group_members(&chat_id).await }).await;
+        let cid_bg = chat_id.clone();
+        let res = spawn_bg(async move { line_core().fetch_group_members(&cid_bg).await }).await;
         match res {
             Ok(Ok(members)) => {
+                let m_cnt = members.len() as i64;
+                if m_cnt > 0 {
+                    line_core().set_conversation_member_count(&chat_id, m_cnt);
+                }
+                let avs: Vec<(String, String)> = members
+                    .iter()
+                    .filter(|m| !m.avatar.trim().is_empty())
+                    .map(|m| (m.mid.clone(), m.avatar.clone()))
+                    .collect();
+                let cid_done = chat_id.clone();
                 let _ = cx.update(|cx| {
                     store.update(cx, |s, cx| {
+                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == cid_done) {
+                            if m_cnt > 0 {
+                                c.member_count = m_cnt;
+                            }
+                        }
+                        s.line_members_chat_id = cid_done;
                         s.line_group_members = members;
                         cx.notify();
                     });
+                    prefetch_line_avatars(store.clone(), avs, cx);
                 });
             }
             Ok(Err(err)) => {
@@ -2292,35 +3007,50 @@ pub fn line_pick_and_upload_album_photo(store: Entity<AppStore>, cx: &mut App) {
             });
         });
         let alb_c = alb.clone();
-        let count = spawn_bg(async move {
+        let (count, first_err) = spawn_bg(async move {
             let mut ok = 0usize;
+            let mut first_err: Option<String> = None;
             for p in paths.into_iter().take(20) {
                 let fname = p
                     .file_name()
                     .and_then(|s| s.to_str())
                     .unwrap_or("photo.jpg")
                     .to_string();
-                if let Ok(bytes) = std::fs::read(&p) {
-                    if line_core()
-                        .upload_album_photo(&alb_c.chat_id, &alb_c.album_id, &bytes, &fname)
-                        .await
-                        .is_ok()
-                    {
-                        ok += 1;
+                match std::fs::read(&p) {
+                    Ok(bytes) => {
+                        match line_core()
+                            .upload_album_photo(&alb_c.chat_id, &alb_c.album_id, &bytes, &fname)
+                            .await
+                        {
+                            Ok(_) => ok += 1,
+                            Err(e) => {
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(format!("Không đọc được ảnh {fname}: {e}"));
+                        }
                     }
                 }
             }
-            ok
+            (ok, first_err)
         })
         .await
-        .unwrap_or(0);
+        .unwrap_or((0, Some("Tác vụ tải ảnh Album bị gián đoạn".into())));
         let _ = cx.update(|cx| {
             store.update(cx, |s, cx| {
-                s.show_toast(
-                    format!("Đã thêm {count} ảnh vào Album '{}'", alb.title),
-                    count == 0,
-                    cx,
-                );
+                let msg = if count > 0 {
+                    format!("Đã thêm {count} ảnh vào Album '{}'", alb.title)
+                } else if let Some(err) = first_err {
+                    err
+                } else {
+                    format!("Không thể thêm ảnh vào Album '{}'", alb.title)
+                };
+                s.show_toast(msg, count == 0, cx);
             });
             line_select_album(store.clone(), alb, cx);
         });
@@ -2337,6 +3067,8 @@ pub fn line_play_album_video(
     let Some(alb) = store.read(cx).line_active_album.clone() else {
         return;
     };
+    let target_oid = photo.oid.clone();
+    let target_ts = photo.shot_time;
     cx.spawn(async move |cx: &mut AsyncApp| {
         let _ = cx.update(|cx| {
             store.update(cx, |s, cx| {
@@ -2351,7 +3083,53 @@ pub fn line_play_album_video(
         .await;
         match res {
             Ok(Ok(path)) => {
-                crate::app::open_local(&path.to_string_lossy());
+                let video_str = path.to_string_lossy().to_string();
+                let _ = cx.update(|cx| {
+                    store.update(cx, |s, cx| {
+                        let thumb_str = s
+                            .line_album_thumbs
+                            .get(&target_oid)
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let mut lb_items: Vec<LightboxItem> = Vec::new();
+                        let mut target_idx = 0usize;
+                        let mut found = false;
+                        for p in &s.line_album_photos {
+                            if p.oid == target_oid {
+                                target_idx = lb_items.len();
+                                found = true;
+                                let mut it = LightboxItem::media(
+                                    video_str.clone(),
+                                    thumb_str.clone(),
+                                    true,
+                                );
+                                it.msg_id = p.oid.clone();
+                                it.ts = p.shot_time;
+                                lb_items.push(it);
+                            } else if !p.is_video {
+                                if let Some(tp) = s.line_album_thumbs.get(&p.oid) {
+                                    let mut it =
+                                        LightboxItem::photo(tp.to_string_lossy().to_string());
+                                    it.msg_id = p.oid.clone();
+                                    it.ts = p.shot_time;
+                                    lb_items.push(it);
+                                }
+                            }
+                        }
+                        if !found {
+                            target_idx = lb_items.len();
+                            let mut it = LightboxItem::media(video_str, thumb_str, true);
+                            it.msg_id = target_oid;
+                            it.ts = target_ts;
+                            lb_items.push(it);
+                        }
+                        s.lightbox = Some(LightboxState {
+                            items: lb_items,
+                            index: target_idx,
+                        });
+                        cx.notify();
+                    });
+                });
             }
             Ok(Err(err)) => {
                 let _ = cx.update(|cx| {
@@ -2514,7 +3292,7 @@ pub fn line_create_group_call_url(store: Entity<AppStore>, cx: &mut App) {
                 .find(|c| &c.id == cid)
                 .map(|c| c.name.clone())
         })
-        .unwrap_or_else(|| "Phòng gọi DPZalo".to_string());
+        .unwrap_or_else(|| "Phòng gọi DPChat".to_string());
     store.update(cx, |s, cx| {
         s.show_toast("Đang tạo đường dẫn phòng gọi nhóm LINE…", false, cx);
     });
@@ -2552,9 +3330,10 @@ pub fn line_create_group_call_url(store: Entity<AppStore>, cx: &mut App) {
 
 // ==================== CHUẨN LINE PC: RAIL TABS, CHAT FOLDERS, MENU CHUỘT PHẢI, LIGHTBOX & CTRL+V ====================
 
-/// Chuyển tab trên thanh Rail khi đang chọn nền tảng LINE: 0 = Tin nhắn, 1 = Danh bạ, 2 = Thông báo.
+/// Chuyển tab trên thanh Rail khi đang chọn nền tảng LINE:
+/// 0 = Tin nhắn, 1 = Danh bạ, 2 = Thông báo, 4 = Tin nhắn thu hồi & Thùng rác.
 pub fn line_set_rail_tab(store: Entity<AppStore>, tab: u8, cx: &mut App) {
-    let (need_sync_contacts, need_seed_notifs) = store.update(cx, |s, cx| {
+    let (need_sync_contacts, need_seed_notifs, need_recalled) = store.update(cx, |s, cx| {
         s.line_rail_tab = tab;
         s.line_left_tab = if tab == 1 { 1 } else { 0 };
         s.close_popovers();
@@ -2565,10 +3344,15 @@ pub fn line_set_rail_tab(store: Entity<AppStore>, tab: u8, cx: &mut App) {
         (
             tab == 1 && s.line_contacts.is_empty(),
             tab == 2 && s.line_notifs.is_empty(),
+            tab == 4,
         )
     });
     if need_sync_contacts {
         line_sync_contacts(store.clone(), cx);
+    }
+    if need_recalled {
+        line_refresh_recalled_and_trash(store.clone(), cx);
+        crate::app::nuc_vault::pull_recalled_silent(store.clone(), cx);
     }
     if need_seed_notifs {
         let core = line_core();
@@ -2604,7 +3388,7 @@ pub fn line_set_chat_filter(store: Entity<AppStore>, filter: u8, cx: &mut App) {
     });
 }
 
-/// Mở ảnh trong Album LINE trực tiếp bằng Lightbox nội bộ của DPZalo (hỗ trợ lướt toàn bộ ảnh trong Album).
+/// Mở ảnh trong Album LINE trực tiếp bằng Lightbox nội bộ của DPChat (hỗ trợ lướt toàn bộ ảnh trong Album).
 pub fn line_open_album_photo_lightbox(
     store: Entity<AppStore>,
     clicked_oid: String,
@@ -2622,7 +3406,10 @@ pub fn line_open_album_photo_lightbox(
                 if p.oid == clicked_oid {
                     found_idx = list.len();
                 }
-                list.push(LightboxItem::photo(path.to_string_lossy().to_string()));
+                let mut it = LightboxItem::photo(path.to_string_lossy().to_string());
+                it.msg_id = p.oid.clone();
+                it.ts = p.shot_time;
+                list.push(it);
             }
         }
         (list, found_idx)
@@ -2704,94 +3491,152 @@ pub fn line_copy_image_to_clipboard(
     .detach();
 }
 
-/// Dán ảnh trực tiếp từ Clipboard Windows (`Ctrl+V`) và gửi mã hoá E2EE vào phòng chat LINE đang mở.
-pub fn line_try_paste_clipboard_image(store: Entity<AppStore>, cx: &mut App) -> bool {
-    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
-        return false;
-    };
-    let Ok(mut cb) = arboard::Clipboard::new() else {
-        return false;
-    };
-    let Ok(img_data) = cb.get_image() else {
-        return false;
-    };
-    let w = img_data.width as u32;
-    let h = img_data.height as u32;
-    let rgba = img_data.bytes.into_owned();
-    if w == 0 || h == 0 || rgba.is_empty() {
-        return false;
+/// Đưa danh sách ảnh / video / tệp vào thanh xem trước chờ gửi của khung chat LINE (tối đa 10 mục).
+pub fn line_queue_pending_files(store: Entity<AppStore>, paths: Vec<PathBuf>, cx: &mut App) {
+    if paths.is_empty() || store.read(cx).line_active_chat.is_none() {
+        return;
     }
     store.update(cx, |s, cx| {
-        s.show_toast("Đang mã hoá E2EE & gửi ảnh từ Clipboard sang LINE…", false, cx);
+        let mut added = 0usize;
+        let mut skipped_dirs = 0usize;
+        for p in paths {
+            if s.line_pending_attachments.len() >= 10 {
+                s.show_toast("Tối đa 10 ảnh/video/tệp trong một lượt gửi LINE", false, cx);
+                break;
+            }
+            if p.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
+            if !p.is_file() {
+                continue;
+            }
+            let path_str = p.to_string_lossy().to_string();
+            if s.line_pending_attachments.iter().any(|x| x.path == path_str) {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let is_image = crate::app::is_image_file_path(&path_str);
+            let preview_url = if is_image {
+                path_str.clone()
+            } else {
+                String::new()
+            };
+            s.line_pending_attachments
+                .push(crate::app::types::PendingAttachment {
+                    path: path_str,
+                    name,
+                    preview_url,
+                    is_image,
+                });
+            added += 1;
+        }
+        if added > 0 {
+            cx.notify();
+        }
+        if skipped_dirs > 0 {
+            s.show_toast(
+                "Không hỗ trợ dán/kéo thư mục trực tiếp — hãy chọn tệp hoặc nén .zip",
+                true,
+                cx,
+            );
+        }
     });
+}
+
+/// Xoá một tệp khỏi hàng chờ đính kèm của LINE.
+pub fn line_remove_pending_attachment(store: Entity<AppStore>, path: &str, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        let before = s.line_pending_attachments.len();
+        s.line_pending_attachments.retain(|x| x.path != path);
+        if s.line_pending_attachments.len() != before {
+            cx.notify();
+        }
+    });
+}
+
+/// Xoá toàn bộ tệp đang chờ gửi trong khung chat LINE.
+pub fn line_clear_pending_attachments(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        if !s.line_pending_attachments.is_empty() {
+            s.line_pending_attachments.clear();
+            cx.notify();
+        }
+    });
+}
+
+/// Đọc ảnh / video / tệp từ Clipboard hệ thống ở luồng nền và đưa vào thanh xem trước chờ gửi của LINE.
+pub fn line_paste_clipboard_media(store: Entity<AppStore>, cx: &mut App) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        return;
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let cid = chat_id.clone();
         let res = spawn_bg(async move {
-            let buf = image::RgbaImage::from_raw(w, h, rgba)
-                .ok_or_else(|| "Dữ liệu ảnh Clipboard không hợp lệ".to_string())?;
-            let mut jpg_bytes = Vec::new();
-            image::DynamicImage::ImageRgba8(buf)
-                .to_rgb8()
-                .write_to(
-                    &mut std::io::Cursor::new(&mut jpg_bytes),
-                    image::ImageFormat::Jpeg,
-                )
-                .map_err(|e| format!("Lỗi nén ảnh Clipboard sang JPG: {e}"))?;
-            let msg = line_core()
-                .send_image_bytes(&cid, &jpg_bytes, "clipboard.jpg")
-                .await?;
-            let cache_dir = line_core().line_dir.join("media-cache");
-            let _ = std::fs::create_dir_all(&cache_dir);
-            let clean_id: String = msg
-                .id
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                        c
-                    } else {
-                        '_'
-                    }
-                })
-                .take(64)
-                .collect();
-            let cache_p = cache_dir.join(format!("img_{clean_id}.jpg"));
-            let _ = std::fs::write(&cache_p, &jpg_bytes);
-            Ok::<(line_app::LineMessage, std::path::PathBuf), String>((msg, cache_p))
+            tokio::task::spawn_blocking(crate::app::read_clipboard_media)
+                .await
+                .ok()
+                .flatten()
         })
-        .await;
-        match res {
-            Ok(Ok((msg, cache_p))) => {
+        .await
+        .ok()
+        .flatten();
+        if let Some(paths) = res {
+            if !paths.is_empty() {
+                let pb_list: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
                 let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.line_media_thumbs.insert(msg.id.clone(), cache_p);
-                        if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
-                            s.line_messages.push(msg.clone());
-                            s.line_scroll_seq = s.line_scroll_seq.wrapping_add(1);
-                        }
-                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
-                            c.last_text = "[Hình ảnh]".into();
-                            c.last_ts = msg.ts;
-                        }
-                        s.show_toast("Đã gửi ảnh từ Clipboard sang LINE", false, cx);
-                        cx.notify();
-                    });
-                });
-            }
-            Ok(Err(err)) => {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| s.show_toast(err, true, cx));
-                });
-            }
-            Err(e) => {
-                let _ = cx.update(|cx| {
-                    store.update(cx, |s, cx| {
-                        s.show_toast(format!("Lỗi gửi ảnh Clipboard: {e}"), true, cx)
-                    });
+                    if store.read(cx).line_active_chat.as_deref() == Some(chat_id.as_str()) {
+                        line_queue_pending_files(store, pb_list, cx);
+                    }
                 });
             }
         }
     })
     .detach();
+}
+
+/// Gửi đồng thời toàn bộ ảnh / video / tệp đang chờ (nếu có) và nội dung văn bản (nếu có) vào LINE.
+pub fn line_send_pending_and_text(
+    store: Entity<AppStore>,
+    text: String,
+    mentions: Vec<line_app::LineMentionTarget>,
+    cx: &mut App,
+) {
+    let pending: Vec<PathBuf> = store.update(cx, |s, cx| {
+        let list = s
+            .line_pending_attachments
+            .drain(..)
+            .map(|a| PathBuf::from(a.path))
+            .collect::<Vec<_>>();
+        if !list.is_empty() {
+            cx.notify();
+        }
+        list
+    });
+    if !pending.is_empty() {
+        line_send_dropped_files(store.clone(), pending, cx);
+    }
+    if !text.trim().is_empty() {
+        line_send_text_with_mentions(store, text, mentions, cx);
+    }
+}
+
+/// Dán trực tiếp ảnh / video / tệp từ Clipboard Windows (`Ctrl+V`) vào thanh xem trước khung chat LINE.
+pub fn line_try_paste_clipboard_image(store: Entity<AppStore>, cx: &mut App) -> bool {
+    if store.read(cx).line_active_chat.is_none() {
+        return false;
+    }
+    let Some(paths) = crate::app::read_clipboard_media() else {
+        return false;
+    };
+    if paths.is_empty() {
+        return false;
+    }
+    let pb_list: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    line_queue_pending_files(store, pb_list, cx);
     true
 }
 
@@ -2848,12 +3693,104 @@ pub fn line_announce_message(
     });
 }
 
-/// Xoá tin nhắn chỉ ở phía máy cục bộ (`line.db`).
+/// Xoá mềm tin nhắn ở phía máy cục bộ (`line.db` -> chuyển vào Thùng rác LINE)
+/// và cập nhật ngay danh sách hội thoại bên trái.
 pub fn line_delete_message_local(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
-    line_core().delete_message_local(&msg_id);
+    let core = line_core();
+    let _ = core.delete_message_local(&msg_id);
+    let convs = core.db.list_conversations();
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let recalled = core.list_recalled_messages(200);
+    let trashed = core.list_trashed_messages(200);
     store.update(cx, |s, cx| {
         s.line_messages.retain(|m| m.id != msg_id);
-        s.show_toast("Đã xoá tin nhắn ở phía máy này", false, cx);
+        s.line_conversations = convs;
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        s.line_recalled_msgs = recalled;
+        s.line_trashed_msgs = trashed;
+        s.show_toast("Đã chuyển tin nhắn vào Thùng rác LINE", false, cx);
+        cx.notify();
+    });
+}
+
+/// Làm mới danh sách Tin nhắn thu hồi & Thùng rác LINE từ `line.db`.
+pub fn line_refresh_recalled_and_trash(store: Entity<AppStore>, cx: &mut App) {
+    let core = line_core();
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let recalled = core.list_recalled_messages(200);
+    let trashed = core.list_trashed_messages(200);
+    store.update(cx, |s, cx| {
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        s.line_recalled_msgs = recalled;
+        s.line_trashed_msgs = trashed;
+        cx.notify();
+    });
+}
+
+pub fn line_set_trash_sub_tab(store: Entity<AppStore>, sub_tab: u8, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_trash_sub_tab = sub_tab;
+        cx.notify();
+    });
+}
+
+/// Khôi phục tin nhắn LINE từ Thùng rác về lại phòng chat.
+pub fn line_restore_message_local(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
+    let core = line_core();
+    core.restore_message_local(&msg_id);
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let recalled = core.list_recalled_messages(200);
+    let trashed = core.list_trashed_messages(200);
+    let active_cid = store.read(cx).line_active_chat.clone();
+    let refreshed_active = active_cid.as_deref().map(|cid| core.db.messages_for(cid, 200));
+    let prefetch_pair = active_cid.clone().zip(refreshed_active.clone());
+    store.update(cx, |s, cx| {
+        if let Some(msgs) = refreshed_active {
+            s.line_messages = msgs;
+        }
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        s.line_recalled_msgs = recalled;
+        s.line_trashed_msgs = trashed;
+        s.show_toast("Đã khôi phục tin nhắn LINE từ Thùng rác", false, cx);
+        cx.notify();
+    });
+    if let Some((cid, msgs)) = prefetch_pair {
+        prefetch_line_chat_media(store, cid, msgs, cx);
+    }
+}
+
+/// Xoá vĩnh viễn 1 tin nhắn khỏi Thùng rác cục bộ LINE.
+pub fn line_purge_message_local(store: Entity<AppStore>, msg_id: String, cx: &mut App) {
+    let core = line_core();
+    core.purge_message_local(&msg_id);
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let recalled = core.list_recalled_messages(200);
+    let trashed = core.list_trashed_messages(200);
+    store.update(cx, |s, cx| {
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        s.line_recalled_msgs = recalled;
+        s.line_trashed_msgs = trashed;
+        s.show_toast("Đã xoá vĩnh viễn tin nhắn khỏi máy", false, cx);
+        cx.notify();
+    });
+}
+
+/// Dọn sạch toàn bộ Thùng rác cục bộ LINE.
+pub fn line_clear_trash_local(store: Entity<AppStore>, cx: &mut App) {
+    let core = line_core();
+    core.clear_trash_local();
+    let (rc, tc) = core.recalled_and_trash_counts();
+    let recalled = core.list_recalled_messages(200);
+    store.update(cx, |s, cx| {
+        s.line_recalled_count = rc;
+        s.line_trash_count = tc;
+        s.line_recalled_msgs = recalled;
+        s.line_trashed_msgs.clear();
+        s.show_toast("Đã dọn sạch Thùng rác LINE", false, cx);
         cx.notify();
     });
 }
@@ -2895,6 +3832,57 @@ pub fn line_hide_chat(store: Entity<AppStore>, chat_id: String, cx: &mut App) {
     });
 }
 
+/// Dọn bộ đệm ảnh/video/album cục bộ của LINE (`media-cache`, `album-cache`) trên luồng nền,
+/// giữ nguyên hoàn toàn `line.db`, phiên đăng nhập và lịch sử tin nhắn.
+pub fn line_clear_media_cache(store: Entity<AppStore>, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let freed_bytes = spawn_bg(async move {
+            let line_dir = line_core().line_dir;
+            let mut total: u64 = 0;
+            for sub in ["media-cache", "album-cache", "avatar-cache"] {
+                let p = line_dir.join(sub);
+                if p.is_dir() {
+                    total = total.saturating_add(dir_size_bytes(&p));
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            }
+            total
+        })
+        .await
+        .unwrap_or(0);
+        let mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.line_media_thumbs.clear();
+                s.line_album_thumbs.clear();
+                s.show_toast(
+                    format!("Đã dọn bộ đệm media LINE (giải phóng {mb:.1} MB, giữ nguyên tin nhắn)"),
+                    false,
+                    cx,
+                );
+                cx.notify();
+            });
+        });
+    })
+    .detach();
+}
+
+fn dir_size_bytes(dir: &std::path::Path) -> u64 {
+    let mut sum = 0u64;
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            sum = sum.saturating_add(dir_size_bytes(&p));
+        } else if let Ok(md) = entry.metadata() {
+            sum = sum.saturating_add(md.len());
+        }
+    }
+    sum
+}
+
 /// Xoá lịch sử tin nhắn cục bộ của một phòng chat trong `line.db`.
 pub fn line_clear_chat_local(store: Entity<AppStore>, chat_id: String, cx: &mut App) {
     let core = line_core();
@@ -2908,4 +3896,712 @@ pub fn line_clear_chat_local(store: Entity<AppStore>, chat_id: String, cx: &mut 
         s.show_toast("Đã xoá lịch sử cục bộ của phòng chat trên máy này", false, cx);
         cx.notify();
     });
+}
+
+/// Mở trực tiếp phòng Keep Memo cá nhân của tài khoản LINE đang đăng nhập.
+pub fn line_open_keep_memo(store: Entity<AppStore>, cx: &mut App) {
+    let my_mid = line_core()
+        .current_session()
+        .map(|s| s.mid)
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| {
+            store
+                .read(cx)
+                .line_profile
+                .as_ref()
+                .map(|p| p.mid.clone())
+                .filter(|m| !m.trim().is_empty())
+        });
+    let Some(mid) = my_mid else {
+        store.update(cx, |s, cx| {
+            s.show_toast("Chưa xác định được tài khoản Keep Memo LINE", true, cx);
+        });
+        return;
+    };
+    let conv = line_app::LineConversation {
+        id: mid.clone(),
+        name: "Keep Memo".to_string(),
+        avatar: String::new(),
+        is_group: false,
+        last_text: "Ghi chú cá nhân, ảnh, video và liên kết của bạn".to_string(),
+        last_ts: 0,
+        unread: 0,
+        pinned: false,
+        muted: false,
+        hidden: false,
+        announced_msg_id: String::new(),
+        announced_text: String::new(),
+        member_count: 0,
+    };
+    let core = line_core();
+    core.db.upsert_conversations(std::slice::from_ref(&conv));
+    let convs = core.db.list_conversations();
+    store.update(cx, |s, cx| {
+        s.line_conversations = convs;
+        s.line_rail_tab = 0;
+        s.line_left_tab = 0;
+        s.close_popovers();
+        cx.notify();
+    });
+    line_select_chat(store, mid, cx);
+}
+
+/// Xuất toàn bộ lịch sử tin nhắn cục bộ của phòng chat LINE đang mở ra tệp `.txt` UTF-8.
+pub fn line_export_chat_txt(store: Entity<AppStore>, cx: &mut App) {
+    let (chat_id, chat_name, default_dir) = {
+        let s = store.read(cx);
+        let Some(cid) = s.line_active_chat.clone() else {
+            return;
+        };
+        let cname = s
+            .line_conversations
+            .iter()
+            .find(|c| c.id == cid)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| cid.clone());
+        let ddir = if !s.shell_settings.download_dir.trim().is_empty() {
+            std::path::PathBuf::from(s.shell_settings.download_dir.trim())
+        } else {
+            std::env::var_os("USERPROFILE")
+                .map(|p| std::path::PathBuf::from(p).join("Downloads"))
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+        };
+        (cid, cname, ddir)
+    };
+    let safe_name: String = chat_name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let suggested = format!("LINE_{}.txt", safe_name.trim());
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Some(save_path) =
+            crate::app::save_file_dialog_native("Lưu lịch sử hội thoại LINE (.txt)", &default_dir, &suggested)
+                .await
+        else {
+            return;
+        };
+        let cid_bg = chat_id.clone();
+        let title_bg = chat_name.clone();
+        let path_bg = save_path.clone();
+        let res = spawn_bg(async move {
+            let msgs = line_core().db.messages_for(&cid_bg, 50_000);
+            let mut out = format!("=== Lịch sử hội thoại LINE: {title_bg} ===\r\n");
+            out.push_str(&format!("Tổng số tin nhắn: {}\r\n\r\n", msgs.len()));
+            let off = time::UtcOffset::current_local_offset()
+                .unwrap_or_else(|_| time::UtcOffset::from_hms(7, 0, 0).unwrap());
+            for m in &msgs {
+                let ts_str = if m.ts > 0 {
+                    time::OffsetDateTime::from_unix_timestamp(m.ts / 1000)
+                        .map(|u| {
+                            let d = u.to_offset(off);
+                            format!(
+                                "{:04}-{:02}-{:02} {:02}:{:02}",
+                                d.year(),
+                                d.month() as u8,
+                                d.day(),
+                                d.hour(),
+                                d.minute()
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let sender = if m.mine {
+                    "Bạn"
+                } else if !m.sender_name.trim().is_empty() {
+                    m.sender_name.as_str()
+                } else {
+                    title_bg.as_str()
+                };
+                let body = if m.unsent {
+                    "[Tin nhắn đã thu hồi]"
+                } else {
+                    m.text.as_str()
+                };
+                out.push_str(&format!("[{ts_str}] {sender}: {body}\r\n"));
+            }
+            std::fs::write(&path_bg, out.as_bytes())
+                .map_err(|e| format!("Không ghi được tệp: {e}"))?;
+            Ok::<usize, String>(msgs.len())
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(n)) => s.show_toast(
+                    format!("Đã lưu {n} tin nhắn ra {}", save_path.display()),
+                    false,
+                    cx,
+                ),
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Lỗi lưu hội thoại: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Đảo thứ tự sắp xếp danh sách hội thoại LINE: 0 = Mới nhất, 1 = Chưa đọc lên đầu.
+pub fn line_toggle_chat_sort(store: Entity<AppStore>, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_chat_sort_mode = if s.line_chat_sort_mode == 0 { 1 } else { 0 };
+        let msg = if s.line_chat_sort_mode == 1 {
+            "Sắp xếp LINE: Tin chưa đọc lên đầu"
+        } else {
+            "Sắp xếp LINE: Thời gian mới nhất"
+        };
+        s.show_toast(msg, false, cx);
+        cx.notify();
+    });
+}
+
+/// Bật/tắt thanh tìm kiếm tin nhắn ngay bên trong phòng chat LINE đang mở.
+pub fn line_toggle_chat_search(store: Entity<AppStore>, open: bool, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_chat_search_open = open;
+        if !open {
+            s.line_chat_search_q.clear();
+            s.line_chat_search_idx = 0;
+        }
+        cx.notify();
+    });
+}
+
+// ==================== PHA 2 (v3.2.0): KÉO-THẢ, QUẢN TRỊ NHÓM, ALBUM & STICKER LINE ====================
+
+/// Gửi nhiều ảnh / video / tệp được kéo–thả từ Windows Explorer vào phòng chat LINE (ưu tiên mã hoá E2EE).
+pub fn line_send_dropped_files(store: Entity<AppStore>, paths: Vec<PathBuf>, cx: &mut App) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        return;
+    };
+    let valid: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
+    if valid.is_empty() {
+        return;
+    }
+    let total = valid.len();
+    store.update(cx, |s, cx| {
+        s.show_toast(
+            format!("Đang gửi {total} tệp sang LINE (E2EE)…"),
+            false,
+            cx,
+        );
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let res = spawn_bg(async move {
+            let core = line_core();
+            let cache_dir = core.line_dir.join("media-cache");
+            let _ = std::fs::create_dir_all(&cache_dir);
+            let mut sent_items: Vec<(line_app::LineMessage, Option<PathBuf>)> = Vec::new();
+            for path in valid {
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| format!("Không đọc được tệp {}: {e}", path.display()))?;
+                if bytes.is_empty() {
+                    continue;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string();
+                let ext = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "bmp") {
+                    let jpg_bytes = if ext == "jpg" || ext == "jpeg" {
+                        bytes
+                    } else if let Ok(img) = image::load_from_memory(&bytes) {
+                        let mut out = Vec::new();
+                        let _ = img
+                            .to_rgb8()
+                            .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Jpeg);
+                        if out.is_empty() { bytes } else { out }
+                    } else {
+                        bytes
+                    };
+                    let msg = core.send_image_bytes(&cid, &jpg_bytes, &fname).await?;
+                    let clean_id: String = msg
+                        .id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .take(64)
+                        .collect();
+                    let cache_p = cache_dir.join(format!("img_{clean_id}.jpg"));
+                    let _ = std::fs::write(&cache_p, &jpg_bytes);
+                    sent_items.push((msg, Some(cache_p)));
+                } else {
+                    let is_video = crate::app::is_video_file_path(&path.to_string_lossy());
+                    let msg = core
+                        .send_file_or_video_bytes(&cid, is_video, &bytes, &fname, None)
+                        .await?;
+                    sent_items.push((msg, None));
+                }
+            }
+            Ok::<_, String>(sent_items)
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(sent_items)) => {
+                    let count = sent_items.len();
+                    for (msg, cache_opt) in sent_items {
+                        if let Some(cp) = cache_opt {
+                            s.line_media_thumbs.insert(msg.id.clone(), cp);
+                        }
+                        if s.line_active_chat.as_deref() == Some(chat_id.as_str())
+                            && !s.line_messages.iter().any(|m| m.id == msg.id)
+                        {
+                            s.line_messages.push(msg.clone());
+                            s.line_scroll_seq = s.line_scroll_seq.wrapping_add(1);
+                        }
+                        if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
+                            c.last_text = msg.text.clone();
+                            c.last_ts = msg.ts;
+                        }
+                    }
+                    s.show_toast(format!("Đã gửi {count} tệp lên LINE thành công!"), false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Lỗi gửi tệp kéo–thả LINE: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Nạp danh sách Sticker gần đây và tải trước PNG (tối đa 4 luồng) cho tab gói Sticker đang chọn.
+pub fn line_load_sticker_picker(store: Entity<AppStore>, tab_idx: usize, cx: &mut App) {
+    let core = line_core();
+    let recent = core.list_recent_stickers(24);
+    let mut ids_to_check: Vec<String> = Vec::new();
+    if tab_idx == 1 {
+        for it in &recent {
+            ids_to_check.push(it.stk_id.clone());
+        }
+    } else if tab_idx >= 2 {
+        if let Some(pack) = line_app::DEFAULT_LINE_STICKER_PACKS.get(tab_idx - 2) {
+            for sid in pack.stk_ids {
+                ids_to_check.push((*sid).to_string());
+            }
+        }
+    }
+    let mut disk_hits: Vec<(String, PathBuf)> = Vec::new();
+    let mut to_dl: Vec<String> = Vec::new();
+    let existing: HashSet<String> = store.read(cx).line_sticker_thumbs.keys().cloned().collect();
+    for sid in ids_to_check {
+        if existing.contains(&sid) {
+            continue;
+        }
+        if let Some(p) = core.existing_cached_sticker_path(&sid) {
+            disk_hits.push((sid, p));
+        } else {
+            let mut inf = line_stk_inflight()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if inf.insert(sid.clone()) {
+                to_dl.push(sid);
+            }
+        }
+    }
+    store.update(cx, |s, cx| {
+        s.line_recent_stickers = recent;
+        for (sid, p) in disk_hits {
+            s.line_sticker_thumbs.insert(sid, p);
+        }
+        cx.notify();
+    });
+    for sid in to_dl {
+        let st = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let res = spawn_bg(async move {
+                let _permit = line_stk_sem().acquire_owned().await.ok()?;
+                let r = line_core().cache_sticker_png(&sid).await.ok();
+                if let Ok(mut inf) = line_stk_inflight().lock() {
+                    inf.remove(&sid);
+                }
+                r.map(|p| (sid, p))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some((k, path)) = res {
+                let _ = cx.update(|cx| {
+                    st.update(cx, |s, cx| {
+                        s.line_sticker_thumbs.insert(k, path);
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+}
+
+/// Gửi một Sticker LINE vào phòng chat đang mở.
+pub fn line_send_sticker(
+    store: Entity<AppStore>,
+    pkg_id: String,
+    stk_id: String,
+    stk_ver: String,
+    cx: &mut App,
+) {
+    let Some(chat_id) = store.read(cx).line_active_chat.clone() else {
+        return;
+    };
+    let cached_png = store.read(cx).line_sticker_thumbs.get(&stk_id).cloned();
+    store.update(cx, |s, cx| {
+        s.line_emoji_open = false;
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let sid_bg = stk_id.clone();
+        let res = spawn_bg(async move {
+            let core = line_core();
+            let msg = core.send_sticker(&cid, &pkg_id, &sid_bg, &stk_ver).await?;
+            let png = match cached_png {
+                Some(p) if p.is_file() => Some(p),
+                _ => core.cache_sticker_png(&sid_bg).await.ok(),
+            };
+            let recent = core.list_recent_stickers(24);
+            Ok::<_, String>((msg, png, recent))
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok((msg, png_opt, recent))) => {
+                    s.line_recent_stickers = recent;
+                    if let Some(p) = png_opt {
+                        s.line_sticker_thumbs.insert(stk_id.clone(), p.clone());
+                        s.line_media_thumbs.insert(msg.id.clone(), p);
+                    }
+                    if s.line_active_chat.as_deref() == Some(chat_id.as_str())
+                        && !s.line_messages.iter().any(|m| m.id == msg.id)
+                    {
+                        s.line_messages.push(msg.clone());
+                        s.line_scroll_seq = s.line_scroll_seq.wrapping_add(1);
+                    }
+                    if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
+                        c.last_text = "[Nhãn dán]".into();
+                        c.last_ts = msg.ts;
+                    }
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Gửi Sticker LINE lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Tạo nhóm chat LINE mới từ danh bạ đã chọn.
+pub fn line_create_group(
+    store: Entity<AppStore>,
+    name: String,
+    member_mids: Vec<String>,
+    cx: &mut App,
+) {
+    let clean = name.trim().to_string();
+    if clean.is_empty() {
+        store.update(cx, |s, cx| {
+            s.show_toast("Vui lòng nhập tên nhóm LINE", true, cx)
+        });
+        return;
+    }
+    store.update(cx, |s, cx| {
+        s.show_toast(format!("Đang tạo nhóm LINE «{clean}»…"), false, cx);
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move { line_core().create_group(&clean, &member_mids).await }).await;
+        let _ = cx.update(|cx| {
+            let mut open_cid: Option<String> = None;
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(conv)) => {
+                    open_cid = Some(conv.id.clone());
+                    s.line_new_chat_open = false;
+                    s.line_conversations.retain(|c| c.id != conv.id);
+                    s.line_conversations.insert(0, conv.clone());
+                    s.show_toast(format!("Đã tạo nhóm LINE «{}» thành công!", conv.name), false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Tạo nhóm LINE lỗi: {e}"), true, cx),
+            });
+            if let Some(cid) = open_cid {
+                line_select_chat(store.clone(), cid, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Mời thêm thành viên vào nhóm LINE đang mở.
+pub fn line_invite_group_members(
+    store: Entity<AppStore>,
+    chat_id: String,
+    member_mids: Vec<String>,
+    cx: &mut App,
+) {
+    if member_mids.is_empty() {
+        store.update(cx, |s, cx| {
+            s.show_toast("Hãy chọn ít nhất 1 người để mời vào nhóm", true, cx)
+        });
+        return;
+    }
+    let cnt = member_mids.len();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let res = spawn_bg(async move {
+            line_core().invite_group_members(&cid, &member_mids).await
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            let mut ok = false;
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    ok = true;
+                    s.line_invite_modal_open = false;
+                    s.show_toast(format!("Đã mời {cnt} thành viên vào nhóm LINE!"), false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Mời thành viên nhóm lỗi: {e}"), true, cx),
+            });
+            if ok {
+                line_open_group_members(store.clone(), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Mời một thành viên ra khỏi nhóm LINE.
+pub fn line_remove_group_member(
+    store: Entity<AppStore>,
+    chat_id: String,
+    member_mid: String,
+    member_name: String,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let mid_bg = member_mid.clone();
+        let res =
+            spawn_bg(async move { line_core().remove_group_member(&cid, &mid_bg).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_group_members.retain(|m| m.mid != member_mid);
+                    s.show_toast(
+                        format!("Đã mời «{member_name}» ra khỏi nhóm LINE"),
+                        false,
+                        cx,
+                    );
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Mời thành viên ra khỏi nhóm lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Đổi tên nhóm LINE.
+pub fn line_rename_group(
+    store: Entity<AppStore>,
+    chat_id: String,
+    new_name: String,
+    cx: &mut App,
+) {
+    let clean = new_name.trim().to_string();
+    if clean.is_empty() {
+        store.update(cx, |s, cx| s.show_toast("Tên nhóm không được để trống", true, cx));
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let nm = clean.clone();
+        let res = spawn_bg(async move { line_core().rename_group(&cid, &nm).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_rename_group_modal = None;
+                    if let Some(c) = s.line_conversations.iter_mut().find(|x| x.id == chat_id) {
+                        c.name = clean.clone();
+                    }
+                    s.show_toast(format!("Đã đổi tên nhóm thành «{clean}»"), false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Đổi tên nhóm LINE lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Xác nhận rời khỏi nhóm LINE.
+pub fn line_leave_group_confirmed(store: Entity<AppStore>, chat_id: String, cx: &mut App) {
+    store.update(cx, |s, cx| {
+        s.line_leave_confirm = None;
+        s.line_members_open = false;
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let res = spawn_bg(async move { line_core().leave_group(&cid).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_conversations.retain(|c| c.id != chat_id);
+                    if s.line_active_chat.as_deref() == Some(chat_id.as_str()) {
+                        s.line_active_chat = None;
+                        s.line_messages.clear();
+                    }
+                    s.show_toast("Đã rời khỏi nhóm LINE", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Rời nhóm LINE thất bại: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Đổi tên một Album ảnh LINE.
+pub fn line_rename_album(
+    store: Entity<AppStore>,
+    chat_id: String,
+    album_id: String,
+    new_title: String,
+    cx: &mut App,
+) {
+    let clean = new_title.trim().to_string();
+    if clean.is_empty() {
+        store.update(cx, |s, cx| s.show_toast("Tên Album không được để trống", true, cx));
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let aid = album_id.clone();
+        let ttl = clean.clone();
+        let res =
+            spawn_bg(async move { line_core().rename_album(&cid, &aid, &ttl).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_rename_album_modal = None;
+                    if let Some(ref mut a) = s.line_active_album {
+                        if a.album_id == album_id {
+                            a.title = clean.clone();
+                        }
+                    }
+                    if let Some(a) = s.line_albums.iter_mut().find(|x| x.album_id == album_id) {
+                        a.title = clean.clone();
+                    }
+                    s.show_toast(format!("Đã đổi tên Album thành «{clean}»"), false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Đổi tên Album lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Xác nhận xoá hoàn toàn một Album ảnh LINE.
+pub fn line_delete_album_confirmed(
+    store: Entity<AppStore>,
+    chat_id: String,
+    album_id: String,
+    cx: &mut App,
+) {
+    store.update(cx, |s, cx| {
+        s.line_delete_album_confirm = None;
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let cid = chat_id.clone();
+        let aid = album_id.clone();
+        let res = spawn_bg(async move { line_core().delete_album(&cid, &aid).await }).await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_albums.retain(|a| a.album_id != album_id);
+                    if s.line_active_album.as_ref().map(|a| a.album_id.as_str())
+                        == Some(album_id.as_str())
+                    {
+                        s.line_active_album = None;
+                        s.line_album_photos.clear();
+                    }
+                    s.show_toast("Đã xoá Album ảnh LINE", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Xoá Album LINE lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
+}
+
+/// Xoá một ảnh/video khỏi Album LINE đang mở.
+pub fn line_delete_album_photo(
+    store: Entity<AppStore>,
+    photo: line_app::LineAlbumPhoto,
+    cx: &mut App,
+) {
+    let Some(alb) = store.read(cx).line_active_album.clone() else {
+        return;
+    };
+    let pid = if photo.id.is_empty() {
+        photo.oid.clone()
+    } else {
+        photo.id.clone()
+    };
+    let oid = photo.oid.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let res = spawn_bg(async move {
+            line_core()
+                .delete_album_photo(&alb.chat_id, &alb.album_id, &pid)
+                .await
+        })
+        .await;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| match res {
+                Ok(Ok(())) => {
+                    s.line_album_photos.retain(|p| p.oid != oid);
+                    s.line_album_thumbs.remove(&oid);
+                    if let Some(ref mut a) = s.line_active_album {
+                        a.photo_count = a.photo_count.saturating_sub(1);
+                    }
+                    s.show_toast("Đã xoá ảnh khỏi Album LINE", false, cx);
+                    cx.notify();
+                }
+                Ok(Err(err)) => s.show_toast(err, true, cx),
+                Err(e) => s.show_toast(format!("Xoá ảnh Album lỗi: {e}"), true, cx),
+            });
+        });
+    })
+    .detach();
 }

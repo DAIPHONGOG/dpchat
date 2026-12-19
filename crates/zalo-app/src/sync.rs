@@ -749,7 +749,7 @@ fn device_name() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .or_else(|| std::env::var("USER").ok())
-        .unwrap_or_else(|| "DPZalo".into())
+        .unwrap_or_else(|| "DPChat".into())
 }
 
 async fn friend_info_map(core: &AppCore) -> HashMap<String, Friend> {
@@ -893,8 +893,14 @@ pub fn spawn_silent_startup_sync(core: Arc<AppCore>, expected_uid: String, reaso
         if core.current_uid().as_deref() != Some(expected_uid.as_str()) || !core.ws_ready() {
             return;
         }
-        // Chờ ngắn để `open_queues` đẩy xong các gói mở queue ban đầu trên WS.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        // Khi vừa khởi động (`startup`), nhường 3 giây cho lượt `load_threads` đầu tiên hoàn tất êm ái
+        // (tránh tranh chấp khóa SQLite và tránh kéo trùng nhóm vừa được `threads()` đồng bộ).
+        let warmup_delay = if reason == "startup" {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(700)
+        };
+        tokio::time::sleep(warmup_delay).await;
         if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
             return;
         }
@@ -913,7 +919,8 @@ pub fn spawn_silent_startup_sync(core: Arc<AppCore>, expected_uid: String, reaso
         let _ = core.request_old_reactions_with_cooldown(false, Duration::ZERO);
         let _ = core.request_old_reactions_with_cooldown(true, Duration::ZERO);
 
-        // 2. Kéo bù lịch sử tối đa 12 nhóm hoạt động gần nhất qua `/api/group/history`.
+        // 2. Kéo bù lịch sử tối đa 12 nhóm hoạt động gần nhất qua `/api/group/history`
+        // (bỏ qua nhóm vừa được `threads()` kéo trong cooldown và đặt trần 6s mỗi nhóm).
         let recent_groups: Vec<String> = {
             let db = core.db.clone();
             tokio::task::spawn_blocking(move || {
@@ -933,7 +940,18 @@ pub fn spawn_silent_startup_sync(core: Arc<AppCore>, expected_uid: String, reaso
             if core.current_uid().as_deref() != Some(expected_uid.as_str()) {
                 return;
             }
-            if matches!(core.sync_group_history_once(&gid, 40).await, Ok(true)) {
+            if core.group_hist_cooling(&gid) {
+                continue;
+            }
+            core.mark_group_hist(&gid);
+            if matches!(
+                tokio::time::timeout(
+                    Duration::from_secs(6),
+                    core.sync_group_history_once(&gid, 40),
+                )
+                .await,
+                Ok(Ok(true))
+            ) {
                 group_updated += 1;
             }
             tokio::time::sleep(Duration::from_millis(120)).await;

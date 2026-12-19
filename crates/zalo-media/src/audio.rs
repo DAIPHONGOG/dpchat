@@ -203,8 +203,8 @@ context.modules = [
         audio.channels = 1
         audio.position = [ MONO ]
         capture.props  = { node.name = "@TAG@.capture" node.passive = true node.force-quantum = 256 @MIC@ }
-        source.props   = { node.name = "@TAG@_source" node.description = "DPZalo call microphone (AEC)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
-        sink.props     = { node.name = "@TAG@_sink" node.description = "DPZalo call speaker (AEC reference)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
+        source.props   = { node.name = "@TAG@_source" node.description = "DPChat call microphone (AEC)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
+        sink.props     = { node.name = "@TAG@_sink" node.description = "DPChat call speaker (AEC reference)" node.force-quantum = 256 priority.session = 0 priority.driver = 0 }
         playback.props = { node.name = "@TAG@.playback" node.passive = true node.force-quantum = 256 @SPEAKER@ }
       }
     }
@@ -309,7 +309,7 @@ impl EchoCancel {
                 return None;
             }
             let tag = format!(
-                "dpzalo_ec_{}_{}",
+                "dpchat_ec_{}_{}",
                 std::process::id(),
                 EC_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             );
@@ -331,6 +331,7 @@ impl EchoCancel {
                 .stderr(Stdio::null());
             {
                 use std::os::unix::process::CommandExt;
+                // SAFETY: Callback `pre_exec` chỉ gọi syscall `prctl(PR_SET_PDEATHSIG, SIGTERM)` async-signal-safe ngay giữa `fork` và `exec`.
                 unsafe {
                     cmd.pre_exec(|| {
                         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
@@ -400,7 +401,7 @@ fn effective_devices(
 }
 
 fn kill_and_reap(slot: &Mutex<Option<Child>>) {
-    if let Some(mut c) = slot.lock().unwrap().take() {
+    if let Some(mut c) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = c.kill();
         let _ = c.wait();
     }
@@ -892,13 +893,13 @@ impl AudioEngine {
 
         let pref_input = normalize_pulse_device(input);
         let pref_output = normalize_pulse_device(output);
-        let noise_suppression = env_flag("DPZALO_CALL_NOISE_SUPPRESSION", false);
+        let noise_suppression = env_flag("DPCHAT_CALL_NOISE_SUPPRESSION", false);
         let ec = Arc::new(Mutex::new(EchoCancel::start(
             &pref_input,
             &pref_output,
             noise_suppression,
         )));
-        let (eff_input, eff_output) = effective_devices(&ec.lock().unwrap(), &pref_input, &pref_output);
+        let (eff_input, eff_output) = effective_devices(&ec.lock().unwrap_or_else(|e| e.into_inner()), &pref_input, &pref_output);
         let input_dev = Arc::new(Mutex::new(eff_input));
         let output_dev = Arc::new(Mutex::new(eff_output));
         let pref_input = Arc::new(Mutex::new(pref_input));
@@ -929,7 +930,7 @@ impl AudioEngine {
 
                 while !stop.load(Ordering::Relaxed) {
                     cap_reload.store(false, Ordering::Relaxed);
-                    let dev = input_dev.lock().unwrap().clone();
+                    let dev = input_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     #[cfg(target_os = "linux")]
                     {
                         let child = spawn_pulse_capture(&dev).or_else(|| {
@@ -973,7 +974,7 @@ impl AudioEngine {
                             continue;
                         };
                         kill_and_reap(&store);
-                        *store.lock().unwrap() = Some(child);
+                        *store.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
 
                         let mut closed = false;
                         while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
@@ -1061,18 +1062,18 @@ impl AudioEngine {
                         }
                     });
                     let (child, stdin) = spawned?;
-                    *store.lock().unwrap() = Some(child);
+                    *store.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                     Some(stdin)
                 };
 
                 #[cfg(target_os = "linux")]
                 let mut stdin_opt: Option<ChildStdin> = {
-                    let initial = output_dev.lock().unwrap().clone();
+                    let initial = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     open_sink(&store, &initial)
                 };
                 #[cfg(not(target_os = "linux"))]
                 let mut cpal_sink: Option<CpalPlayback> = {
-                    let initial = output_dev.lock().unwrap().clone();
+                    let initial = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     CpalPlayback::open(&initial)
                 };
 
@@ -1090,13 +1091,13 @@ impl AudioEngine {
                     #[cfg(target_os = "linux")]
                     if play_reload.swap(false, Ordering::Relaxed) || stdin_opt.is_none() {
                         drop(stdin_opt.take());
-                        let dev = output_dev.lock().unwrap().clone();
+                        let dev = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         stdin_opt = open_sink(&store, &dev);
                     }
                     #[cfg(not(target_os = "linux"))]
                     if play_reload.swap(false, Ordering::Relaxed) || cpal_sink.is_none() {
                         drop(cpal_sink.take());
-                        let dev = output_dev.lock().unwrap().clone();
+                        let dev = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         cpal_sink = CpalPlayback::open(&dev);
                     }
 
@@ -1249,13 +1250,13 @@ impl AudioEngine {
     /// Khởi động lại graph AEC theo thiết bị người dùng đã chọn. Nếu không có
     /// PipeWire/AEC plugin thì rơi về thu/phát trực tiếp.
     fn reconfigure_echo_cancel(&self) {
-        let mic = self.pref_input.lock().unwrap().clone();
-        let speaker = self.pref_output.lock().unwrap().clone();
+        let mic = self.pref_input.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let speaker = self.pref_output.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let new_ec = EchoCancel::start(&mic, &speaker, self.noise_suppression);
         let (eff_in, eff_out) = effective_devices(&new_ec, &mic, &speaker);
-        *self.ec.lock().unwrap() = new_ec;
-        *self.input_dev.lock().unwrap() = eff_in;
-        *self.output_dev.lock().unwrap() = eff_out;
+        *self.ec.lock().unwrap_or_else(|e| e.into_inner()) = new_ec;
+        *self.input_dev.lock().unwrap_or_else(|e| e.into_inner()) = eff_in;
+        *self.output_dev.lock().unwrap_or_else(|e| e.into_inner()) = eff_out;
         self.cap_reload.store(true, Ordering::Relaxed);
         self.play_reload.store(true, Ordering::Relaxed);
         kill_and_reap(&self.capture);
@@ -1272,7 +1273,7 @@ impl AudioEngine {
     pub fn set_input_device(&self, input: &str) {
         let next = normalize_pulse_device(input);
         {
-            let mut guard = self.pref_input.lock().unwrap();
+            let mut guard = self.pref_input.lock().unwrap_or_else(|e| e.into_inner());
             if *guard == next {
                 return;
             }
@@ -1284,7 +1285,7 @@ impl AudioEngine {
     pub fn set_output_device(&self, output: &str) {
         let next = normalize_pulse_device(output);
         {
-            let mut guard = self.pref_output.lock().unwrap();
+            let mut guard = self.pref_output.lock().unwrap_or_else(|e| e.into_inner());
             if *guard == next {
                 return;
             }
@@ -1305,7 +1306,7 @@ impl AudioEngine {
         self.stop.store(true, Ordering::Relaxed);
         kill_and_reap(&self.capture);
         kill_and_reap(&self.playback);
-        *self.ec.lock().unwrap() = None;
+        *self.ec.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -1624,14 +1625,14 @@ impl GroupAudioEngine {
 
         let pref_input = normalize_pulse_device(input);
         let pref_output = normalize_pulse_device(output);
-        let noise_suppression = env_flag("DPZALO_CALL_NOISE_SUPPRESSION", false);
+        let noise_suppression = env_flag("DPCHAT_CALL_NOISE_SUPPRESSION", false);
         let ec = Arc::new(Mutex::new(EchoCancel::start(
             &pref_input,
             &pref_output,
             noise_suppression,
         )));
         let (eff_input, eff_output) =
-            effective_devices(&ec.lock().unwrap(), &pref_input, &pref_output);
+            effective_devices(&ec.lock().unwrap_or_else(|e| e.into_inner()), &pref_input, &pref_output);
         let input_dev = Arc::new(Mutex::new(eff_input));
         let output_dev = Arc::new(Mutex::new(eff_output));
         let pref_input = Arc::new(Mutex::new(pref_input));
@@ -1665,7 +1666,7 @@ impl GroupAudioEngine {
 
                 while !stop.load(Ordering::Relaxed) {
                     cap_reload.store(false, Ordering::Relaxed);
-                    let dev = input_dev.lock().unwrap().clone();
+                    let dev = input_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     #[cfg(target_os = "linux")]
                     {
                         let child = spawn_pulse_capture(&dev).or_else(|| {
@@ -1709,7 +1710,7 @@ impl GroupAudioEngine {
                             continue;
                         };
                         kill_and_reap(&store);
-                        *store.lock().unwrap() = Some(child);
+                        *store.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
 
                         let mut closed = false;
                         while !stop.load(Ordering::Relaxed) && !cap_reload.load(Ordering::Relaxed) {
@@ -1847,18 +1848,18 @@ impl GroupAudioEngine {
                         }
                     });
                     let (child, stdin) = spawned?;
-                    *store.lock().unwrap() = Some(child);
+                    *store.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
                     Some(stdin)
                 };
 
                 #[cfg(target_os = "linux")]
                 let mut stdin_opt: Option<ChildStdin> = {
-                    let initial = output_dev.lock().unwrap().clone();
+                    let initial = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     open_sink(&store, &initial)
                 };
                 #[cfg(not(target_os = "linux"))]
                 let mut cpal_sink: Option<CpalPlayback> = {
-                    let initial = output_dev.lock().unwrap().clone();
+                    let initial = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     CpalPlayback::open(&initial)
                 };
                 let tick = Duration::from_millis(20);
@@ -1874,7 +1875,7 @@ impl GroupAudioEngine {
                         || (stdin_opt.is_none() && sink_retry_ticks == 0)
                     {
                         drop(stdin_opt.take());
-                        let dev = output_dev.lock().unwrap().clone();
+                        let dev = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         stdin_opt = open_sink(&store, &dev);
                         sink_retry_ticks = if stdin_opt.is_none() { 50 } else { 0 };
                     } else if sink_retry_ticks > 0 {
@@ -1885,7 +1886,7 @@ impl GroupAudioEngine {
                         || (cpal_sink.is_none() && sink_retry_ticks == 0)
                     {
                         drop(cpal_sink.take());
-                        let dev = output_dev.lock().unwrap().clone();
+                        let dev = output_dev.lock().unwrap_or_else(|e| e.into_inner()).clone();
                         cpal_sink = CpalPlayback::open(&dev);
                         sink_retry_ticks = if cpal_sink.is_none() { 50 } else { 0 };
                     } else if sink_retry_ticks > 0 {
@@ -1985,13 +1986,13 @@ impl GroupAudioEngine {
     }
 
     fn reconfigure_echo_cancel(&self) {
-        let mic = self.pref_input.lock().unwrap().clone();
-        let speaker = self.pref_output.lock().unwrap().clone();
+        let mic = self.pref_input.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let speaker = self.pref_output.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let new_ec = EchoCancel::start(&mic, &speaker, self.noise_suppression);
         let (eff_in, eff_out) = effective_devices(&new_ec, &mic, &speaker);
-        *self.ec.lock().unwrap() = new_ec;
-        *self.input_dev.lock().unwrap() = eff_in;
-        *self.output_dev.lock().unwrap() = eff_out;
+        *self.ec.lock().unwrap_or_else(|e| e.into_inner()) = new_ec;
+        *self.input_dev.lock().unwrap_or_else(|e| e.into_inner()) = eff_in;
+        *self.output_dev.lock().unwrap_or_else(|e| e.into_inner()) = eff_out;
         self.cap_reload.store(true, Ordering::Relaxed);
         self.play_reload.store(true, Ordering::Relaxed);
         kill_and_reap(&self.capture);
@@ -2008,7 +2009,7 @@ impl GroupAudioEngine {
     pub fn set_input_device(&self, input: &str) {
         let next = normalize_pulse_device(input);
         {
-            let mut guard = self.pref_input.lock().unwrap();
+            let mut guard = self.pref_input.lock().unwrap_or_else(|e| e.into_inner());
             if *guard == next {
                 return;
             }
@@ -2020,7 +2021,7 @@ impl GroupAudioEngine {
     pub fn set_output_device(&self, output: &str) {
         let next = normalize_pulse_device(output);
         {
-            let mut guard = self.pref_output.lock().unwrap();
+            let mut guard = self.pref_output.lock().unwrap_or_else(|e| e.into_inner());
             if *guard == next {
                 return;
             }
@@ -2049,7 +2050,7 @@ impl GroupAudioEngine {
         self.stop.store(true, Ordering::Relaxed);
         kill_and_reap(&self.capture);
         kill_and_reap(&self.playback);
-        *self.ec.lock().unwrap() = None;
+        *self.ec.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

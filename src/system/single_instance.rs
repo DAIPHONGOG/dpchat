@@ -1,11 +1,11 @@
 //! Cơ chế chống mở trùng ứng dụng (single-instance guard) thuần Rust đa nền tảng:
-//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/dpzalo.sock`).
+//! - **Linux / macOS:** Unix domain socket cục bộ (`<runtime_or_data_dir>/dpchat.sock`).
 //!   Instance thứ 2 gửi lệnh `SHOW` rồi thoát êm; instance chính nhận lệnh và nổi cửa sổ chính lên trước.
-//! - **Windows:** Win32 Named Mutex (`Local\DPZaloSingleInstanceMutex`) + auto-reset Named Event
-//!   (`Local\DPZaloShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
+//! - **Windows:** Win32 Named Mutex (`Local\DPChatSingleInstanceMutex`) + auto-reset Named Event
+//!   (`Local\DPChatShowMainEvent`). Instance thứ 2 báo hiệu Event rồi thoát êm; luồng nền nhẹ ở
 //!   instance chính gọi `tray::request_show_main()`.
 //!
-//! Có thể tắt khi test/debug nhiều bản song song bằng `DPZALO_ALLOW_MULTI_INSTANCE=1`.
+//! Có thể tắt khi test/debug nhiều bản song song bằng `DPCHAT_ALLOW_MULTI_INSTANCE=1`.
 
 use std::sync::{Mutex, OnceLock};
 #[cfg(target_os = "windows")]
@@ -76,6 +76,7 @@ impl Drop for InstanceGuard {
             stop.store(true, Ordering::Release);
         }
         if self._event_handle != 0 {
+            // SAFETY: `_event_handle` là Win32 event handle hợp lệ còn mở cho tới sau khi `worker.join()` kết thúc bên dưới.
             unsafe {
                 let _ = SetEvent(self._event_handle as _);
             }
@@ -83,6 +84,7 @@ impl Drop for InstanceGuard {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        // SAFETY: Luồng nền đã dừng hẳn sau `join()`; đóng mỗi handle đúng một lần khi khác 0.
         unsafe {
             if self._event_handle != 0 {
                 let _ = CloseHandle(self._event_handle as _);
@@ -96,10 +98,10 @@ impl Drop for InstanceGuard {
 
 /// Thử chiếm quyền instance duy nhất:
 /// - `Some(guard)`: đây là instance chính — giữ `guard` sống đến khi app thoát.
-/// - `None`: đã có một instance DPZalo khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
+/// - `None`: đã có một instance DPChat khác đang chạy và đã được yêu cầu nổi cửa sổ lên;
 ///   caller nên thoát tiến trình hiện tại với mã 0.
 pub fn acquire_or_activate() -> Option<InstanceGuard> {
-    if std::env::var("DPZALO_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
+    if std::env::var("DPCHAT_ALLOW_MULTI_INSTANCE").ok().as_deref() == Some("1")
         || crate::selftest::is_headless_self_test()
     {
         return Some(InstanceGuard {
@@ -135,12 +137,12 @@ fn unix_socket_path() -> std::path::PathBuf {
     if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
         let p = std::path::PathBuf::from(dir);
         if p.is_dir() {
-            return p.join("dpzalo.sock");
+            return p.join("dpchat.sock");
         }
     }
     let dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("dpzalo.sock")
+    dir.join("dpchat.sock")
 }
 
 #[cfg(unix)]
@@ -157,7 +159,7 @@ fn acquire_unix() -> Option<InstanceGuard> {
         let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = stream.write_all(b"SHOW\n");
         let _ = stream.flush();
-        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình DPZalo đang chạy");
+        info!("[single-instance] Đã gửi tín hiệu kích hoạt tới tiến trình DPChat đang chạy");
         return None;
     }
 
@@ -175,7 +177,7 @@ fn acquire_unix() -> Option<InstanceGuard> {
     let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
 
     std::thread::Builder::new()
-        .name("dpzalo-single-instance".into())
+        .name("dpchat-single-instance".into())
         .spawn(move || {
             for incoming in listener.incoming() {
                 let Ok(mut stream) = incoming else {
@@ -212,9 +214,10 @@ fn acquire_windows() -> Option<InstanceGuard> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    let mutex_name = to_wide("Local\\DPZaloSingleInstanceMutex_v1");
-    let event_name = to_wide("Local\\DPZaloShowMainEvent_v1");
+    let mutex_name = to_wide("Local\\DPChatSingleInstanceMutex_v1");
+    let event_name = to_wide("Local\\DPChatShowMainEvent_v1");
 
+    // SAFETY: `mutex_name` là chuỗi UTF-16 kết thúc bằng NUL hợp lệ trong suốt lời gọi `CreateMutexW`.
     let mutex = unsafe { CreateMutexW(ptr::null(), 1, mutex_name.as_ptr()) };
     if mutex.is_null() {
         debug!("[single-instance] CreateMutexW thất bại — bỏ qua guard");
@@ -226,22 +229,27 @@ fn acquire_windows() -> Option<InstanceGuard> {
         });
     }
 
+    // SAFETY: `GetLastError` đọc mã lỗi thread-local ngay sau `CreateMutexW`.
     let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
     if already_exists {
+        // SAFETY: `event_name` là chuỗi UTF-16 kết thúc bằng NUL hợp lệ.
         let ev = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, event_name.as_ptr()) };
         if !ev.is_null() {
+            // SAFETY: `ev` là event handle hợp lệ vừa mở bởi `OpenEventW`, đóng ngay sau khi báo hiệu.
             unsafe {
                 let _ = SetEvent(ev);
                 let _ = CloseHandle(ev);
             }
         }
+        // SAFETY: `mutex` khác null vừa nhận từ `CreateMutexW`, giải phóng trước khi thoát instance phụ.
         unsafe {
             let _ = CloseHandle(mutex);
         }
-        info!("[single-instance] Đã kích hoạt cửa sổ DPZalo đang chạy sẵn");
+        info!("[single-instance] Đã kích hoạt cửa sổ DPChat đang chạy sẵn");
         return None;
     }
 
+    // SAFETY: `event_name` là chuỗi UTF-16 kết thúc bằng NUL hợp lệ.
     let event = unsafe { CreateEventW(ptr::null(), 0, 0, event_name.as_ptr()) };
     let mut stop_arc = None;
     let mut worker_handle = None;
@@ -250,8 +258,9 @@ fn acquire_windows() -> Option<InstanceGuard> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         if let Ok(handle) = std::thread::Builder::new()
-            .name("dpzalo-single-instance".into())
+            .name("dpchat-single-instance".into())
             .spawn(move || loop {
+                // SAFETY: `ev_raw` là event handle hợp lệ sống đến khi `InstanceGuard::drop` gọi `SetEvent` và `worker.join()` trước khi `CloseHandle`.
                 let r = unsafe { WaitForSingleObject(ev_raw as _, INFINITE) };
                 if stop_bg.load(Ordering::Acquire) {
                     break;

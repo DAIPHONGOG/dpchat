@@ -232,7 +232,7 @@ async fn debug_jarred_client_echo() {
     // jarred_client ignores host mismatch; instead directly verify file parse
     let got = std::fs::read_to_string("/tmp/fake-cookies.json").unwrap();
     println!("FILE_OK len={}", got.len());
-    let _ = srv;
+    srv.abort();
     assert!(got.contains("ztest"));
 }
 

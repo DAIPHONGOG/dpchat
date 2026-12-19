@@ -9,6 +9,8 @@ __pycache__/
 .vs/
 .projectmem/
 *.local.md
+graphify-out/
+.agents/handoff-*.md
 
 # Local session & runtime data
 session.json

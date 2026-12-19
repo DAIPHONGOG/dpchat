@@ -148,7 +148,7 @@ impl GroupMediaRunner {
         let mut relay = RelayClient::bind().map_err(|e| format!("UDP group relay: {e}"))?;
         let is_callee = cfg.host_short != 0 && cfg.host_short != cfg.own_short;
         // Chế độ `0x0d` đọc runtime từ `ZCALL_GROUP_SUBSCRIBE` hoặc
-        // `/tmp/dpzalo-group-subscribe`: `off` | `host` | `full` (mặc định).
+        // `/tmp/dpchat-group-subscribe`: `off` | `host` | `full` (mặc định).
         // Đổi file giữa cuộc gọi để A/B mà không cần rebuild.
         let subscriber_cfg = subscriber_config(is_callee);
         relay.set_p2p_side(if is_callee { 1 } else { 0 });
@@ -175,8 +175,8 @@ impl GroupMediaRunner {
             // Không gửi `cmd=0x02` stream register: chỉ init `0x0b/0x04` + ping
             // `0x33/0x01`. Gửi thêm 0x02 có thể khiến SFU hiểu nhầm trạng thái stream.
             // Công bố đúng layer mình thật sự encode/gửi (xem
-            // `dpzalo_publish_layers`).
-            let _ = relay.send_group_quality_config(dpzalo_publish_layers(is_callee));
+            // `dpchat_publish_layers`).
+            let _ = relay.send_group_quality_config(dpchat_publish_layers(is_callee));
             // Manual video control `0x20/0x0a` chỉ gửi khi bật/tắt camera,
             // không gửi lúc vào phòng.
             // Đồng hồ tham chiếu + multi-sync (`0x21/0x0f`, `0x21/0x0e`): đầu bên
@@ -330,7 +330,7 @@ impl GroupMediaRunner {
                         // rồi `0x0d` (subscription). Engine cũ gửi ngược.
                         // Layers giống hệt client thật theo vai (host 960-max).
                         let qr =
-                            relay.send_group_quality_config(dpzalo_publish_layers(is_callee_loop));
+                            relay.send_group_quality_config(dpchat_publish_layers(is_callee_loop));
                         static QUALITY_LOG_N: std::sync::atomic::AtomicU32 =
                             std::sync::atomic::AtomicU32::new(0);
                         if QUALITY_LOG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 5 {
@@ -548,7 +548,7 @@ impl GroupMediaRunner {
                             PT_OPUS | 61 | 109 => {
                                 G_RX_AUDIO.fetch_add(1, Ordering::Relaxed);
                                 let ext = ((roc as u64) << 16) | pkt.seq as u64;
-                                *g_ssrcs().lock().unwrap().entry(pkt.ssrc).or_insert(0) += 1;
+                                *g_ssrcs().lock().unwrap_or_else(|e| e.into_inner()).entry(pkt.ssrc).or_insert(0) += 1;
                                 let raw_head: String = pkt
                                     .payload
                                     .iter()
@@ -595,7 +595,7 @@ impl GroupMediaRunner {
                             }
                             PT_H264 | PT_H264_PARAM | PT_HEVC | PT_HEVC_PARAM => {
                                 G_RX_VIDEO.fetch_add(1, Ordering::Relaxed);
-                                *g_ssrcs().lock().unwrap().entry(pkt.ssrc).or_insert(0) += 1;
+                                *g_ssrcs().lock().unwrap_or_else(|e| e.into_inner()).entry(pkt.ssrc).or_insert(0) += 1;
                                 {
                                     static PKT_N: std::sync::atomic::AtomicU32 =
                                         std::sync::atomic::AtomicU32::new(0);
@@ -708,7 +708,7 @@ impl GroupMediaRunner {
                     }
                     let ssrcs: Vec<(u32, u64)> = g_ssrcs()
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .iter()
                         .map(|(k, v)| (*k, *v))
                         .collect();
@@ -979,7 +979,7 @@ impl Drop for GroupMediaRunner {
 
 fn subscriber_config(is_callee: bool) -> Option<(bool, u8)> {
     let raw = std::env::var("ZCALL_GROUP_SUBSCRIBE").ok().or_else(|| {
-        std::fs::read_to_string("/tmp/dpzalo-group-subscribe")
+        std::fs::read_to_string("/tmp/dpchat-group-subscribe")
             .ok()
             .map(|s| s.trim().to_string())
     });
@@ -1000,7 +1000,7 @@ fn subscriber_config(is_callee: bool) -> Option<(bool, u8)> {
 /// Cấu hình layer phát video `0x0c` (`VidQualConfig`, đơn vị bitrate tính bằng **kbps**).
 /// Chỉ công bố 1 layer khớp kích thước encoder thực gửi (640×480 @ 700 kbps) để SFU
 /// không yêu cầu layer cao hơn khiến peer đứng hình.
-fn dpzalo_publish_layers(_is_callee: bool) -> &'static [(u8, u32, u16, u16)] {
+fn dpchat_publish_layers(_is_callee: bool) -> &'static [(u8, u32, u16, u16)] {
     &[(0, 700, 640, 480)]
 }
 
@@ -1302,7 +1302,7 @@ mod tests {
     fn subscriber_config_matches_zcall_engine_roles() {
         // Khi không có env override: host dùng (false, 0x06), callee dùng (true, 0x03).
         if std::env::var("ZCALL_GROUP_SUBSCRIBE").is_err()
-            && std::fs::metadata("/tmp/dpzalo-group-subscribe").is_err()
+            && std::fs::metadata("/tmp/dpchat-group-subscribe").is_err()
         {
             assert_eq!(subscriber_config(false), Some((false, 0x06)));
             assert_eq!(subscriber_config(true), Some((true, 0x03)));
@@ -1311,8 +1311,8 @@ mod tests {
 
     #[test]
     fn publish_layers_uses_single_kbps_layer() {
-        let host = dpzalo_publish_layers(false);
-        let callee = dpzalo_publish_layers(true);
+        let host = dpchat_publish_layers(false);
+        let callee = dpchat_publish_layers(true);
         assert_eq!(host, &[(0, 700, 640, 480)]);
         assert_eq!(callee, &[(0, 700, 640, 480)]);
         assert!(host[0].1 < 10_000, "bitrate phải là kbps, không phải bps");

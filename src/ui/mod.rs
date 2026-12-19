@@ -1,4 +1,4 @@
-//! Root GPUI Shell và điều phối toàn bộ giao diện DPZalo (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
+//! Root GPUI Shell và điều phối toàn bộ giao diện DPChat (3-pane + Login + Overlays + Cửa sổ cuộc gọi).
 
 pub mod active_call_window;
 pub mod app_lock;
@@ -31,6 +31,8 @@ pub mod sidebar;
 pub mod sidebar_edge;
 pub mod contact_manager;
 pub mod storage_modal;
+pub mod telegram_menu;
+pub mod telegram_view;
 pub mod theme;
 
 use std::time::Duration;
@@ -51,7 +53,7 @@ const COMPACT_SIDEBAR_BP: f64 = 900.0;
 /// Ngưỡng chuyển bảng Thông tin hội thoại (Info) sang ngăn kéo nổi phủ mép phải khung chat.
 const OVERLAY_INFO_BP: f64 = 1160.0;
 
-/// Cửa sổ chính của DPZalo trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
+/// Cửa sổ chính của DPChat trên GPUI: chuyển đổi mượt giữa màn Đăng nhập QR và
 /// Shell 3-pane, đồng thời gắn toàn bộ overlay tầng gốc.
 pub struct RootShell {
     store: Entity<AppStore>,
@@ -59,22 +61,23 @@ pub struct RootShell {
     sidebar: Entity<sidebar::SidebarView>,
     chat: Entity<chat::ChatPaneView>,
     composer: Entity<composer::ComposerView>,
-    picker: Entity<picker::PickerView>,
-    info: Entity<info::InfoPanelView>,
-    contacts: Entity<contacts::ContactsPaneView>,
-    create_group_modal: Entity<contacts::CreateGroupModalView>,
-    invite_members_modal: Entity<contacts::InviteMembersModalView>,
-    group_call_pick_modal: Entity<call::GroupCallPickModalView>,
-    group_call_invite_modal: Entity<call::GroupCallInviteModalView>,
-    send_card_modal: Entity<send_card_modal::SendCardModalView>,
+    picker: Option<Entity<picker::PickerView>>,
+    info: Option<Entity<info::InfoPanelView>>,
+    contacts: Option<Entity<contacts::ContactsPaneView>>,
+    create_group_modal: Option<Entity<contacts::CreateGroupModalView>>,
+    invite_members_modal: Option<Entity<contacts::InviteMembersModalView>>,
+    group_call_pick_modal: Option<Entity<call::GroupCallPickModalView>>,
+    group_call_invite_modal: Option<Entity<call::GroupCallInviteModalView>>,
+    send_card_modal: Option<Entity<send_card_modal::SendCardModalView>>,
     call_pill: Entity<call::CallPillView>,
-    profile_modal: Entity<profile::ProfileModalView>,
-    settings_modal: Entity<settings::SettingsModalView>,
-    storage_modal: Entity<storage_modal::StorageModalView>,
-    contact_manager: Entity<contact_manager::ContactManagerModalView>,
-    lightbox: Entity<lightbox::LightboxView>,
-    line_view: Entity<line_view::LineWorkspaceView>,
-    modals: Entity<modals::GlobalModalsView>,
+    profile_modal: Option<Entity<profile::ProfileModalView>>,
+    settings_modal: Option<Entity<settings::SettingsModalView>>,
+    storage_modal: Option<Entity<storage_modal::StorageModalView>>,
+    contact_manager: Option<Entity<contact_manager::ContactManagerModalView>>,
+    lightbox: Option<Entity<lightbox::LightboxView>>,
+    line_view: Option<Entity<line_view::LineWorkspaceView>>,
+    telegram_view: Option<Entity<telegram_view::TelegramWorkspaceView>>,
+    modals: Option<Entity<modals::GlobalModalsView>>,
     pending_geom: Option<(f64, f64, bool)>,
     geom_save_seq: u64,
     last_title_unread: i64,
@@ -127,45 +130,23 @@ impl RootShell {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
 
+        // Chỉ khởi tạo 4 view cốt lõi ngay khi mở cửa sổ; 16 view/modal phụ và workspace LINE/Telegram
+        // được khởi tạo lười (lazy-init) ở lần hiển thị đầu tiên để rút ngắn thời gian cold start.
         let sidebar = cx.new(|cx| sidebar::SidebarView::new(store.clone(), window, cx));
         let chat = cx.new(|cx| chat::ChatPaneView::new(store.clone(), window, cx));
         let composer = cx.new(|cx| composer::ComposerView::new(store.clone(), window, cx));
-        let picker = cx.new(|cx| picker::PickerView::new(store.clone(), window, cx));
-        let info = cx.new(|cx| info::InfoPanelView::new(store.clone(), window, cx));
-        let contacts = cx.new(|cx| contacts::ContactsPaneView::new(store.clone(), window, cx));
-        let create_group_modal =
-            cx.new(|cx| contacts::CreateGroupModalView::new(store.clone(), window, cx));
-        let invite_members_modal =
-            cx.new(|cx| contacts::InviteMembersModalView::new(store.clone(), window, cx));
-        let group_call_pick_modal =
-            cx.new(|cx| call::GroupCallPickModalView::new(store.clone(), window, cx));
-        let group_call_invite_modal =
-            cx.new(|cx| call::GroupCallInviteModalView::new(store.clone(), window, cx));
-        let send_card_modal =
-            cx.new(|cx| send_card_modal::SendCardModalView::new(store.clone(), window, cx));
         let call_pill = cx.new(|cx| call::CallPillView::new(store.clone(), cx));
-        let profile_modal = cx.new(|cx| profile::ProfileModalView::new(store.clone(), window, cx));
-        let settings_modal =
-            cx.new(|cx| settings::SettingsModalView::new(store.clone(), window, cx));
-        let storage_modal =
-            cx.new(|cx| storage_modal::StorageModalView::new(store.clone(), window, cx));
-        let contact_manager =
-            cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
-        let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
-        let line_view = cx.new(|cx| line_view::LineWorkspaceView::new(store.clone(), window, cx));
-        let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
 
         let mut subs = Vec::new();
-        subs.push(cx.observe_in(&store, window, |this, _, window, cx| {
+        subs.push(cx.observe_in(&store, window, |this, _, _window, cx| {
             let unread = {
                 let s = this.store.read(cx);
-                s.unread_total() + s.line_unread_total
+                s.unread_total() + s.line_unread_total + s.tg_unread_total
             };
             if unread != this.last_title_unread {
                 this.last_title_unread = unread;
                 system::SystemManager::set_unread(unread);
             }
-            window.refresh();
             cx.notify();
         }));
 
@@ -223,7 +204,11 @@ impl RootShell {
             let vp = window.viewport_size();
             let w = f32::from(vp.width) as f64;
             let h = f32::from(vp.height) as f64;
-            if this.store.read(cx).logged_in && w >= 700.0 && h >= 480.0 {
+            let any_logged = {
+                let s = this.store.read(cx);
+                s.logged_in || s.line_logged_in
+            };
+            if any_logged && w >= 700.0 && h >= 480.0 {
                 let max = window.is_maximized();
                 this.pending_geom = Some((w, h, max));
                 this.geom_save_seq = this.geom_save_seq.wrapping_add(1);
@@ -282,22 +267,23 @@ impl RootShell {
             sidebar,
             chat,
             composer,
-            picker,
-            info,
-            contacts,
-            create_group_modal,
-            invite_members_modal,
-            group_call_pick_modal,
-            group_call_invite_modal,
-            send_card_modal,
+            picker: None,
+            info: None,
+            contacts: None,
+            create_group_modal: None,
+            invite_members_modal: None,
+            group_call_pick_modal: None,
+            group_call_invite_modal: None,
+            send_card_modal: None,
             call_pill,
-            profile_modal,
-            settings_modal,
-            storage_modal,
-            contact_manager,
-            lightbox,
-            line_view,
-            modals,
+            profile_modal: None,
+            settings_modal: None,
+            storage_modal: None,
+            contact_manager: None,
+            lightbox: None,
+            line_view: None,
+            telegram_view: None,
+            modals: None,
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -345,6 +331,118 @@ impl RootShell {
             hover_edge_seq: 0,
             _subs: subs,
         }
+    }
+
+    fn ensure_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<picker::PickerView> {
+        let store = self.store.clone();
+        self.picker
+            .get_or_insert_with(|| cx.new(|cx| picker::PickerView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_info(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<info::InfoPanelView> {
+        let store = self.store.clone();
+        self.info
+            .get_or_insert_with(|| cx.new(|cx| info::InfoPanelView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_contacts(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<contacts::ContactsPaneView> {
+        let store = self.store.clone();
+        self.contacts
+            .get_or_insert_with(|| cx.new(|cx| contacts::ContactsPaneView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_create_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<contacts::CreateGroupModalView> {
+        let store = self.store.clone();
+        self.create_group_modal
+            .get_or_insert_with(|| cx.new(|cx| contacts::CreateGroupModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_invite_members_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<contacts::InviteMembersModalView> {
+        let store = self.store.clone();
+        self.invite_members_modal
+            .get_or_insert_with(|| cx.new(|cx| contacts::InviteMembersModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_group_call_pick_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<call::GroupCallPickModalView> {
+        let store = self.store.clone();
+        self.group_call_pick_modal
+            .get_or_insert_with(|| cx.new(|cx| call::GroupCallPickModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_group_call_invite_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<call::GroupCallInviteModalView> {
+        let store = self.store.clone();
+        self.group_call_invite_modal
+            .get_or_insert_with(|| cx.new(|cx| call::GroupCallInviteModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_send_card_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<send_card_modal::SendCardModalView> {
+        let store = self.store.clone();
+        self.send_card_modal
+            .get_or_insert_with(|| cx.new(|cx| send_card_modal::SendCardModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_profile_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<profile::ProfileModalView> {
+        let store = self.store.clone();
+        self.profile_modal
+            .get_or_insert_with(|| cx.new(|cx| profile::ProfileModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<settings::SettingsModalView> {
+        let store = self.store.clone();
+        self.settings_modal
+            .get_or_insert_with(|| cx.new(|cx| settings::SettingsModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_storage_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<storage_modal::StorageModalView> {
+        let store = self.store.clone();
+        self.storage_modal
+            .get_or_insert_with(|| cx.new(|cx| storage_modal::StorageModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_contact_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<contact_manager::ContactManagerModalView> {
+        let store = self.store.clone();
+        self.contact_manager
+            .get_or_insert_with(|| cx.new(|cx| contact_manager::ContactManagerModalView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_lightbox(&mut self, cx: &mut Context<Self>) -> Entity<lightbox::LightboxView> {
+        let store = self.store.clone();
+        self.lightbox
+            .get_or_insert_with(|| cx.new(|cx| lightbox::LightboxView::new(store, cx)))
+            .clone()
+    }
+
+    fn ensure_line_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<line_view::LineWorkspaceView> {
+        let store = self.store.clone();
+        self.line_view
+            .get_or_insert_with(|| cx.new(|cx| line_view::LineWorkspaceView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_telegram_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<telegram_view::TelegramWorkspaceView> {
+        let store = self.store.clone();
+        self.telegram_view
+            .get_or_insert_with(|| cx.new(|cx| telegram_view::TelegramWorkspaceView::new(store, window, cx)))
+            .clone()
+    }
+
+    fn ensure_modals(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<modals::GlobalModalsView> {
+        let store = self.store.clone();
+        self.modals
+            .get_or_insert_with(|| cx.new(|cx| modals::GlobalModalsView::new(store, window, cx)))
+            .clone()
     }
 
     /// Vòng chạy 120Hz cho cầu chất lỏng Metaball (Split / Join) và nhịp co giãn giọt nước (Eject / Absorb / Hover),
@@ -850,7 +948,10 @@ impl RootShell {
                 return;
             }
             if self.store.read(cx).settings_open
-                && self.settings_modal.update(cx, |m, cx| m.handle_escape(cx))
+                && self
+                    .settings_modal
+                    .as_ref()
+                    .is_some_and(|m| m.update(cx, |m, cx| m.handle_escape(cx)))
             {
                 cx.stop_propagation();
                 return;
@@ -908,13 +1009,37 @@ impl RootShell {
                     || s.line_msg_menu.is_some()
                     || s.line_conv_menu.is_some()
                     || s.line_media_menu.is_some()
+                    || s.line_header_menu.is_some()
+                    || s.line_emoji_open
+                    || s.line_attach_menu_open
+                    || s.line_capture_menu_open
+                    || s.line_new_chat_open
                     || s.line_forward_msg.is_some()
-                    || s.line_account_modal_open;
+                    || s.line_account_modal_open
+                    || s.tg_msg_menu.is_some()
+                    || s.tg_conv_menu.is_some()
+                    || s.tg_header_menu.is_some()
+                    || s.tg_members_modal.is_some()
+                    || s.tg_leave_confirm.is_some()
+                    || s.tg_join_modal_open
+                    || s.tg_cmd_menu_open
+                    || s.tg_emoji_open
+                    || s.tg_attach_menu_open
+                    || s.tg_capture_menu_open
+                    || s.tg_forward_msg.is_some();
                 if any {
                     s.close_overlay_modals();
                     s.line_forward_msg = None;
                     s.line_account_modal_open = false;
                     s.line_account_pin_target = None;
+                    cx.notify();
+                    return true;
+                }
+                if s.tg_chat_search_open {
+                    s.tg_chat_search_open = false;
+                    s.tg_chat_search_q.clear();
+                    s.tg_chat_search_hits.clear();
+                    s.tg_chat_search_idx = 0;
                     cx.notify();
                     return true;
                 }
@@ -927,6 +1052,13 @@ impl RootShell {
                 if s.select_mode {
                     s.select_mode = false;
                     s.selected_msgs.clear();
+                    cx.notify();
+                    return true;
+                }
+                if s.line_chat_search_open {
+                    s.line_chat_search_open = false;
+                    s.line_chat_search_q.clear();
+                    s.line_chat_search_idx = 0;
                     cx.notify();
                     return true;
                 }
@@ -1022,6 +1154,30 @@ impl RootShell {
         }
 
         if ctrl_or_cmd && key.eq_ignore_ascii_case("f") {
+            let (active_plat, tg_logged, tg_has_peer, tg_tab) = {
+                let s = self.store.read(cx);
+                (
+                    s.active_platform,
+                    s.tg_logged_in,
+                    s.tg_active_peer.is_some(),
+                    s.tg_rail_tab,
+                )
+            };
+            if active_plat == crate::app::store::PlatformKind::Telegram && tg_logged {
+                if tg_has_peer && tg_tab == 0 {
+                    self.store.update(cx, |s, cx| {
+                        s.tg_chat_search_open = !s.tg_chat_search_open;
+                        if !s.tg_chat_search_open {
+                            s.tg_chat_search_q.clear();
+                            s.tg_chat_search_hits.clear();
+                            s.tg_chat_search_idx = 0;
+                        }
+                        cx.notify();
+                    });
+                }
+                cx.stop_propagation();
+                return;
+            }
             let (logged_in, has_active, rail_tab, need_drawer) = {
                 let s = self.store.read(cx);
                 (
@@ -1085,7 +1241,11 @@ impl RootShell {
         }
 
         if (ctrl_or_cmd && key == ",") || (ctrl_or_cmd && shift && key.eq_ignore_ascii_case("p")) {
-            if self.store.read(cx).logged_in {
+            let any_logged = {
+                let s = self.store.read(cx);
+                s.logged_in || s.line_logged_in || s.tg_logged_in
+            };
+            if any_logged {
                 self.store.update(cx, |s, cx| {
                     s.settings_open = !s.settings_open;
                     if s.settings_open {
@@ -1111,7 +1271,7 @@ impl Focusable for RootShell {
 /// Server-Side Decorations (`Decorations::Client`). Không bao giờ hiện trên Windows/macOS/KDE/X11.
 fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpui::AnyElement {
     let is_max = window.is_maximized();
-    let logo_el = if let Some(logo) = crate::app::media_cache::dpzalo_logo() {
+    let logo_el = if let Some(logo) = crate::app::media_cache::dpchat_logo() {
         gpui::img(gpui::ImageSource::Render(logo))
             .size(px(16.0))
             .rounded(px(4.0))
@@ -1157,7 +1317,7 @@ fn render_csd_titlebar(title: &str, pal: theme::Palette, window: &Window) -> gpu
     };
 
     div()
-        .id("dpzalo-csd-titlebar")
+        .id("dpchat-csd-titlebar")
         .w_full()
         .h(px(34.0))
         .flex_shrink_0()
@@ -1370,7 +1530,7 @@ impl Render for RootShell {
             });
         }
 
-        let (logged_in, me_name, theme_name, primary_color, rail_tab, has_active, show_info,
+        let (logged_in, line_logged_in, me_name, line_me_name, theme_name, primary_color, rail_tab, has_active, show_info,
             compact_sidebar_open, desktop_sidebar_collapsed, collapsed_drawer_open,
             unread_peek_open, info_drawer_gen, droplet_eject_gen, droplet_absorb_gen,
             pending_liquid_cues, total_visible_unread, peek_bubbles, sidebar_reveal_mode, drop_w, drop_h, drop_full,
@@ -1378,11 +1538,16 @@ impl Render for RootShell {
             person_card, group_popup_open, create_group_open, invite_group_open,
             group_call_pick_open, group_call_invite_open, profile_modal_open,
             settings_open, sync_open, storage_modal_open, contact_manager_open, lightbox_open,
-            send_card_open, lang) = {
+            send_card_open, has_global_modals, lang) = {
             let s = self.store.read(cx);
             (
                 s.logged_in,
+                s.line_logged_in,
                 s.me.name.trim().to_string(),
+                s.line_profile
+                    .as_ref()
+                    .map(|p| p.name.trim().to_string())
+                    .unwrap_or_default(),
                 s.shell_settings.theme.clone(),
                 s.shell_settings.primary_color.clone(),
                 s.rail_tab,
@@ -1422,6 +1587,7 @@ impl Render for RootShell {
                 s.contact_manager_open.is_some(),
                 s.lightbox.is_some(),
                 s.send_card_open,
+                modals::has_any_global_modal(s),
                 s.lang(),
             )
         };
@@ -1460,17 +1626,47 @@ impl Render for RootShell {
         }
 
         if self.store.read(cx).app_lock.mode != crate::app::app_lock::Mode::Ready {
-            if self.last_window_title != "DPZalo" {
-                self.last_window_title = "DPZalo".to_string();
-                window.set_window_title("DPZalo");
+            if self.last_window_title != "DPChat" {
+                self.last_window_title = "DPChat".to_string();
+                window.set_window_title("DPChat");
             }
             return app_lock::render(&self.store, &self.focus_handle, window, cx);
         }
 
-        let title = if logged_in && !me_name.is_empty() {
-            format!("DPZalo - {me_name}")
+        let (tg_logged_in, tg_me_name) = {
+            let s = self.store.read(cx);
+            (
+                s.tg_logged_in,
+                s.tg_profile
+                    .as_ref()
+                    .map(|p| p.display_name())
+                    .unwrap_or_default(),
+            )
+        };
+        let any_logged_in = logged_in || line_logged_in || tg_logged_in;
+        let active_platform_now = self.store.read(cx).active_platform;
+        let title = if active_platform_now == crate::app::store::PlatformKind::Telegram
+            && tg_logged_in
+        {
+            if !tg_me_name.is_empty() {
+                format!("DPChat · Telegram - {tg_me_name}")
+            } else {
+                "DPChat · Telegram".to_string()
+            }
+        } else if active_platform_now == crate::app::store::PlatformKind::Line && line_logged_in {
+            if !line_me_name.is_empty() {
+                format!("DPChat · LINE - {line_me_name}")
+            } else {
+                "DPChat · LINE".to_string()
+            }
+        } else if logged_in && !me_name.is_empty() {
+            format!("DPChat - {me_name}")
+        } else if line_logged_in && !line_me_name.is_empty() {
+            format!("DPChat · LINE - {line_me_name}")
+        } else if tg_logged_in && !tg_me_name.is_empty() {
+            format!("DPChat · Telegram - {tg_me_name}")
         } else {
-            "DPZalo".to_string()
+            "DPChat".to_string()
         };
         if title != self.last_window_title {
             self.last_window_title = title.clone();
@@ -1481,9 +1677,9 @@ impl Render for RootShell {
         let emoji_fallbacks = theme::emoji_font_fallbacks();
         let needs_csd = matches!(window.window_decorations(), gpui::Decorations::Client { .. });
 
-        if !logged_in {
+        if !any_logged_in {
             let mut login_root = div()
-                .id("dpzalooot-login")
+                .id("dpchatoot-login")
                 .track_focus(&self.focus_handle)
                 .on_key_down(cx.listener(Self::on_key_down))
                 .relative()
@@ -1527,15 +1723,6 @@ impl Render for RootShell {
         self.last_show_info = show_info_overlay;
 
         let info_anim_key = info_drawer_gen.wrapping_add(self.local_info_anim_gen);
-        let composer_el = self.composer.clone().into_any_element();
-        let picker_el = if sticker_open {
-            Some(self.picker.clone().into_any_element())
-        } else {
-            None
-        };
-        let chat_el = self
-            .chat
-            .update(cx, |v, cx| v.render_pane(composer_el, picker_el, window, cx));
 
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
@@ -1563,7 +1750,7 @@ impl Render for RootShell {
             self.start_floating_slide(want_floating, cx);
         }
         let mut root = div()
-            .id("dpzalooot-shell")
+            .id("dpchatoot-shell")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_move(cx.listener(move |this, ev: &gpui::MouseMoveEvent, _, cx| {
@@ -1620,6 +1807,10 @@ impl Render for RootShell {
         let nav_sliding = (show_docked_nav && dock_p < 0.998) || (show_floating_nav && float_p < 0.998);
         let nav_visually_open = (show_docked_nav && dock_p > 0.5) || (show_floating_nav && float_p > 0.5);
 
+        let active_platform = self.store.read(cx).active_platform;
+        let is_line_platform = active_platform == crate::app::store::PlatformKind::Line;
+        let is_tg_platform = active_platform == crate::app::store::PlatformKind::Telegram;
+
         let mut body = div()
             .relative()
             .flex()
@@ -1629,6 +1820,30 @@ impl Render for RootShell {
             .min_w(px(0.0))
             .overflow_hidden();
 
+        if is_line_platform {
+            let line_view = self.ensure_line_view(window, cx);
+            body = body
+                .child(rail::render_rail(&self.store, window, cx))
+                .child(line_view);
+        } else if is_tg_platform {
+            let telegram_view = self.ensure_telegram_view(window, cx);
+            body = body
+                .child(rail::render_rail(&self.store, window, cx))
+                .child(telegram_view);
+        } else if !logged_in {
+            // Đã đăng nhập LINE nhưng chưa đăng nhập Zalo: hiện thẻ quét QR Zalo bên cạnh thanh Rail
+            // để người dùng có thể đăng nhập thêm Zalo hoặc bấm quay lại LINE bất cứ lúc nào.
+            body = body
+                .child(rail::render_rail(&self.store, window, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .h_full()
+                        .overflow_hidden()
+                        .child(login::render_login(&self.store, window, cx)),
+                );
+        } else {
         if show_docked_nav {
             let nav_w = nav_panel_w * dock_p;
             let shift_x = -nav_panel_w * (1.0 - dock_p);
@@ -1683,38 +1898,6 @@ impl Render for RootShell {
             body = body.child(nav_docked);
         }
 
-        let active_platform = self.store.read(cx).active_platform;
-        if active_platform == crate::app::store::PlatformKind::Line {
-            let line_body = div()
-                .relative()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .child(rail::render_rail(&self.store, window, cx))
-                .child(self.line_view.clone());
-            let mut root_line = div()
-                .id("dpzalo-root-line")
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(pal.bg)
-                .text_color(pal.text)
-                .child(line_body)
-                .child(modals::render_global_modals(&self.modals));
-            if settings_open {
-                root_line = root_line.child(settings::render_settings_modal(&self.settings_modal));
-            }
-            if !toast.is_empty() {
-                root_line = root_line.child(
-                    gpui::deferred(common::toast_banner(&toast, toast_error, pal)).with_priority(75),
-                );
-            }
-            return root_line.into_any_element();
-        }
-
         let mut main_stage = div()
             .relative()
             .flex()
@@ -1725,15 +1908,25 @@ impl Render for RootShell {
             .overflow_hidden();
 
         if rail_tab == 1 {
+            let contacts_view = self.ensure_contacts(window, cx);
             main_stage = main_stage.child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
                     .h_full()
                     .overflow_hidden()
-                    .child(self.contacts.clone()),
+                    .child(contacts_view),
             );
         } else {
+            let composer_el = self.composer.clone().into_any_element();
+            let picker_el = if sticker_open {
+                Some(self.ensure_picker(window, cx).into_any_element())
+            } else {
+                None
+            };
+            let chat_el = self
+                .chat
+                .update(cx, |v, cx| v.render_pane(composer_el, picker_el, window, cx));
             main_stage = main_stage.child(
                 div()
                     .flex_1()
@@ -1743,7 +1936,8 @@ impl Render for RootShell {
                     .child(chat_el),
             );
             if with_info && !info_overlay {
-                main_stage = main_stage.child(info::render_info_panel(&self.info));
+                let info_view = self.ensure_info(window, cx);
+                main_stage = main_stage.child(info::render_info_panel(&info_view));
             }
         }
 
@@ -1775,6 +1969,7 @@ impl Render for RootShell {
                     |el, delta| el.opacity(delta),
                 );
 
+            let info_view = self.ensure_info(window, cx);
             let drawer = div()
                 .id("overlay-info-drawer")
                 .absolute()
@@ -1792,7 +1987,7 @@ impl Render for RootShell {
                     spread_radius: px(0.0),
                     inset: false,
                 }])
-                .child(info::render_info_panel(&self.info))
+                .child(info::render_info_panel(&info_view))
                 .with_animation(
                     ("overlay-info-drawer-in", info_anim_key),
                     Animation::new(Duration::from_millis(210)).with_easing(ease_out_quint()),
@@ -2230,6 +2425,7 @@ impl Render for RootShell {
             );
             body = body.child(droplet_el);
         }
+        } // kết thúc nhánh !is_line_platform
 
         root = root.child(body);
 
@@ -2277,7 +2473,7 @@ impl Render for RootShell {
         // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,
         // nằm DƯỚI mọi Context Menu và Modal toàn cục để không bao giờ đè lên Modal/Menu khác) ---
         {
-            let sidebar_visible = nav_visually_open;
+            let sidebar_visible = !is_line_platform && logged_in && nav_visually_open;
             let top_px = (if needs_csd { 34.0 } else { 0.0 })
                 + (if has_call_bar { 42.0 } else { 0.0 })
                 + 90.0;
@@ -2328,6 +2524,18 @@ impl Render for RootShell {
         if let Some(m) = line_menu::render_line_media_menu(&self.store, window, cx) {
             root = root.child(gpui::deferred(m).with_priority(70));
         }
+        if let Some(m) = line_menu::render_line_header_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
+        if let Some(m) = telegram_menu::render_tg_msg_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
+        if let Some(m) = telegram_menu::render_tg_conv_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
+        if let Some(m) = telegram_menu::render_tg_header_menu(&self.store, window, cx) {
+            root = root.child(gpui::deferred(m).with_priority(70));
+        }
 
         // --- Card hồ sơ người / nhóm (deferred 45: nổi trên Quản lý bạn bè/nhóm ở 35, dưới Lightbox ở 55) ---
         if let Some(person) = person_card.as_ref() {
@@ -2343,8 +2551,13 @@ impl Render for RootShell {
             );
         }
 
-        // --- Tầng Modal toàn cục ---
-        root = root.child(modals::render_global_modals(&self.modals));
+        // --- Tầng Modal toàn cục (khởi tạo lười khi thực sự mở) ---
+        if has_global_modals {
+            let modals_view = self.ensure_modals(window, cx);
+            root = root.child(modals::render_global_modals(&modals_view));
+        } else if let Some(modals_view) = self.modals.as_ref() {
+            root = root.child(modals::render_global_modals(modals_view));
+        }
         if let Some(m) = menu::render_reaction_detail(&self.store, window, cx) {
             root = root.child(gpui::deferred(m).with_priority(65));
         }
@@ -2352,48 +2565,56 @@ impl Render for RootShell {
             root = root.child(m);
         }
         if create_group_open {
-            root = root.child(self.create_group_modal.clone());
+            let m = self.ensure_create_group_modal(window, cx);
+            root = root.child(m);
         }
         if invite_group_open {
-            root = root.child(self.invite_members_modal.clone());
+            let m = self.ensure_invite_members_modal(window, cx);
+            root = root.child(m);
         }
         if group_call_pick_open {
-            root = root.child(self.group_call_pick_modal.clone());
+            let m = self.ensure_group_call_pick_modal(window, cx);
+            root = root.child(m);
         }
         if group_call_invite_open {
-            root = root.child(self.group_call_invite_modal.clone());
+            let m = self.ensure_group_call_invite_modal(window, cx);
+            root = root.child(m);
         }
         if send_card_open {
-            root = root.child(self.send_card_modal.clone());
+            let m = self.ensure_send_card_modal(window, cx);
+            root = root.child(m);
         }
         if profile_modal_open {
-            root = root.child(profile::render_profile_modal(&self.profile_modal));
+            let m = self.ensure_profile_modal(window, cx);
+            root = root.child(profile::render_profile_modal(&m));
         }
         if settings_open {
-            root = root.child(settings::render_settings_modal(&self.settings_modal));
+            let m = self.ensure_settings_modal(window, cx);
+            root = root.child(settings::render_settings_modal(&m));
         }
         if sync_open {
             root = root.child(settings::render_sync_modal(&self.store, window, cx));
         }
         if storage_modal_open {
+            let m = self.ensure_storage_modal(window, cx);
             root = root.child(
-                gpui::deferred(storage_modal::render_storage_modal(&self.storage_modal))
+                gpui::deferred(storage_modal::render_storage_modal(&m))
                     .with_priority(35),
             );
         }
         if contact_manager_open {
+            let m = self.ensure_contact_manager(window, cx);
             root = root.child(
-                gpui::deferred(contact_manager::render_contact_manager_modal(
-                    &self.contact_manager,
-                ))
-                .with_priority(35),
+                gpui::deferred(contact_manager::render_contact_manager_modal(&m))
+                    .with_priority(35),
             );
         }
 
         // --- Lightbox ảnh/video toàn màn hình (deferred 55: nổi trên PersonCard 45 & chat 8,
         // đồng thời vẫn cho phép popup cảm xúc & chi tiết cảm xúc chung ở tầng 65 nổi phía trên) ---
         if lightbox_open {
-            root = root.child(gpui::deferred(lightbox::render_lightbox(&self.lightbox)).with_priority(55));
+            let m = self.ensure_lightbox(cx);
+            root = root.child(gpui::deferred(lightbox::render_lightbox(&m)).with_priority(55));
         }
 
         // --- Toast thông báo ---

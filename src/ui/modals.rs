@@ -21,6 +21,7 @@ use gpui::{
     SharedString, Subscription, Window, div, list, px, relative,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::Sizable;
 
 use crate::api;
 use crate::app::{
@@ -156,6 +157,11 @@ pub struct GlobalModalsView {
     label_color_idx: usize,
     label_edit_id: Option<i64>,
     label_saving: bool,
+    // ScheduleMsgModal (Hẹn giờ gửi tin dùng chung Zalo · LINE · Telegram)
+    sched_text_input: Entity<InputState>,
+    sched_time_input: Entity<InputState>,
+    sched_remote_247: bool,
+    sched_last_key: String,
     _subs: Vec<Subscription>,
 }
 
@@ -247,6 +253,12 @@ impl GlobalModalsView {
         let todo_create_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Nhập nội dung công việc…", "Enter task description…"))
+        });
+        let sched_text_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nhập nội dung tin nhắn cần hẹn giờ gửi…")
+        });
+        let sched_time_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("+30p, 08:30, hoặc 25/12 09:00")
         });
         let atg_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(lang, "Tìm nhóm…", "Search groups…"))
@@ -523,6 +535,10 @@ impl GlobalModalsView {
             label_color_idx: 4,
             label_edit_id: None,
             label_saving: false,
+            sched_text_input,
+            sched_time_input,
+            sched_remote_247: true,
+            sched_last_key: String::new(),
             _subs: subs,
         }
     }
@@ -4378,8 +4394,8 @@ impl GlobalModalsView {
                             } else {
                                 t(
                                     lang,
-                                    "Bấm \"Quét toàn ổ cứng\" để tự động tìm thư mục DPZalo/DPZalo cũ, Zalo Received Files và ZaloPC, hoặc chọn thư mục thủ công.",
-                                    "Click \"Scan all drives\" to auto-discover legacy DPZalo/DPZalo, Zalo Received Files and ZaloPC folders, or pick manually.",
+                                    "Bấm \"Quét toàn ổ cứng\" để tự động tìm thư mục DPChat/DPChat cũ, Zalo Received Files và ZaloPC, hoặc chọn thư mục thủ công.",
+                                    "Click \"Scan all drives\" to auto-discover legacy DPChat/DPChat, Zalo Received Files and ZaloPC folders, or pick manually.",
                                 )
                             }),
                     ),
@@ -4389,8 +4405,8 @@ impl GlobalModalsView {
                 let st_toggle = self.store.clone();
                 let id_toggle = src.id.clone();
                 let (badge_text, badge_bg, badge_fg) = match src.kind {
-                    api::LegacySourceKind::DpZaloData => (
-                        "DPZalo / DPZalo",
+                    api::LegacySourceKind::DpChatData => (
+                        "DPChat / DPChat",
                         hexa(0x10b981, 0.16),
                         gpui::rgb(0x10b981),
                     ),
@@ -4577,8 +4593,8 @@ impl GlobalModalsView {
                     .text_color(pal.muted)
                     .child(t(
                         lang,
-                        "Hỗ trợ cả thư mục DPZalo/DPZalo cũ (tin nhắn, hội thoại, tệp) và ZaloPC / Zalo Received Files (ảnh, video, tài liệu). Chỉ sao chép & gộp sang DPZalo, không xoá dữ liệu gốc.",
-                        "Supports both legacy DPZalo/DPZalo (messages, chats, files) and ZaloPC / Zalo Received Files (photos, videos, documents). Copies and merges safely without deleting originals.",
+                        "Hỗ trợ cả thư mục DPChat/DPChat cũ (tin nhắn, hội thoại, tệp) và ZaloPC / Zalo Received Files (ảnh, video, tài liệu). Chỉ sao chép & gộp sang DPChat, không xoá dữ liệu gốc.",
+                        "Supports both legacy DPChat/DPChat (messages, chats, files) and ZaloPC / Zalo Received Files (photos, videos, documents). Copies and merges safely without deleting originals.",
                     )),
             )
             // Hàng nút quét toàn ổ cứng + chọn thư mục thủ công
@@ -5349,7 +5365,7 @@ impl GlobalModalsView {
             .gap(px(14.0))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(modal_header(
-                t(lang, "Chuyển tài khoản DPZalo", "Switch DPZalo Account"),
+                t(lang, "Chuyển tài khoản DPChat", "Switch DPChat Account"),
                 pal,
                 move |_, cx| {
                     social_actions::close_account_switcher(st_close.clone(), cx);
@@ -5743,6 +5759,451 @@ impl GlobalModalsView {
             card,
         )
     }
+
+    fn render_schedule_modal(
+        &mut self,
+        platform: String,
+        target_id: String,
+        target_name: String,
+        draft_init: String,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let modal_key = format!("{platform}:{target_id}:{draft_init}");
+        if self.sched_last_key != modal_key {
+            self.sched_last_key = modal_key;
+            self.sched_remote_247 = platform != "zalo";
+            let t_in = self.sched_text_input.clone();
+            let tm_in = self.sched_time_input.clone();
+            let init_txt = draft_init.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                t_in.update(cx, |i, cx| i.set_value(init_txt, window, cx));
+                tm_in.update(cx, |i, cx| i.set_value("+30p".to_string(), window, cx));
+            });
+        }
+
+        let (plat_label, plat_color) = match platform.as_str() {
+            "line" => ("LINE", hex(0x06C755)),
+            "telegram" => ("Telegram", hex(0x2AABEE)),
+            _ => ("Zalo", hex(0x0068FF)),
+        };
+
+        let raw_time = self.sched_time_input.read(cx).value().to_string();
+        let now_ts = now_ms();
+        let parsed_time = crate::app::scheduler::parse_schedule_input(&raw_time, now_ts);
+        let preview_el = match &parsed_time {
+            Ok(ts) => div()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(hex(0x16A34A))
+                .child(format!(
+                    "Sẽ tự động gửi lúc: {}",
+                    crate::app::scheduler::format_schedule_time(*ts)
+                )),
+            Err(err) => div()
+                .text_size(px(11.5))
+                .text_color(pal.danger)
+                .child(err.clone()),
+        };
+
+        let st_close = self.store.clone();
+        let st_bg = self.store.clone();
+        let st_submit = self.store.clone();
+        let st_clear = self.store.clone();
+        let text_inp_sub = self.sched_text_input.clone();
+        let time_inp_sub = self.sched_time_input.clone();
+        let remote_on = self.sched_remote_247;
+        let can_remote = platform == "telegram" || platform == "line";
+
+        let presets: [(&str, String); 5] = [
+            ("+15 phút", "+15p".into()),
+            ("+30 phút", "+30p".into()),
+            ("+1 giờ", "+1h".into()),
+            ("+2 giờ", "+2h".into()),
+            (
+                "Sáng mai 08:00",
+                {
+                    let ts = crate::app::scheduler::preset_tomorrow_morning(8, 0);
+                    let f = crate::app::scheduler::format_schedule_time(ts);
+                    // format_schedule_time trả "HH:MM · DD/MM/YYYY" -> đổi thành "DD/MM/YYYY HH:MM"
+                    if let Some((hm, dmy)) = f.split_once(" · ") {
+                        format!("{dmy} {hm}")
+                    } else {
+                        "08:00".into()
+                    }
+                },
+            ),
+        ];
+
+        let mut preset_row = div().w_full().flex().flex_wrap().gap(px(6.0));
+        for (pi, (lbl, val)) in presets.into_iter().enumerate() {
+            let tm_set = self.sched_time_input.clone();
+            let active_p = raw_time.trim().eq_ignore_ascii_case(val.trim());
+            preset_row = preset_row.child(
+                div()
+                    .id(SharedString::from(format!("sched-preset-{pi}")))
+                    .px(px(9.0))
+                    .py(px(4.5))
+                    .rounded(px(7.0))
+                    .bg(if active_p { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if active_p { pal.accent } else { pal.border })
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if active_p { pal.accent_fg } else { pal.text })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        let v = val.clone();
+                        tm_set.update(cx, |i, cx| i.set_value(v, window, cx));
+                        cx.notify();
+                    }))
+                    .child(lbl),
+            );
+        }
+
+        let scheduled_items = self.store.read(cx).scheduled_msgs.clone();
+        let has_finished = scheduled_items.iter().any(|m| m.status != "pending");
+        let mut queue_col = div()
+            .id("sched-queue-scroll")
+            .w_full()
+            .max_h(px(155.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if scheduled_items.is_empty() {
+            queue_col = queue_col.child(
+                div()
+                    .py(px(8.0))
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child("Chưa có tin nhắn nào đang chờ hẹn giờ."),
+            );
+        } else {
+            for (qi, item) in scheduled_items.iter().rev().take(12).enumerate() {
+                let st_cancel = self.store.clone();
+                let item_id = item.id.clone();
+                let is_pending = item.status == "pending";
+                let status_txt = match item.status.as_str() {
+                    "pending" => match item.delivery.as_str() {
+                        "telegram_cloud" => "Chờ gửi · Telegram Cloud 24/7",
+                        "nuc" => "Chờ gửi · Trạm NUC 24/7",
+                        _ => "Chờ gửi · Cục bộ PC",
+                    },
+                    "sent" => "Đã gửi",
+                    "cancelled" => "Đã huỷ",
+                    _ => "Gửi lỗi",
+                };
+                let status_col = match item.status.as_str() {
+                    "pending" => pal.accent_fg,
+                    "sent" => hex(0x16A34A),
+                    "cancelled" => pal.muted,
+                    _ => pal.danger,
+                };
+                queue_col = queue_col.child(
+                    div()
+                        .id(SharedString::from(format!("sched-item-{qi}")))
+                        .w_full()
+                        .px(px(9.0))
+                        .py(px(6.5))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(pal.text)
+                                                .truncate()
+                                                .child(format!(
+                                                    "[{}] {} · {}",
+                                                    item.platform.to_uppercase(),
+                                                    item.target_name,
+                                                    crate::app::scheduler::format_schedule_time(
+                                                        item.send_at_ms
+                                                    )
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(pal.text2)
+                                        .truncate()
+                                        .child(item.text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(status_col)
+                                        .child(if item.error.is_empty() {
+                                            status_txt.to_string()
+                                        } else {
+                                            format!("{status_txt}: {}", item.error)
+                                        }),
+                                ),
+                        )
+                        .when(is_pending, |el| {
+                            el.child(
+                                div()
+                                    .id(SharedString::from(format!("sched-cancel-{qi}")))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(hexa(0xEF4444, 0.14))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        crate::app::scheduler::cancel_scheduled_msg(
+                                            st_cancel.clone(),
+                                            item_id.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child("Huỷ"),
+                            )
+                        }),
+                );
+            }
+        }
+
+        let card = div()
+            .id("schedule-msg-card")
+            .w(px(500.0))
+            .max_w(px(520.0))
+            .rounded(px(14.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(modal_header("Hẹn giờ gửi tin nhắn", pal, move |_, cx| {
+                crate::app::scheduler::close_schedule_modal(st_close.clone(), cx);
+            }))
+            .child(
+                div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded(px(6.0))
+                                    .bg(plat_color)
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hex(0xFFFFFF))
+                                    .child(plat_label),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(format!("Người / nhóm nhận: {target_name}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.muted)
+                                    .child("Nội dung tin nhắn"),
+                            )
+                            .child(Input::new(&self.sched_text_input).w_full()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.muted)
+                                    .child("Chọn nhanh hoặc nhập giờ gửi (+15p, 08:30, 25/12 09:00)"),
+                            )
+                            .child(preset_row)
+                            .child(Input::new(&self.sched_time_input).small().w_full())
+                            .child(preview_el),
+                    )
+                    .child(if can_remote {
+                        div()
+                            .id("sched-remote-toggle")
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(9.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(if remote_on { pal.accent } else { pal.border })
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sched_remote_247 = !this.sched_remote_247;
+                                cx.notify();
+                            }))
+                            .child(render_check_box(remote_on, pal))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text)
+                                    .child(if platform == "telegram" {
+                                        "Gửi qua Telegram Cloud (tự phát đúng giờ kể cả khi tắt PC)"
+                                    } else {
+                                        "Gửi qua Trạm Intel NUC 24/7 (chạy cả khi tắt PC; tự chuyển cục bộ nếu NUC tắt)"
+                                    }),
+                            )
+                            .into_any_element()
+                    } else {
+                        div()
+                            .px(px(10.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .text_size(px(11.5))
+                            .text_color(pal.muted)
+                            .child("Zalo sẽ tự động gửi đúng giờ khi DPChat đang mở hoặc thu gọn xuống khay hệ thống.")
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "sched-btn-cancel",
+                                "Đóng",
+                                false,
+                                false,
+                                pal,
+                                {
+                                    let st_c2 = self.store.clone();
+                                    move |_, cx| {
+                                        crate::app::scheduler::close_schedule_modal(st_c2.clone(), cx);
+                                    }
+                                },
+                            ))
+                            .child(action_btn(
+                                "sched-btn-submit",
+                                "Đặt lịch gửi",
+                                true,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    let txt = text_inp_sub.read(cx).value().to_string();
+                                    let tm = time_inp_sub.read(cx).value().to_string();
+                                    match crate::app::scheduler::parse_schedule_input(&tm, now_ms()) {
+                                        Ok(ts) => {
+                                            crate::app::scheduler::submit_schedule(
+                                                st_submit.clone(),
+                                                txt,
+                                                ts,
+                                                remote_on && can_remote,
+                                                cx,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            st_submit.update(cx, |s, cx| s.show_toast(e, true, cx));
+                                        }
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .pt(px(8.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.muted)
+                                            .child(format!(
+                                                "Danh sách lịch hẹn ({})",
+                                                scheduled_items.len()
+                                            )),
+                                    )
+                                    .when(has_finished, |el| {
+                                        el.child(
+                                            div()
+                                                .id("sched-clear-done")
+                                                .text_size(px(11.0))
+                                                .text_color(pal.accent_fg)
+                                                .cursor_pointer()
+                                                .on_click(move |_, _, cx| {
+                                                    crate::app::scheduler::clear_finished_scheduled(
+                                                        st_clear.clone(),
+                                                        cx,
+                                                    );
+                                                })
+                                                .child("Dọn tin đã xong"),
+                                        )
+                                    }),
+                            )
+                            .child(queue_col),
+                    ),
+            );
+
+        modal_backdrop(
+            "schedule-msg-backdrop",
+            pal,
+            move |_, cx| {
+                crate::app::scheduler::close_schedule_modal(st_bg.clone(), cx);
+            },
+            card.into_any_element(),
+        )
+    }
 }
 
 impl Render for GlobalModalsView {
@@ -5767,6 +6228,8 @@ impl Render for GlobalModalsView {
             account_switcher_open,
             label_manager_open,
             legacy_import_open,
+            schedule_modal,
+            schedule_modal_draft,
         ) = {
             let s = self.store.read(cx);
             let fwd = if let Some(b) = s.forward_batch.as_ref().filter(|v| !v.is_empty()) {
@@ -5796,6 +6259,8 @@ impl Render for GlobalModalsView {
                 s.account_switcher_open,
                 s.label_manager_open,
                 s.legacy_import_open,
+                s.schedule_modal.clone(),
+                s.schedule_modal_draft.clone(),
             )
         };
 
@@ -5943,6 +6408,19 @@ impl Render for GlobalModalsView {
         if label_manager_open {
             layers.push(self.render_label_manager_modal(lang, pal, cx));
         }
+        if let Some((plat, tid, tname)) = schedule_modal {
+            layers.push(self.render_schedule_modal(
+                plat,
+                tid,
+                tname,
+                schedule_modal_draft,
+                pal,
+                window,
+                cx,
+            ));
+        } else if !self.sched_last_key.is_empty() {
+            self.sched_last_key.clear();
+        }
 
         if layers.is_empty() {
             return div().into_any_element();
@@ -5960,6 +6438,29 @@ impl Render for GlobalModalsView {
         }
         host.into_any_element()
     }
+}
+
+/// Kiểm tra nhanh có bất kỳ modal toàn cục nào trong `GlobalModalsView` đang mở hay không,
+/// phục vụ khởi tạo lười (lazy-init) trong `RootShell` lúc mở ứng dụng.
+pub fn has_any_global_modal(s: &AppStore) -> bool {
+    s.forward_for.is_some()
+        || s.forward_batch.as_ref().is_some_and(|v| !v.is_empty())
+        || s.forward_media.is_some()
+        || s.poll_modal_open
+        || s.reminder_modal_open
+        || s.todo_modal_open
+        || s.poll_detail_modal.is_some()
+        || s.hide_conv_for.is_some()
+        || s.confirm_thread_act.is_some()
+        || s.add_to_group_for.is_some()
+        || s.reminder_detail.is_some()
+        || s.sticker_preview_pack.is_some()
+        || s.msg_preview_modal.is_some()
+        || s.logout_confirm
+        || s.account_switcher_open
+        || s.label_manager_open
+        || s.legacy_import_open
+        || s.schedule_modal.is_some()
 }
 
 /// Hàm tiện ích dựng `GlobalModalsView` trong tầng gốc của Shell.

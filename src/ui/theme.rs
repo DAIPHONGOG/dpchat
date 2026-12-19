@@ -1,4 +1,4 @@
-//! Hệ thống giao diện và bảng màu chủ đề cho DPZalo (GPUI).
+//! Hệ thống giao diện và bảng màu chủ đề cho DPChat (GPUI).
 //!
 //! Hỗ trợ đầy đủ 2 bảng màu **Obsidian Dark** và **Light**, chuyển đổi tức thì
 //! cùng với đồng bộ `gpui_component::ThemeMode`.
@@ -201,6 +201,12 @@ pub fn readable_accent_fg_rgb(rgb: u32, is_dark: bool) -> u32 {
     cur
 }
 
+/// Kiểm tra lựa chọn phông chữ hiện tại có cần nạp đồng bộ bộ font OFL trước frame đầu hay không.
+#[inline]
+pub fn ui_font_needs_bundled_sync(pref: &str) -> bool {
+    matches!(pref.trim(), "inter" | "be_vietnam_pro")
+}
+
 /// Cập nhật lựa chọn phông chữ toàn cục (`"system"` | `"inter"` | `"be_vietnam_pro"`).
 pub fn set_ui_font_pref(pref: &str) {
     let code = match pref.trim() {
@@ -274,7 +280,7 @@ pub fn hexa(v: u32, a: f32) -> Hsla {
     c.into()
 }
 
-/// Bảng màu toàn cục DPZalo (Obsidian Dark & Light).
+/// Bảng màu toàn cục DPChat (Obsidian Dark & Light).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub is_dark: bool,
@@ -663,6 +669,10 @@ mod tests {
 
     #[test]
     fn bundled_ui_fonts_are_valid_ttf_faces() {
+        assert!(!ui_font_needs_bundled_sync("system"));
+        assert!(!ui_font_needs_bundled_sync(""));
+        assert!(ui_font_needs_bundled_sync("inter"));
+        assert!(ui_font_needs_bundled_sync("be_vietnam_pro"));
         set_ui_font_pref("system");
         assert_eq!(current_ui_font_family(), NATIVE_UI_FONT_FAMILY);
         set_ui_font_pref("inter");

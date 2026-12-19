@@ -2,8 +2,13 @@
 name = "zalo-core"
 version = "0.1.0"
 edition = "2021"
-description = "Core protocol, cryptography, WebSocket, sync-v2, and VoIP transport primitives for DPZalo."
+description = "Core protocol, cryptography, WebSocket, sync-v2, and VoIP transport primitives for DPChat."
 license = "GPL-3.0-only"
+
+[features]
+default = ["native-tls"]
+native-tls = ["reqwest/default-tls"]
+pure-rust = ["reqwest/rustls-tls"]
 
 [dependencies]
 aes = "0.8"
@@ -26,7 +31,7 @@ thiserror = "2"
 rand = "0.8"
 hex = "0.4"
 flate2 = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "default-tls", "cookies"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "sync"] }
 tungstenite = "0.21"
 tokio-tungstenite = { version = "0.21", features = ["rustls-tls-native-roots"] }

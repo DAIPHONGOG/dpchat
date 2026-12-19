@@ -140,6 +140,11 @@ unsafe impl Sync for FfmpegFfi {}
 
 static FFMPEG_FFI: OnceLock<Option<FfmpegFfi>> = OnceLock::new();
 
+/// Mở thư viện động đầu tiên tồn tại trong danh sách `candidates`.
+///
+/// # Safety
+///
+/// - `dlopen` thực thi mã khởi tạo của thư viện động được nạp; caller chỉ truyền tên thư viện hệ thống tin cậy (`libavcodec`/`libswscale`).
 #[cfg(unix)]
 unsafe fn dlopen_any(candidates: &[&str]) -> *mut c_void {
     for &name in candidates {
@@ -153,6 +158,12 @@ unsafe fn dlopen_any(candidates: &[&str]) -> *mut c_void {
     ptr::null_mut()
 }
 
+/// Nạp con trỏ hàm kiểu `T` từ `handle` thư viện động theo tên ký hiệu kết thúc bằng NUL.
+///
+/// # Safety
+///
+/// - `handle` phải là handle hợp lệ trả về từ `dlopen`.
+/// - `name` phải kết thúc bằng byte NUL (`\0`) và chữ ký ABI của ký hiệu trong thư viện phải khớp chính xác với kiểu hàm `T`.
 #[cfg(unix)]
 unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
     let raw = libc::dlsym(handle, name.as_ptr() as *const c_char);
@@ -171,6 +182,7 @@ fn get_ffi() -> Option<&'static FfmpegFfi> {
 #[cfg(unix)]
 fn get_ffi() -> Option<&'static FfmpegFfi> {
     FFMPEG_FFI
+        // SAFETY: Chỉ nạp 1 lần các thư viện `libavcodec`/`libswscale` của hệ thống qua `dlopen`/`dlsym` với đúng chữ ký C ABI của FFmpeg.
         .get_or_init(|| unsafe {
             #[cfg(target_os = "macos")]
             const PAIRS: &[(&str, &str)] = &[
@@ -336,6 +348,11 @@ fn fit_dimensions(src_w: c_int, src_h: c_int, max_dim: u32) -> (c_int, c_int) {
     (even((src_w as f64) * scale), even((src_h as f64) * scale))
 }
 
+/// Chuyển đổi khung hình YUV420P/YUVJ420P sang RGBA8 thuần Rust khi thiếu `libswscale`.
+///
+/// # Safety
+///
+/// - `fp` phải trỏ tới `AVFrame` hợp lệ còn sống do `avcodec_receive_frame` xuất ra, với các mặt phẳng `data[0..3]` và `linesize[0..3]` đủ vùng nhớ cho kích thước `width x height`.
 unsafe fn yuv420p_to_rgba_fallback(
     ffi: &FfmpegFfi,
     fp: &AVFramePrefix,
@@ -412,6 +429,7 @@ unsafe impl Send for LiveVideoDecoder {}
 
 impl Drop for LiveVideoDecoder {
     fn drop(&mut self) {
+        // SAFETY: Toàn bộ tài nguyên FFmpeg (`sws_buf`, `sws_ctx`, `frame_tmp`, `frame_cur`, `pkt`, `ctx`) thuộc sở hữu độc quyền của `LiveVideoDecoder` và được giải phóng đúng một lần khi khác null.
         unsafe {
             if !self.sws_buf.is_null() {
                 (self.ffi.av_free)(self.sws_buf as *mut c_void);
@@ -455,6 +473,7 @@ impl LiveVideoDecoder {
         let dec_name = normalize_decoder_name(codec_raw);
         let hevc = dec_name == b"hevc\0";
 
+        // SAFETY: Toàn bộ con trỏ FFmpeg được kiểm tra null/mã lỗi ngay sau cấp phát và giải phóng đầy đủ trên mọi nhánh lỗi trước khi trả về `Err`.
         unsafe {
             let av_codec = (ffi.avcodec_find_decoder_by_name)(dec_name.as_ptr() as *const c_char);
             if av_codec.is_null() {
@@ -469,14 +488,14 @@ impl LiveVideoDecoder {
             let mut opts: *mut c_void = ptr::null_mut();
             (ffi.av_dict_set)(
                 &mut opts,
-                b"flags\0".as_ptr() as *const c_char,
-                b"+low_delay\0".as_ptr() as *const c_char,
+                c"flags".as_ptr(),
+                c"+low_delay".as_ptr(),
                 0,
             );
             (ffi.av_dict_set)(
                 &mut opts,
-                b"threads\0".as_ptr() as *const c_char,
-                b"1\0".as_ptr() as *const c_char,
+                c"threads".as_ptr(),
+                c"1".as_ptr(),
                 0,
             );
             let open_rc = (ffi.avcodec_open2)(ctx, av_codec, &mut opts);
@@ -528,6 +547,7 @@ impl LiveVideoDecoder {
     pub fn reset(&mut self) {
         if !self.ctx.is_null() {
             if let Some(flush) = self.ffi.avcodec_flush_buffers {
+                // SAFETY: `self.ctx` là `AVCodecContext` hợp lệ đã mở bởi `avcodec_open2` và được mượn độc quyền qua `&mut self`.
                 unsafe { flush(self.ctx) };
             }
         }
@@ -539,6 +559,7 @@ impl LiveVideoDecoder {
             return None;
         }
 
+        // SAFETY: `&mut self` đảm bảo độc quyền truy cập `ctx`/`pkt`/`frame_cur`/`sws_*`; bộ đệm `mem` cấp phát kèm `AV_INPUT_BUFFER_PADDING_SIZE` byte 0 và chuyển giao cho `av_packet_from_data` (hoặc `av_free` nếu lỗi).
         unsafe {
             let pkt_len_i32 = c_int::try_from(packet.len()).ok()?;
             let alloc_len = packet.len().checked_add(AV_INPUT_BUFFER_PADDING_SIZE)?;

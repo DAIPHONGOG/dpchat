@@ -19,16 +19,16 @@ use smallvec::SmallVec;
 
 use crate::api;
 
-const MAX_AVATAR_ENTRIES: usize = 1024;
-const MAX_AVATAR_BYTES: usize = 64 * 1024 * 1024; // 64 MB (~1024 avatar/thumb ≤160px nóng 0ms, tránh thrash/flicker khi mở nhiều nhóm lớn)
-const MAX_MEDIA_ENTRIES: usize = 128;
-const MAX_MEDIA_BYTES: usize = 48 * 1024 * 1024; // 48 MB (ảnh chat + lưới GIF thumb không tự đuổi)
-const MAX_LIGHTBOX_ENTRIES: usize = 3;
-const MAX_LIGHTBOX_BYTES: usize = 48 * 1024 * 1024; // 48 MB (đúng 3 ảnh: hiện tại ± 1)
-const MAX_EMOJI_ENTRIES: usize = 1600;
-const MAX_EMOJI_BYTES: usize = 20 * 1024 * 1024; // 20 MB (đủ trọn 1.440 ô emoji Zalo 48px = ~12.7 MB)
-const MAX_STICKER_ENTRIES: usize = 40;
-const MAX_STICKER_BYTES: usize = 24 * 1024 * 1024; // 24 MB sticker động/tĩnh
+const MAX_AVATAR_ENTRIES: usize = 384;
+const MAX_AVATAR_BYTES: usize = 20 * 1024 * 1024; // 20 MB (~384 avatar/thumb ≤160px nóng 0ms, giảm hơn 3x so với 64 MB)
+const MAX_MEDIA_ENTRIES: usize = 96;
+const MAX_MEDIA_BYTES: usize = 40 * 1024 * 1024; // 40 MB ảnh chat/video thumb (đệm an toàn khi cuộn nhanh; tự thu về 14 MB khi rảnh)
+const MAX_LIGHTBOX_ENTRIES: usize = 2;
+const MAX_LIGHTBOX_BYTES: usize = 28 * 1024 * 1024; // 28 MB (ảnh hiện tại + 1 ảnh kế tiếp; xả ngay khi đóng)
+const MAX_EMOJI_ENTRIES: usize = 512;
+const MAX_EMOJI_BYTES: usize = 8 * 1024 * 1024; // 8 MB (~512 ô emoji nóng; còn lại đọc <0.2ms từ đĩa ecell/)
+const MAX_STICKER_ENTRIES: usize = 20;
+const MAX_STICKER_BYTES: usize = 12 * 1024 * 1024; // 12 MB sticker động/tĩnh
 const FAIL_BACKOFF_SECS: u64 = 10;
 
 /// Dữ liệu khung hình giải mã sẵn cho sticker (tĩnh = 1 khung, động sprite/GIF = N khung)
@@ -370,13 +370,38 @@ fn schedule_background_purge() {
     });
 }
 
-/// Yêu cầu bộ cấp phát `mimalloc` (Rust) & `glibc` (SQLite/Mesa) trả ngay các trang RAM rảnh về OS.
+/// Cấu hình `mimalloc` trả trang RAM trống (decommit) nhanh về hệ điều hành ngay lúc khởi động:
+/// giảm mạnh Private Commit tích tụ trên các luồng Tokio giải mã ảnh/JSON.
+pub fn configure_mimalloc_low_ram() {
+    unsafe {
+        extern "C" {
+            fn mi_option_set_enabled(option: std::ffi::c_int, enable: bool);
+            fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+        }
+        // Giá trị khớp chính xác `enum mi_option_e` trong `libmimalloc-sys 0.1.49` (v2/include/mimalloc.h):
+        // 5 = mi_option_purge_decommits, 12 = mi_option_abandoned_page_purge,
+        // 15 = mi_option_purge_delay (ms), 24 = mi_option_arena_purge_mult.
+        mi_option_set_enabled(5, true);
+        mi_option_set_enabled(12, true);
+        mi_option_set(15, 1000);
+        mi_option_set(24, 2);
+    }
+}
+
+/// Yêu cầu bộ cấp phát `mimalloc` (Rust) & C-heap (Windows Heap / glibc) trả ngay các trang RAM rảnh về OS.
 pub fn purge_allocator_memory() {
     unsafe {
         extern "C" {
             fn mi_collect(force: bool);
         }
         mi_collect(true);
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let heap = windows_sys::Win32::System::Memory::GetProcessHeap();
+        if !heap.is_null() {
+            let _ = windows_sys::Win32::System::Memory::HeapCompact(heap, 0);
+        }
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
@@ -385,6 +410,67 @@ pub fn purge_allocator_memory() {
         }
         let _ = malloc_trim(0);
     }
+}
+
+/// Nhắc Windows thu gọn Working Set tiến trình (chỉ gọi khi ẩn xuống khay hệ thống hoặc khi người dùng bấm dọn RAM).
+pub fn trim_windows_working_set() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        let proc = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let _ = windows_sys::Win32::System::Memory::SetProcessWorkingSetSizeEx(
+            proc,
+            usize::MAX,
+            usize::MAX,
+            0,
+        );
+    }
+}
+
+/// Đọc dung lượng RAM hiện tại của tiến trình `(working_set_mb, private_commit_mb)` để hiển thị trong Cài đặt.
+pub fn current_process_memory_mb() -> Option<(f64, f64)> {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        let proc = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        let mut pmc: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if K32GetProcessMemoryInfo(
+            proc,
+            (&mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            pmc.cb,
+        ) != 0
+        {
+            let ws = pmc.WorkingSetSize as f64 / (1024.0 * 1024.0);
+            let priv_b = pmc.PrivateUsage as f64 / (1024.0 * 1024.0);
+            return Some((ws, priv_b));
+        }
+        None
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Trả về `(tổng_mục_cache, tổng_bytes_cpu_bgra)` hiện giữ trong `media_cache`.
+pub fn cache_memory_stats() -> (usize, usize) {
+    let Ok(g) = cache().lock() else {
+        return (0, 0);
+    };
+    let entries = g.avatars.entries.len()
+        + g.media.entries.len()
+        + g.lightbox_hd.entries.len()
+        + g.emojis.entries.len()
+        + g.stickers.len()
+        + usize::from(g.hover_gif.is_some());
+    let bytes = g.avatars.cur_bytes
+        + g.media.cur_bytes
+        + g.lightbox_hd.cur_bytes
+        + g.emojis.cur_bytes
+        + g.stickers_bytes;
+    (entries, bytes)
 }
 
 /// Xả ngay toàn bộ ảnh HD Lightbox khỏi RAM, vô hiệu hóa các tác vụ tải HD đang chạy nền
@@ -399,31 +485,47 @@ pub fn clear_lightbox_hd() {
 }
 
 /// Xả sạch ảnh HD Lightbox và hạ mềm phần cache media/filmstrip tích tụ sau khi đóng Lightbox:
-/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược 12–48 MB sau khi đã đóng.
-/// - Giữ lại ~24 MB ảnh chat nóng + ~28 MB avatar/thumb gần nhất để quay về cửa sổ chat 0ms không chớp.
+/// - Vô hiệu hoá mọi tác vụ tải HD in-flight (`LIGHTBOX_GEN`) để không chèn ngược 12–28 MB sau khi đã đóng.
+/// - Giữ lại ~16 MB ảnh chat nóng + ~12 MB avatar/thumb gần nhất để quay về cửa sổ chat 0ms không chớp.
 pub fn release_after_lightbox() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
-        g.media.evict_over_limit(48, 24 * 1024 * 1024, &mut dropped);
-        g.avatars.evict_over_limit(480, 28 * 1024 * 1024, &mut dropped);
+        g.media.evict_over_limit(32, 16 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(240, 12 * 1024 * 1024, &mut dropped);
     }
     enqueue_drops(dropped);
 }
 
-/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s):
-/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 6 MB và ảnh chat xuống 12 MB
-/// - GIỮ NGUYÊN avatar (10 MB) + emoji + ~8–12 ảnh đang xem gần nhất để mở lại từ tray 0ms không chớp!
+/// Hạ mềm bộ đệm ảnh khi cửa sổ đang mở nhưng nhàn rỗi lâu (Idle Memory Guard):
+/// vẫn giữ lại ảnh/avatar phòng đang xem để thao tác lại không chớp.
+pub fn trim_for_idle() {
+    let mut dropped = Vec::new();
+    if let Ok(mut g) = cache().lock() {
+        g.media.evict_over_limit(24, 14 * 1024 * 1024, &mut dropped);
+        g.evict_stickers(10, 6 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(200, 10 * 1024 * 1024, &mut dropped);
+        g.emojis.evict_over_limit(256, 4 * 1024 * 1024, &mut dropped);
+        if let Some((_, sf)) = g.hover_gif.take() {
+            dropped.extend(sf.frames.iter().cloned());
+        }
+    }
+    enqueue_drops(dropped);
+}
+
+/// Thu gọn RAM có chọn lọc khi app ẩn xuống khay hệ thống lâu (> 45s) hoặc khi người dùng bấm "Giải phóng RAM ngay":
+/// - Xả sạch ảnh HD Lightbox, cắt gọn sticker xuống 4 MB và ảnh chat xuống 8 MB
+/// - GIỮ NGUYÊN avatar nóng (6 MB) + emoji hay dùng + ảnh đang xem gần nhất để mở lại 0ms không chớp!
 pub fn trim_for_tray() {
     LIGHTBOX_GEN.fetch_add(1, Ordering::SeqCst);
     let mut dropped = Vec::new();
     if let Ok(mut g) = cache().lock() {
         g.lightbox_hd.clear(&mut dropped);
-        g.media.evict_over_limit(18, 12 * 1024 * 1024, &mut dropped);
-        g.evict_stickers(12, 6 * 1024 * 1024, &mut dropped);
-        g.avatars.evict_over_limit(180, 10 * 1024 * 1024, &mut dropped);
-        g.emojis.evict_over_limit(320, 4 * 1024 * 1024, &mut dropped);
+        g.media.evict_over_limit(12, 8 * 1024 * 1024, &mut dropped);
+        g.evict_stickers(6, 4 * 1024 * 1024, &mut dropped);
+        g.avatars.evict_over_limit(128, 6 * 1024 * 1024, &mut dropped);
+        g.emojis.evict_over_limit(192, 3 * 1024 * 1024, &mut dropped);
         if let Some((_, sf)) = g.hover_gif.take() {
             dropped.extend(sf.frames.iter().cloned());
         }
@@ -735,10 +837,10 @@ pub fn decode_sprite_sticker(
     }
 }
 
-/// Logo DPZalo nhúng sẵn dạng `Arc<RenderImage>`.
-pub fn dpzalo_logo() -> Option<Arc<RenderImage>> {
+/// Logo DPChat nhúng sẵn dạng `Arc<RenderImage>`.
+pub fn dpchat_logo() -> Option<Arc<RenderImage>> {
     LOGO_IMG
-        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/dpzalo.png"), 0))
+        .get_or_init(|| decode_bytes_to_render_image(include_bytes!("../../assets/dpchat.png"), 0))
         .clone()
 }
 

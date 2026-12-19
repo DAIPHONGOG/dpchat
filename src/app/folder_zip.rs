@@ -493,7 +493,7 @@ mod tests {
 
     fn tmp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-folderzip-{name}-{}-{}",
+            "dpchat-folderzip-{name}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
@@ -513,7 +513,7 @@ mod tests {
     fn zips_tree_with_root_folder_and_readable_content() {
         let base = tmp("tree");
         let src = base.join("Báo cáo");
-        write(&src.join("a.txt"), b"hello dpzalo");
+        write(&src.join("a.txt"), b"hello dpchat");
         write(&src.join("sub/b.txt"), "xin chào".as_bytes());
         write(&src.join("img.png"), &[0u8; 64]);
         fs::create_dir_all(src.join("rong")).unwrap();

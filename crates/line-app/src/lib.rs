@@ -11,11 +11,69 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub use accounts::LineAccountSummary;
-pub use db::{LineContact, LineConversation, LineDb, LineMessage, LineProfile};
+pub use db::{LineContact, LineConversation, LineDb, LineMessage, LineProfile, LineStickerItem};
 pub use protocol::{
-    reaction_code_to_emoji, save_image_bytes_as_jpg, DirectQrSession, LineAlbum, LineAlbumPhoto,
-    LineDirectClient, LineSession,
+    build_line_mention_metadata, reaction_code_to_emoji, save_image_bytes_as_jpg, DirectQrSession,
+    LineAlbum, LineAlbumPhoto, LineDirectClient, LineMentionTarget, LinePollBatch, LineSession,
 };
+
+/// Định nghĩa một gói Sticker miễn phí mặc định của LINE (có PNG gốc trên CDN LINE).
+#[derive(Clone, Copy, Debug)]
+pub struct LineStickerPack {
+    pub name: &'static str,
+    pub pkg_id: &'static str,
+    pub stk_ver: &'static str,
+    pub stk_ids: &'static [&'static str],
+}
+
+pub const DEFAULT_LINE_STICKER_PACKS: &[LineStickerPack] = &[
+    LineStickerPack {
+        name: "Moon",
+        pkg_id: "1",
+        stk_ver: "1",
+        stk_ids: &[
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+            "17", "21", "100", "101",
+        ],
+    },
+    LineStickerPack {
+        name: "Brown & Cony",
+        pkg_id: "2",
+        stk_ver: "1",
+        stk_ids: &[
+            "18", "19", "20", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+            "33", "34", "35", "36", "37", "38",
+        ],
+    },
+    LineStickerPack {
+        name: "Sally & Friends",
+        pkg_id: "3",
+        stk_ver: "1",
+        stk_ids: &[
+            "180", "181", "182", "183", "184", "185", "186", "187", "188", "189", "190", "191",
+            "192", "193", "194", "195", "196", "197", "198", "199",
+        ],
+    },
+    LineStickerPack {
+        name: "James & Boss",
+        pkg_id: "4",
+        stk_ver: "1",
+        stk_ids: &[
+            "260", "261", "262", "263", "264", "265", "266", "267", "268", "269", "270", "271",
+            "272", "273", "274", "275", "276", "277", "278", "279",
+        ],
+    },
+];
+
+/// Tóm tắt kết quả đồng bộ bù im lặng khi mở ứng dụng của nền tảng LINE.
+#[derive(Clone, Debug, Default)]
+pub struct LineSilentSyncSummary {
+    pub rooms_checked: usize,
+    pub new_messages: usize,
+    pub unsent_reconciled: usize,
+    pub affected_chats: Vec<String>,
+    pub ts: i64,
+}
 
 #[derive(Clone)]
 pub struct LineCore {
@@ -80,12 +138,26 @@ impl LineCore {
     }
 
     pub fn saved_certificate(&self) -> String {
+        let cur_dev = protocol::current_device_type();
+        let cert_dev = self
+            .db
+            .setting("line_certificate_device")
+            .unwrap_or_default();
+        if !cert_dev.is_empty() && cert_dev != cur_dev {
+            return String::new();
+        }
+        // Chứng chỉ lưu từ bản cũ chưa gắn nhãn thiết bị chỉ hợp lệ cho mặc định DESKTOPWIN.
+        if cert_dev.is_empty() && cur_dev != "DESKTOPWIN" {
+            return String::new();
+        }
         self.db.setting("line_certificate").unwrap_or_default()
     }
 
     pub fn save_certificate(&self, cert: &str) {
         if !cert.trim().is_empty() {
             self.db.set_setting("line_certificate", cert.trim());
+            self.db
+                .set_setting("line_certificate_device", protocol::current_device_type());
         }
     }
 
@@ -220,6 +292,154 @@ impl LineCore {
         Ok(self.db.list_conversations())
     }
 
+    /// Giải phóng bộ nhớ đệm SQLite LINE khi nhàn rỗi hoặc thu gọn khay.
+    pub fn shrink_memory(&self) {
+        self.db.shrink_memory();
+    }
+
+    /// Kiểm tra siêu tốc trên đĩa xem ảnh/video thumb/sticker đã tải sẵn trong `media-cache/` chưa.
+    pub fn existing_cached_media_path(
+        &self,
+        msg_type: &str,
+        msg_id: &str,
+        media_url: &str,
+    ) -> Option<PathBuf> {
+        let cache_dir = self.line_dir.join("media-cache");
+        let path = match msg_type {
+            "image" => cache_dir.join(format!("img_{}.jpg", sanitize_path_seg(msg_id))),
+            "video" => cache_dir.join(format!("vid_{}_thumb.jpg", sanitize_path_seg(msg_id))),
+            "sticker" => {
+                let stkid = media_url.strip_prefix("line-stk://")?;
+                let clean: String = stkid.chars().filter(|c| c.is_ascii_digit()).collect();
+                if clean.is_empty() {
+                    return None;
+                }
+                cache_dir.join(format!("stk_{clean}.png"))
+            }
+            _ => return None,
+        };
+        if path.is_file() && path.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// Kiểm tra siêu tốc trên đĩa xem ảnh Album LINE đã tải sẵn trong `album-cache/` chưa.
+    pub fn existing_album_photo_path(&self, album_id: &str, oid: &str) -> Option<PathBuf> {
+        let path = self
+            .line_dir
+            .join("album-cache")
+            .join(sanitize_path_seg(album_id))
+            .join(format!("{}.jpg", sanitize_path_seg(oid)));
+        if path.is_file() && path.metadata().map(|m| m.len() > 64).unwrap_or(false) {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    /// Đồng bộ lịch sử 1 phòng chat: kéo 100 tin mới nhất, tự động lặp `getPreviousMessagesV2WithRequest`
+    /// để lấp kín khoảng trống (khi tắt PC lâu) hoặc kéo sâu hết lịch sử đám mây còn lưu trên máy chủ LINE.
+    async fn sync_chat_history_deep(
+        &self,
+        chat_id: &str,
+        max_extra_pages: usize,
+        backfill_deep: bool,
+    ) -> Result<(usize, usize, Option<String>), String> {
+        let mut sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let prev_latest_ts = self.db.newest_ts_for(chat_id);
+        let list = match self
+            .direct
+            .fetch_messages(&sess.auth_token, &sess.mid, chat_id, 100, &self.db)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if is_token_refresh_error(&err) => {
+                sess = self.try_refresh_current_session().await?;
+                self.direct
+                    .fetch_messages(&sess.auth_token, &sess.mid, chat_id, 100, &self.db)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
+        let mut total_new = self.db.upsert_messages_returning_new(&list);
+        let reconciled = self.db.reconcile_unsent_in_window(chat_id, &list).len();
+        let last_id = list.last().map(|m| m.id.clone());
+
+        // Nếu có khoảng trống với dữ liệu cũ trong DB hoặc cần kéo sâu lịch sử đám mây (tối đa max_extra_pages × 100 tin)
+        if !list.is_empty() && max_extra_pages > 0 {
+            let batch_min = list
+                .iter()
+                .filter(|m| m.ts > 0)
+                .min_by_key(|m| m.ts)
+                .map(|m| (m.id.clone(), m.ts));
+            let has_gap = prev_latest_ts > 0
+                && batch_min
+                    .as_ref()
+                    .is_some_and(|(_, ts)| *ts > prev_latest_ts);
+            let mut cursor = if has_gap {
+                batch_min
+            } else if backfill_deep {
+                self.db.oldest_message_for(chat_id)
+            } else {
+                None
+            };
+            let mut pages_left = max_extra_pages;
+            while pages_left > 0 {
+                let Some((cur_id, cur_ts)) = cursor.clone() else {
+                    break;
+                };
+                if cur_ts <= 0 || cur_id.trim().parse::<i64>().is_err() {
+                    break;
+                }
+                pages_left -= 1;
+                let older = match self
+                    .direct
+                    .fetch_previous_messages(
+                        &sess.auth_token,
+                        &sess.mid,
+                        chat_id,
+                        cur_ts,
+                        &cur_id,
+                        100,
+                        &self.db,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                if older.is_empty() {
+                    break;
+                }
+                let added = self.db.upsert_messages_returning_new(&older);
+                total_new += added;
+                let next_min = older
+                    .iter()
+                    .filter(|m| m.ts > 0 && m.id != cur_id)
+                    .min_by_key(|m| m.ts)
+                    .map(|m| (m.id.clone(), m.ts));
+                let Some((next_id, next_ts)) = next_min else {
+                    break;
+                };
+                if next_ts > cur_ts || (next_ts == cur_ts && next_id == cur_id) {
+                    break;
+                }
+                if has_gap && !backfill_deep && next_ts <= prev_latest_ts {
+                    break;
+                }
+                if added == 0 && !has_gap {
+                    break;
+                }
+                cursor = Some((next_id, next_ts));
+            }
+        }
+        Ok((total_new, reconciled, last_id))
+    }
+
     pub async fn sync_messages(
         &self,
         chat_id: &str,
@@ -228,29 +448,71 @@ impl LineCore {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let list = match self
-            .direct
-            .fetch_messages(&sess.auth_token, &sess.mid, chat_id, limit, &self.db)
-            .await
-        {
-            Ok(v) => v,
-            Err(err) if is_token_refresh_error(&err) => {
-                let refreshed = self.try_refresh_current_session().await?;
-                self.direct
-                    .fetch_messages(&refreshed.auth_token, &refreshed.mid, chat_id, limit, &self.db)
-                    .await?
-            }
-            Err(e) => return Err(e),
-        };
-        self.db.upsert_messages(&list);
+        let (_, _, last_id) = self.sync_chat_history_deep(chat_id, 6, true).await?;
         self.db.mark_conversation_read(chat_id);
-        if let Some(last) = list.last() {
+        if let Some(lid) = last_id {
             let _ = self
                 .direct
-                .send_chat_checked(&sess.auth_token, chat_id, &last.id)
+                .send_chat_checked(&sess.auth_token, chat_id, &lid)
                 .await;
         }
-        Ok(self.db.messages_for(chat_id, limit))
+        Ok(self.db.messages_for(chat_id, limit.max(200)))
+    }
+
+    /// Đồng bộ bù tin nhắn & đối chiếu tin thu hồi cho 1 phòng chat ở chế độ IM LẶNG:
+    /// KHÔNG đánh dấu "Đã đọc" và KHÔNG gửi `sendChatChecked` để giữ nguyên badge chưa đọc.
+    pub async fn sync_messages_silent(
+        &self,
+        chat_id: &str,
+        _limit: usize,
+    ) -> Result<(usize, usize), String> {
+        let prev_cnt = self.db.message_count_for(chat_id);
+        let (upserted, reconciled, _) = self
+            .sync_chat_history_deep(chat_id, 3, prev_cnt < 80)
+            .await?;
+        Ok((upserted, reconciled))
+    }
+
+    pub fn last_auto_sync_ts(&self) -> i64 {
+        self.db
+            .setting("last_auto_sync_ts")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    pub fn set_last_auto_sync_ts(&self, ts_ms: i64) {
+        self.db.set_setting("last_auto_sync_ts", &ts_ms.to_string());
+    }
+
+    /// Tự động đồng bộ bù hoàn toàn IM LẶNG khi mở app / chuyển tài khoản LINE:
+    /// 1) Cập nhật danh sách hội thoại + danh bạ (nếu chưa có).
+    /// 2) Kéo bù lịch sử (tự lấp khoảng trống & kéo sâu lịch sử đám mây) cho tối đa `max_rooms` phòng.
+    pub async fn silent_startup_catchup(
+        &self,
+        max_rooms: usize,
+    ) -> Result<LineSilentSyncSummary, String> {
+        let convs = self.sync_conversations().await?;
+        if self.db.list_contacts().is_empty() {
+            let _ = self.sync_contacts().await;
+        }
+        let mut summary = LineSilentSyncSummary::default();
+        for c in convs.into_iter().filter(|c| !c.hidden).take(max_rooms.max(20)) {
+            if let Ok((up, rec)) = self.sync_messages_silent(&c.id, 100).await {
+                summary.rooms_checked += 1;
+                summary.new_messages += up;
+                summary.unsent_reconciled += rec;
+                if (up > 0 || rec > 0) && !summary.affected_chats.iter().any(|x| x == &c.id) {
+                    summary.affected_chats.push(c.id);
+                }
+            }
+        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        summary.ts = now_ms;
+        self.set_last_auto_sync_ts(now_ms);
+        Ok(summary)
     }
 
     /// Tải thêm lịch sử tin nhắn cũ hơn mốc cũ nhất đang có trong DB (`getPreviousMessagesV2WithRequest`).
@@ -265,6 +527,7 @@ impl LineCore {
         let Some((oldest_id, oldest_ts)) = self.db.oldest_message_for(chat_id) else {
             return Ok((0, Vec::new()));
         };
+        let fetch_n = limit.clamp(50, 100) as i32;
         let older = match self
             .direct
             .fetch_previous_messages(
@@ -273,7 +536,7 @@ impl LineCore {
                 chat_id,
                 oldest_ts,
                 &oldest_id,
-                limit as i32,
+                fetch_n,
                 &self.db,
             )
             .await
@@ -288,15 +551,15 @@ impl LineCore {
                         chat_id,
                         oldest_ts,
                         &oldest_id,
-                        limit as i32,
+                        fetch_n,
                         &self.db,
                     )
                     .await?
             }
             Err(e) => return Err(e),
         };
-        let added = self.db.upsert_messages(&older);
-        let all = self.db.messages_for(chat_id, 500);
+        let added = self.db.upsert_messages_returning_new(&older);
+        let all = self.db.messages_for(chat_id, 5000);
         Ok((added, all))
     }
 
@@ -310,12 +573,32 @@ impl LineCore {
         text: &str,
         reply_to_id: Option<&str>,
     ) -> Result<LineMessage, String> {
+        self.send_text_with_mentions(chat_id, text, reply_to_id, &[])
+            .await
+    }
+
+    /// Gửi tin nhắn chữ kèm danh sách `@mention` (`@Tên` / `@Tất cả`) qua LINE Direct.
+    pub async fn send_text_with_mentions(
+        &self,
+        chat_id: &str,
+        text: &str,
+        reply_to_id: Option<&str>,
+        mentions: &[LineMentionTarget],
+    ) -> Result<LineMessage, String> {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         let msg = self
             .direct
-            .send_text(&sess.auth_token, &sess.mid, chat_id, text, reply_to_id, &self.db)
+            .send_text(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                text,
+                reply_to_id,
+                mentions,
+                &self.db,
+            )
             .await?;
         self.db.upsert_messages(std::slice::from_ref(&msg));
         Ok(msg)
@@ -373,6 +656,73 @@ impl LineCore {
             .await?;
         self.db.upsert_messages(std::slice::from_ref(&msg));
         Ok(msg)
+    }
+
+    /// Gửi tin nhắn thoại `.m4a` lên LINE (hỗ trợ E2EE `ema`) và cache sẵn file phát lại tức thì.
+    pub async fn send_voice_m4a(
+        &self,
+        chat_id: &str,
+        m4a_bytes: &[u8],
+        duration_ms: i64,
+    ) -> Result<(LineMessage, PathBuf), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let msg = self
+            .direct
+            .upload_and_send_voice_m4a(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                m4a_bytes,
+                duration_ms,
+                &self.db,
+            )
+            .await?;
+        let cache_dir = self.line_dir.join("media-cache");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let cache_p = cache_dir.join(format!("aud_{}.m4a", sanitize_path_seg(&msg.id)));
+        let _ = std::fs::write(&cache_p, m4a_bytes);
+        self.db.upsert_messages(std::slice::from_ref(&msg));
+        Ok((msg, cache_p))
+    }
+
+    /// Gửi Sticker LINE (`contentType = 7`) và ghi nhận vào danh sách sticker dùng gần đây.
+    pub async fn send_sticker(
+        &self,
+        chat_id: &str,
+        pkg_id: &str,
+        stk_id: &str,
+        stk_ver: &str,
+    ) -> Result<LineMessage, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let msg = self
+            .direct
+            .send_sticker(&sess.auth_token, &sess.mid, chat_id, pkg_id, stk_id, stk_ver)
+            .await?;
+        self.db.upsert_messages(std::slice::from_ref(&msg));
+        self.db
+            .record_recent_sticker(pkg_id, stk_id, stk_ver, msg.ts);
+        Ok(msg)
+    }
+
+    /// Kiểm tra nhanh (<1ms) ảnh Sticker PNG đã có sẵn trên đĩa chưa.
+    pub fn existing_cached_sticker_path(&self, stkid: &str) -> Option<PathBuf> {
+        let clean = sanitize_path_seg(stkid);
+        if clean.is_empty() {
+            return None;
+        }
+        let p = self
+            .line_dir
+            .join("media-cache")
+            .join(format!("stk_{clean}.png"));
+        p.is_file().then_some(p)
+    }
+
+    pub fn list_recent_stickers(&self, limit: usize) -> Vec<LineStickerItem> {
+        self.db.list_recent_stickers(limit)
     }
 
     /// Thả cảm xúc lên tin nhắn LINE và cập nhật ngay vào `line.db`.
@@ -555,12 +905,52 @@ impl LineCore {
         self.db.set_conversation_announcement(chat_id, msg_id, text);
     }
 
+    pub fn set_conversation_member_count(&self, chat_id: &str, count: i64) {
+        self.db.set_conversation_member_count(chat_id, count);
+    }
+
     pub fn clear_conversation_messages_local(&self, chat_id: &str) {
         self.db.clear_conversation_messages_local(chat_id);
     }
 
-    pub fn delete_message_local(&self, msg_id: &str) {
-        self.db.delete_message_local(msg_id);
+    pub fn delete_message_local(&self, msg_id: &str) -> Option<String> {
+        self.db.delete_message_local(msg_id)
+    }
+
+    pub fn restore_message_local(&self, msg_id: &str) -> Option<String> {
+        self.db.restore_message_local(msg_id)
+    }
+
+    pub fn purge_message_local(&self, msg_id: &str) {
+        self.db.purge_message_local(msg_id);
+    }
+
+    pub fn clear_trash_local(&self) {
+        self.db.clear_trash_local();
+    }
+
+    pub fn list_recalled_messages(&self, limit: usize) -> Vec<LineMessage> {
+        self.db.list_recalled_messages(limit)
+    }
+
+    pub fn list_recalled_since(&self, since_ts: i64, limit: usize) -> Vec<LineMessage> {
+        self.db.list_recalled_since(since_ts, limit)
+    }
+
+    pub fn upsert_recalled_from_vault(&self, msg: &LineMessage) -> bool {
+        self.db.upsert_recalled_from_vault(msg)
+    }
+
+    pub fn prune_non_recalled_before(&self, cutoff_ts: i64) -> usize {
+        self.db.prune_non_recalled_before(cutoff_ts)
+    }
+
+    pub fn list_trashed_messages(&self, limit: usize) -> Vec<LineMessage> {
+        self.db.list_trashed_messages(limit)
+    }
+
+    pub fn recalled_and_trash_counts(&self) -> (i64, i64) {
+        self.db.recalled_and_trash_counts()
     }
 
     pub async fn mark_conversation_read_remote(&self, chat_id: &str) {
@@ -598,12 +988,117 @@ impl LineCore {
             .await
     }
 
+    pub async fn create_group(
+        &self,
+        name: &str,
+        member_mids: &[String],
+    ) -> Result<LineConversation, String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        let conv = self
+            .direct
+            .create_chat(&sess.auth_token, name, member_mids)
+            .await?;
+        self.db.upsert_conversations(std::slice::from_ref(&conv));
+        Ok(conv)
+    }
+
+    pub async fn invite_group_members(
+        &self,
+        chat_id: &str,
+        member_mids: &[String],
+    ) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .invite_into_chat(&sess.auth_token, chat_id, member_mids)
+            .await
+    }
+
+    pub async fn remove_group_member(
+        &self,
+        chat_id: &str,
+        member_mid: &str,
+    ) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .delete_other_from_chat(&sess.auth_token, chat_id, &[member_mid.to_string()])
+            .await
+    }
+
+    pub async fn rename_group(&self, chat_id: &str, new_name: &str) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .update_chat_name(&sess.auth_token, chat_id, new_name)
+            .await?;
+        self.db.rename_conversation(chat_id, new_name);
+        Ok(())
+    }
+
+    pub async fn leave_group(&self, chat_id: &str) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct.leave_chat(&sess.auth_token, chat_id).await?;
+        self.db.remove_conversation(chat_id);
+        Ok(())
+    }
+
     pub async fn create_album(&self, chat_id: &str, title: &str) -> Result<LineAlbum, String> {
         let sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
         self.direct
             .create_album(&sess.auth_token, &sess.mid, chat_id, title)
+            .await
+    }
+
+    pub async fn rename_album(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        new_title: &str,
+    ) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .rename_album(&sess.auth_token, &sess.mid, chat_id, album_id, new_title)
+            .await
+    }
+
+    pub async fn delete_album(&self, chat_id: &str, album_id: &str) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .delete_album(&sess.auth_token, &sess.mid, chat_id, album_id)
+            .await
+    }
+
+    pub async fn delete_album_photo(
+        &self,
+        chat_id: &str,
+        album_id: &str,
+        photo_id: &str,
+    ) -> Result<(), String> {
+        let sess = self
+            .current_session()
+            .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
+        self.direct
+            .delete_album_photos(
+                &sess.auth_token,
+                &sess.mid,
+                chat_id,
+                album_id,
+                &[photo_id.to_string()],
+            )
             .await
     }
 
@@ -743,56 +1238,74 @@ impl LineCore {
         if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
             return Ok(dest);
         }
-        let sess = self
+        let mut sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let bytes = if let Some(rest) = media_url.strip_prefix("line-e2ee-img://") {
-            let parts: Vec<&str> = rest.splitn(4, '|').collect();
-            if parts.len() != 4 {
-                return Err("Định dạng ảnh E2EE không hợp lệ".into());
-            }
-            // Ưu tiên tải bản __ud-preview nhẹ; nếu không có thì fallback tải ảnh gốc
-            match self
-                .direct
-                .download_e2ee_obs_media(
-                    &sess.auth_token,
-                    parts[2],
-                    parts[0],
-                    parts[1],
-                    parts[3],
-                    true,
-                )
-                .await
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    self.direct
-                        .download_e2ee_obs_media(
-                            &sess.auth_token,
-                            parts[2],
-                            parts[0],
-                            parts[1],
-                            parts[3],
-                            false,
-                        )
-                        .await?
+        let mut retried_auth = false;
+        let bytes = loop {
+            let attempt = if let Some(rest) = media_url.strip_prefix("line-e2ee-img://") {
+                let parts: Vec<&str> = rest.splitn(4, '|').collect();
+                if parts.len() != 4 {
+                    return Err("Định dạng ảnh E2EE không hợp lệ".into());
                 }
-            }
-        } else if let Some(mid) = media_url.strip_prefix("line-obs://") {
-            match self
-                .direct
-                .download_message_image(&sess.auth_token, mid, true)
-                .await
-            {
-                Ok(b) => b,
-                Err(_) => {
-                    self.direct
-                        .download_message_image(&sess.auth_token, mid, false)
-                        .await?
+                match self
+                    .direct
+                    .download_e2ee_obs_media(
+                        &sess.auth_token,
+                        parts[2],
+                        parts[0],
+                        parts[1],
+                        parts[3],
+                        true,
+                    )
+                    .await
+                {
+                    Ok(b) => Ok(b),
+                    Err(e) if is_obs_expired_error(&e) => {
+                        Err("Ảnh đã hết hạn trên máy chủ LINE".to_string())
+                    }
+                    Err(e) if is_obs_auth_error(&e) => Err(e),
+                    Err(_) => {
+                        self.direct
+                            .download_e2ee_obs_media(
+                                &sess.auth_token,
+                                parts[2],
+                                parts[0],
+                                parts[1],
+                                parts[3],
+                                false,
+                            )
+                            .await
+                    }
                 }
+            } else if let Some(mid) = media_url.strip_prefix("line-obs://") {
+                match self
+                    .direct
+                    .download_message_image(&sess.auth_token, mid, true)
+                    .await
+                {
+                    Ok(b) => Ok(b),
+                    Err(e) if is_obs_expired_error(&e) => {
+                        Err("Ảnh đã hết hạn trên máy chủ LINE".to_string())
+                    }
+                    Err(e) if is_obs_auth_error(&e) => Err(e),
+                    Err(_) => {
+                        self.direct
+                            .download_message_image(&sess.auth_token, mid, false)
+                            .await
+                    }
+                }
+            } else {
+                return Err("Tin nhắn ảnh chưa có khoá giải mã hoặc URL hợp lệ".into());
+            };
+            match attempt {
+                Ok(b) => break b,
+                Err(e) if !retried_auth && is_obs_auth_error(&e) => {
+                    retried_auth = true;
+                    sess = self.try_refresh_current_session().await?;
+                }
+                Err(e) => return Err(e),
             }
-        } else {
-            return Err("Tin nhắn ảnh chưa có khoá giải mã hoặc URL hợp lệ".into());
         };
         save_image_bytes_as_jpg(&bytes, &dest)?;
         Ok(dest)
@@ -1004,13 +1517,23 @@ impl LineCore {
         if dest.is_file() && dest.metadata().map(|m| m.len() > 64).unwrap_or(false) {
             return Ok(dest);
         }
-        let sess = self
+        let mut sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
-        let bytes = self
+        let bytes = match self
             .direct
             .download_album_photo(&sess.auth_token, chat_id, album_id, &photo.oid, photo.is_video)
-            .await?;
+            .await
+        {
+            Ok(b) => b,
+            Err(e) if is_obs_auth_error(&e) => {
+                sess = self.try_refresh_current_session().await?;
+                self.direct
+                    .download_album_photo(&sess.auth_token, chat_id, album_id, &photo.oid, photo.is_video)
+                    .await?
+            }
+            Err(e) => return Err(e),
+        };
         save_image_bytes_as_jpg(&bytes, &dest)?;
         Ok(dest)
     }
@@ -1070,7 +1593,7 @@ impl LineCore {
         Ok(saved)
     }
 
-    pub async fn poll_operations(&self) -> Result<Vec<LineMessage>, String> {
+    pub async fn poll_operations(&self) -> Result<LinePollBatch, String> {
         let mut sess = self
             .current_session()
             .ok_or_else(|| "Chưa đăng nhập LINE".to_string())?;
@@ -1080,7 +1603,7 @@ impl LineCore {
                 let _ = self.save_session(sess.clone());
             }
         }
-        let (new_rev, msgs) = match self
+        let (new_rev, batch) = match self
             .direct
             .fetch_operations(&sess.auth_token, &sess.mid, sess.last_revision, &self.db)
             .await
@@ -1103,19 +1626,29 @@ impl LineCore {
             sess.last_revision = new_rev;
             let _ = self.save_session(sess);
         }
-        if !msgs.is_empty() {
-            for m in &msgs {
+        if !batch.incoming.is_empty() {
+            for m in &batch.incoming {
                 self.db.set_conversation_hidden(&m.chat_id, false);
             }
-            self.db.upsert_messages(&msgs);
+            self.db.upsert_messages(&batch.incoming);
         }
-        Ok(msgs)
+        Ok(batch)
     }
 }
 
 fn is_token_refresh_error(err: &str) -> bool {
     let up = err.to_ascii_uppercase();
     up.contains("MUST_REFRESH_V3_TOKEN") || up.contains("CODE=96")
+}
+
+fn is_obs_expired_error(err: &str) -> bool {
+    let up = err.to_ascii_uppercase();
+    up.contains("HTTP 404") || up.contains("HTTP 410")
+}
+
+fn is_obs_auth_error(err: &str) -> bool {
+    let up = err.to_ascii_uppercase();
+    is_token_refresh_error(err) || up.contains("HTTP 401")
 }
 
 fn sanitize_path_seg(s: &str) -> String {
@@ -1138,7 +1671,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let d = std::env::temp_dir().join(format!(
-            "dpzalo_line_{tag}_{}_{stamp}",
+            "dpchat_line_{tag}_{}_{stamp}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&d);
@@ -1180,6 +1713,7 @@ mod tests {
             hidden: false,
             announced_msg_id: String::new(),
             announced_text: String::new(),
+            member_count: 0,
         }]);
         assert_eq!(core.db.total_unread(), 2);
 
@@ -1196,13 +1730,14 @@ mod tests {
             reply_to_id: String::new(),
             reactions: String::new(),
             unsent: false,
+            ..Default::default()
         };
         core.db.upsert_messages(&[m1.clone(), m1]);
         let msgs = core.db.messages_for("u_line_001", 50);
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].text, "Xin chào từ LINE Direct");
 
-        // Kiểm tra ghim, ẩn, thông báo ghim, tìm kiếm, cảm xúc, thu hồi & xoá cục bộ
+        // Kiểm tra ghim, ẩn, thông báo ghim, tìm kiếm, cảm xúc, thu hồi (lưu gốc) & thùng rác mềm
         core.set_conversation_pinned("u_line_001", true);
         assert!(core.db.list_conversations()[0].pinned);
         core.set_conversation_announcement("u_line_001", "m1", "Thông báo quan trọng");
@@ -1218,9 +1753,150 @@ mod tests {
         core.db.append_message_reaction("m1", "👍");
         assert_eq!(core.db.messages_for("u_line_001", 10)[0].reactions, "👍");
         core.db.mark_message_unsent("m1");
-        assert!(core.db.messages_for("u_line_001", 10)[0].unsent);
+        let after_unsend = core.db.messages_for("u_line_001", 10);
+        assert!(after_unsend[0].unsent);
+        assert_eq!(after_unsend[0].orig_text, "Xin chào từ LINE Direct");
+        assert_eq!(core.list_recalled_messages(20).len(), 1);
+        assert_eq!(core.recalled_and_trash_counts(), (1, 0));
+
+        // Xoá mềm vào thùng rác -> khôi phục -> xoá vĩnh viễn (tombstone không hồi sinh!)
         core.delete_message_local("m1");
         assert!(core.db.messages_for("u_line_001", 10).is_empty());
+        assert_eq!(core.list_trashed_messages(20).len(), 1);
+        assert_eq!(core.recalled_and_trash_counts(), (0, 1));
+        assert_eq!(core.db.list_conversations()[0].last_text, "");
+        core.restore_message_local("m1");
+        assert_eq!(core.db.messages_for("u_line_001", 10).len(), 1);
+        core.delete_message_local("m1");
+        core.purge_message_local("m1");
+        assert!(core.list_trashed_messages(20).is_empty());
+        assert_eq!(core.recalled_and_trash_counts(), (0, 0));
+        // Đồng bộ lại từ máy chủ LINE: tin đã xoá vĩnh viễn KHÔNG được hồi sinh!
+        core.db.upsert_messages(&[LineMessage {
+            id: "m1".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            sender_name: "Bạn LINE".into(),
+            mine: false,
+            msg_type: "text".into(),
+            text: "Hồi sinh thử".into(),
+            media_url: String::new(),
+            ts: 1_700_000_000_000,
+            ..Default::default()
+        }]);
+        assert!(core.db.messages_for("u_line_001", 10).is_empty());
+        assert!(core.list_trashed_messages(20).is_empty());
+
+        // Kiểm tra đối chiếu tin thu hồi offline (reconcile_unsent_in_window)
+        let m_a = LineMessage {
+            id: "1001".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            msg_type: "text".into(),
+            text: "Tin 1".into(),
+            ts: 2_000_000_001_000,
+            ..Default::default()
+        };
+        let m_b = LineMessage {
+            id: "1002".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            msg_type: "text".into(),
+            text: "Tin bị thu hồi lúc tắt app".into(),
+            ts: 2_000_000_002_000,
+            ..Default::default()
+        };
+        let m_c = LineMessage {
+            id: "1003".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            msg_type: "text".into(),
+            text: "Tin 3".into(),
+            ts: 2_000_000_003_000,
+            ..Default::default()
+        };
+        core.db.upsert_messages(&[m_a.clone(), m_b, m_c.clone()]);
+        // Server chỉ còn m_a và m_c (m_b biến mất trong cửa sổ) -> phải tự đánh dấu thu hồi!
+        let rec = core.db.reconcile_unsent_in_window("u_line_001", &[m_a.clone(), m_c]);
+        assert_eq!(rec, vec!["1002".to_string()]);
+        let after_rec = core.db.messages_for("u_line_001", 10);
+        let rec_msg = after_rec.iter().find(|x| x.id == "1002").expect("tin 1002");
+        assert!(rec_msg.unsent);
+        assert_eq!(rec_msg.orig_text, "Tin bị thu hồi lúc tắt app");
+
+        // Nếu TIN NHẮN MỚI NHẤT (m_c) bị thu hồi, server chỉ còn m_a -> vẫn phải bắt được m_c!
+        let rec_latest = core.db.reconcile_unsent_in_window("u_line_001", &[m_a]);
+        assert_eq!(rec_latest, vec!["1003".to_string()]);
+        let after_rec2 = core.db.messages_for("u_line_001", 10);
+        let rec_msg2 = after_rec2.iter().find(|x| x.id == "1003").expect("tin 1003");
+        assert!(rec_msg2.unsent);
+        assert_eq!(rec_msg2.orig_text, "Tin 3");
+
+        // Xoá lịch sử phòng chat -> mốc cleared_before_ts chặn tin cũ không mọc lại!
+        core.clear_conversation_messages_local("u_line_001");
+        assert!(core.db.messages_for("u_line_001", 10).is_empty());
+        core.db.upsert_messages(&[LineMessage {
+            id: "1004".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            msg_type: "text".into(),
+            text: "Tin cũ trước mốc xoá".into(),
+            ts: 2_000_000_000_500,
+            ..Default::default()
+        }]);
+        assert!(core.db.messages_for("u_line_001", 10).is_empty());
+
+        // Kiểm tra đóng gói MENTION UTF-16 cho @Tất cả và thành viên có dấu tiếng Việt
+        let sample = "Chào @Tất cả và @Nguyễn Ánh nhé!";
+        let meta_json = build_line_mention_metadata(
+            sample,
+            &[
+                LineMentionTarget {
+                    mid: String::new(),
+                    name: "Tất cả".into(),
+                    is_all: true,
+                },
+                LineMentionTarget {
+                    mid: "u_nguyen_anh".into(),
+                    name: "Nguyễn Ánh".into(),
+                    is_all: false,
+                },
+            ],
+        )
+        .expect("phải tạo được MENTION JSON");
+        let parsed: serde_json::Value = serde_json::from_str(&meta_json).unwrap();
+        let arr = parsed["MENTIONEES"].as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["A"], "1");
+        assert_eq!(arr[0]["S"], "5");
+        assert_eq!(arr[0]["E"], "12");
+        assert_eq!(arr[1]["M"], "u_nguyen_anh");
+        assert_eq!(arr[1]["S"], "16");
+        assert_eq!(arr[1]["E"], "27");
+
+        // Kiểm tra hợp nhất tin nhắn thu hồi kéo từ Trạm NUC 24/7
+        let vault_msg = LineMessage {
+            id: "999001".into(),
+            chat_id: "u_line_001".into(),
+            sender_id: "u_line_001".into(),
+            sender_name: "Bạn LINE".into(),
+            mine: false,
+            msg_type: "text".into(),
+            text: "[Tin nhắn đã thu hồi]".into(),
+            ts: 2_000_000_009_000,
+            unsent: true,
+            orig_text: "Nội dung gốc bắt được trên NUC khi PC tắt".into(),
+            orig_msg_type: "text".into(),
+            orig_media_url: String::new(),
+            ..Default::default()
+        };
+        assert!(core.upsert_recalled_from_vault(&vault_msg));
+        let recalled_from_vault = core.list_recalled_since(2_000_000_008_000, 10);
+        assert_eq!(recalled_from_vault.len(), 1);
+        assert_eq!(
+            recalled_from_vault[0].orig_text,
+            "Nội dung gốc bắt được trên NUC khi PC tắt"
+        );
 
         core.db.mark_conversation_read("u_line_001");
         assert_eq!(core.db.total_unread(), 0);

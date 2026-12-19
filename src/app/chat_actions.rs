@@ -1817,12 +1817,45 @@ async fn load_chat_async_inner(
     }
 
     // 2b) Đồng bộ nhóm (/api/group/history) + xin reaction cũ (WS 610/611)
+    // Gắn đồng hồ an toàn 6s cho cờ `loading_chat` và trần 8s cho HTTP để tuyệt đối
+    // không bao giờ treo màn hình ở dòng "Đang tải tin nhắn…" khi mạng chập chờn.
+    {
+        let store_guard = store.clone();
+        let gtid = tid.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            cx.background_executor().timer(Duration::from_secs(6)).await;
+            let _ = cx.update(|cx| {
+                store_guard.update(cx, |s, cx| {
+                    if s.loading_chat
+                        && s.session_gen == sess_gen
+                        && s.chat_seq == seq
+                        && s.active.as_deref() == Some(gtid.as_str())
+                    {
+                        s.loading_chat = false;
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
+    }
     {
         let store_sync = store.clone();
         let stid = tid.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let stid_bg = stid.clone();
-            let res = spawn_bg(async move { api::sync_history_remote(&stid_bg).await }).await;
+            let res = spawn_bg(async move {
+                match tokio::time::timeout(
+                    Duration::from_secs(8),
+                    api::sync_history_remote(&stid_bg),
+                )
+                .await
+                {
+                    Ok(inner) => inner,
+                    Err(_) => Ok(None),
+                }
+            })
+            .await;
             store_sync.update(cx, |s, cx| {
                 if !s.logged_in
                     || s.session_gen != sess_gen
@@ -3527,6 +3560,67 @@ pub fn capture_screenshot(
 /// Gửi nhanh biểu tượng Like 👍 khi ô soạn tin trống.
 pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
     send_text_payload(store, "👍".to_string(), None, cx);
+}
+
+/// Hoàn tất ghi âm micro, nén `.m4a` qua FFmpeg và gửi tin nhắn thoại vào phòng Zalo đang mở.
+pub fn finish_and_send_zalo_voice(store: Entity<AppStore>, cx: &mut App) {
+    let tid_opt = {
+        let s = store.read(cx);
+        if s.is_active_group_send_locked() {
+            return;
+        }
+        s.active.clone()
+    };
+    let Some(tid) = tid_opt else {
+        crate::app::cancel_voice_recording(store, cx);
+        return;
+    };
+    store.update(cx, |s, cx| {
+        s.voice_rec_sending = true;
+        s.show_toast("Đang nén & gửi tin nhắn thoại lên Zalo…", false, cx);
+        cx.notify();
+    });
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let tid_bg = tid.clone();
+        let res = spawn_bg(async move {
+            let rec = tokio::task::spawn_blocking(crate::system::voice_recorder::finish_recording)
+                .await
+                .map_err(|e| format!("Lỗi luồng ghi âm: {e}"))??;
+            let wav = rec.wav_path.clone();
+            let dur = rec.duration_ms;
+            let m4a = tokio::task::spawn_blocking(move || {
+                crate::system::voice_recorder::encode_m4a(&wav)
+            })
+            .await
+            .map_err(|e| format!("Lỗi nén .m4a: {e}"))??;
+            let m4a_str = m4a.to_string_lossy().to_string();
+            let send_res = api::send_voice_m4a(&tid_bg, &m4a_str, dur).await;
+            let _ = std::fs::remove_file(&rec.wav_path);
+            let _ = std::fs::remove_file(&m4a);
+            send_res
+        })
+        .await;
+        let mut ok = false;
+        let _ = cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.voice_rec_target = None;
+                s.voice_rec_sending = false;
+                match res {
+                    Ok(Ok(())) => {
+                        ok = true;
+                        s.show_toast("Đã gửi tin nhắn thoại lên Zalo!", false, cx);
+                    }
+                    Ok(Err(err)) => s.show_toast(err, true, cx),
+                    Err(e) => s.show_toast(format!("Gửi tin nhắn thoại Zalo lỗi: {e}"), true, cx),
+                }
+                cx.notify();
+            });
+        });
+        if ok {
+            reload_chat_async(store.clone(), tid, cx).await;
+        }
+    })
+    .detach();
 }
 
 /// Đọc ảnh hoặc danh sách tệp từ clipboard và đưa vào thanh đính kèm preview.
@@ -5743,6 +5837,7 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     load_recalled_page(store.clone(), true, cx);
+    crate::app::nuc_vault::pull_zalo_recalled_silent(store.clone(), cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         let items = spawn_bg(async move {
             tokio::task::spawn_blocking(|| api::hidden_or_trashed_messages(300))
@@ -7456,14 +7551,15 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
         return;
     }
     if items.len() == 1 {
-        let (url, name) = items.into_iter().next().unwrap();
-        let is_photo = store.read(cx).messages.get(idx)
-            .and_then(|message| message.attachment.as_ref())
-            .is_some_and(|attachment| matches!(attachment.kind.as_str(), "image" | "gif"));
-        if is_photo {
-            download_file_save_as(store, url, name, cx);
-        } else {
-            open_or_download_file(store, url, name, String::new(), false, cx);
+        if let Some((url, name)) = items.into_iter().next() {
+            let is_photo = store.read(cx).messages.get(idx)
+                .and_then(|message| message.attachment.as_ref())
+                .is_some_and(|attachment| matches!(attachment.kind.as_str(), "image" | "gif"));
+            if is_photo {
+                download_file_save_as(store, url, name, cx);
+            } else {
+                open_or_download_file(store, url, name, String::new(), false, cx);
+            }
         }
         return;
     }
@@ -7473,7 +7569,7 @@ pub fn download_msg_media(store: Entity<AppStore>, idx: usize, cx: &mut App) {
 
 /// Tải xuống toàn bộ ảnh / video / tệp từ các tin nhắn đang chọn trong chế độ Chọn nhiều:
 /// - Nếu chỉ có 1 mục: mở hộp thoại Save As (ảnh mặc định `.jpg`).
-/// - Nếu có từ 2 mục trở lên: tải toàn bộ vào 1 thư mục con trong Downloads (`DPZalo <hội thoại> <ngày-giờ>/`),
+/// - Nếu có từ 2 mục trở lên: tải toàn bộ vào 1 thư mục con trong Downloads (`DPChat <hội thoại> <ngày-giờ>/`),
 ///   toàn bộ ảnh tự động chuyển sang `.jpg` chuẩn rồi mở thư mục kết quả.
 pub fn download_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     let (sess_gen, tid, items) = {
@@ -7528,8 +7624,9 @@ pub fn download_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     if items.len() == 1 {
-        let (url, name) = items.into_iter().next().unwrap();
-        download_file_save_as(store, url, name, cx);
+        if let Some((url, name)) = items.into_iter().next() {
+            download_file_save_as(store, url, name, cx);
+        }
         return;
     }
     download_media_batch_to_downloads(store, sess_gen, tid, items, cx);
@@ -7544,7 +7641,7 @@ fn download_media_batch_to_downloads(
 ) {
     let total = items.len();
     // Cụm media → tải vào MỘT thư mục con riêng trong thư mục tải xuống
-    // (`Downloads/DPZalo <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy
+    // (`Downloads/DPChat <tên hội thoại> <ddMM-HHmmss>/`) để mở thư mục là thấy
     // nguyên cụm một chỗ, không rải từng ảnh giữa các file tải khác.
     let thread_name = store
         .read(cx)
@@ -7555,7 +7652,7 @@ fn download_media_batch_to_downloads(
         .unwrap_or_default();
     let cluster_label = {
         let ts = chrono_like_stamp();
-        let mut label = format!("DPZalo {thread_name} {ts}");
+        let mut label = format!("DPChat {thread_name} {ts}");
         label = label
             .chars()
             .map(|c| match c {
@@ -7801,7 +7898,7 @@ pub(crate) fn build_group_mentions_json(
                 }
             }
         }
-        for all_tok in ["Mọi người", "All", "all"] {
+        for all_tok in ["Tất cả", "tất cả", "Mọi người", "All", "all"] {
             if rest.len() >= all_tok.len()
                 && rest.is_char_boundary(all_tok.len())
                 && rest[..all_tok.len()].eq_ignore_ascii_case(all_tok)

@@ -1,4 +1,4 @@
-//! Thanh điều hướng dọc 64px bên trái của DPZalo (GPUI).
+//! Thanh điều hướng dọc 64px bên trái của DPChat (GPUI).
 //!
 //! - Trên cùng: Avatar chính mình (`42×42` tròn + chấm online xanh `10px`) bấm mở thẻ hồ sơ cá nhân
 //!   qua `social_actions::open_person_card`.
@@ -7,7 +7,7 @@
 //!   1: Bạn bè (`UserPlus` — tự nạp danh bạ & lời mời khi bấm)
 //!   2: Thông báo (`Bell` + huy hiệu đỏ thông báo chưa xem — tự nạp thông báo khi bấm)
 //!   4: Thùng rác (`Trash` + huy hiệu phụ số tin trong thùng rác — tự làm mới bộ đệm khi bấm)
-//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập DPZalo** (`Settings`).
+//! - Dưới cùng: `flex_1()` spacer và duy nhất nút **Thiết lập DPChat** (`Settings`).
 
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -217,9 +217,13 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         update_ready,
         update_version,
         active_platform,
+        zalo_logged_in,
+        line_logged_in,
+        line_me_name,
         line_unread,
         line_rail_tab,
         line_unseen_notifs,
+        line_recalled_trash_count,
         line_account_modal_open,
         line_accounts_count,
     ) = {
@@ -258,25 +262,64 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             update_ready,
             update_version,
             s.active_platform,
+            s.logged_in,
+            s.line_logged_in,
+            s.line_profile
+                .as_ref()
+                .map(|p| p.name.trim().to_string())
+                .unwrap_or_default(),
             s.line_unread_total,
             s.line_rail_tab,
             s.line_unseen_notifs,
+            s.line_recalled_count + s.line_trash_count,
             s.line_account_modal_open,
             s.line_accounts.len(),
         )
     };
+    let (tg_logged_in, tg_me_name, tg_unread, tg_rail_tab, tg_unseen_notifs, tg_deleted_trash_count) = {
+        let s = store.read(cx);
+        (
+            s.tg_logged_in,
+            s.tg_profile
+                .as_ref()
+                .map(|p| p.display_name())
+                .unwrap_or_default(),
+            s.tg_unread_total,
+            s.tg_rail_tab,
+            s.tg_unseen_notifs,
+            s.tg_deleted_count + s.tg_trash_count,
+        )
+    };
     let is_zalo = active_platform == crate::app::store::PlatformKind::Zalo;
     let is_line = active_platform == crate::app::store::PlatformKind::Line;
+    let is_tg = active_platform == crate::app::store::PlatformKind::Telegram;
     let active_tab_index: usize = if is_line {
         line_rail_tab as usize
+    } else if is_tg {
+        tg_rail_tab as usize
     } else {
         current_tab
     };
-    let chat_badge_count = if is_line { line_unread } else { total_unread };
+    let chat_badge_count = if is_line {
+        line_unread
+    } else if is_tg {
+        tg_unread
+    } else {
+        total_unread
+    };
     let notif_badge_count = if is_line {
         line_unseen_notifs
+    } else if is_tg {
+        tg_unseen_notifs
     } else {
         unseen_notifs
+    };
+    let trash_badge_count = if is_line {
+        line_recalled_trash_count
+    } else if is_tg {
+        tg_deleted_trash_count
+    } else {
+        trash_count
     };
     let acct_open_any = if is_line {
         line_account_modal_open
@@ -289,14 +332,25 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         saved_accounts_count
     };
 
-    let display_name = if me_name.trim().is_empty() {
-        "DPZalo".to_string()
+    let use_tg_identity = (is_tg && tg_logged_in)
+        || (!zalo_logged_in && !line_logged_in && tg_logged_in);
+    let use_line_identity = (is_line && line_logged_in) || (!zalo_logged_in && line_logged_in);
+    let display_name = if use_tg_identity && !tg_me_name.is_empty() {
+        tg_me_name.clone()
+    } else if use_line_identity && !line_me_name.is_empty() {
+        line_me_name.clone()
+    } else if me_name.trim().is_empty() {
+        "DPChat".to_string()
     } else {
         me_name.clone()
     };
+    let display_avatar = if use_line_identity || use_tg_identity {
+        String::new()
+    } else {
+        avatar.clone()
+    };
 
-    // Avatar chính mình 42×42 + chấm xanh online 10px ở góc dưới-phải.
-    // Bấm mở thẻ hồ sơ cá nhân qua `social_actions::open_person_card`.
+    // Avatar chính mình 42×42 (tự hiển thị đúng theo tài khoản Zalo hoặc LINE đang dùng).
     let st_me = store.clone();
     let uid_click = my_uid;
     let name_click = me_name;
@@ -324,6 +378,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .tooltip(move |window, cx| Tooltip::new(me_tip.clone()).build(window, cx))
         .on_click(move |_, _, cx| {
             cx.stop_propagation();
+            if use_line_identity {
+                crate::app::line_actions::line_open_account_modal(st_me.clone(), cx);
+                return;
+            }
             social_actions::open_person_card(
                 st_me.clone(),
                 api::GroupMember {
@@ -337,7 +395,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         })
         .child(render_avatar(
             store,
-            &avatar,
+            &display_avatar,
             &display_name,
             40.0,
             false,
@@ -384,6 +442,17 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 }
                 return;
             }
+            if st0.read(cx).active_platform == crate::app::store::PlatformKind::Telegram {
+                crate::app::telegram_actions::set_rail_tab(st0.clone(), 0, cx);
+                if is_double {
+                    st0.update(cx, |s, cx| {
+                        s.tg_active_folder_id = 0;
+                        s.tg_show_archived = false;
+                        cx.notify();
+                    });
+                }
+                return;
+            }
             st0.update(cx, |s, cx| {
                 let was_chat = s.rail_tab == 0;
                 s.chat_menu = false;
@@ -416,6 +485,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 crate::app::line_actions::line_set_rail_tab(st1.clone(), 1, cx);
                 return;
             }
+            if st1.read(cx).active_platform == crate::app::store::PlatformKind::Telegram {
+                crate::app::telegram_actions::set_rail_tab(st1.clone(), 1, cx);
+                return;
+            }
             st1.update(cx, |s, cx| {
                 s.chat_menu = false;
                 s.show_info = false;
@@ -445,6 +518,10 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 crate::app::line_actions::line_set_rail_tab(st2.clone(), 2, cx);
                 return;
             }
+            if st2.read(cx).active_platform == crate::app::store::PlatformKind::Telegram {
+                crate::app::telegram_actions::set_rail_tab(st2.clone(), 2, cx);
+                return;
+            }
             st2.update(cx, |s, cx| {
                 s.chat_menu = false;
                 s.show_info = false;
@@ -455,7 +532,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Tab 4: Tin nhắn thu hồi & Thùng rác
+    // Tab 4: Tin nhắn thu hồi & Thùng rác (tự nhận diện Zalo hoặc LINE đang chọn)
     let st4 = store.clone();
     let tab_trash = rail_nav_btn(
         "rail-tab-trash",
@@ -463,12 +540,20 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         IconKind::History,
         20.0,
         13.0,
-        current_tab == 4,
+        active_tab_index == 4,
         false,
-        format_badge(trash_count),
+        format_badge(trash_badge_count),
         true,
         pal,
         move |_, cx| {
+            if st4.read(cx).active_platform == crate::app::store::PlatformKind::Line {
+                crate::app::line_actions::line_set_rail_tab(st4.clone(), 4, cx);
+                return;
+            }
+            if st4.read(cx).active_platform == crate::app::store::PlatformKind::Telegram {
+                crate::app::telegram_actions::set_rail_tab(st4.clone(), 4, cx);
+                return;
+            }
             st4.update(cx, |s, cx| {
                 s.chat_menu = false;
                 s.show_info = false;
@@ -479,7 +564,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         },
     );
 
-    // Dưới cùng: duy nhất nút Thiết lập DPZalo (42×42 bo 11px)
+    // Dưới cùng: duy nhất nút Thiết lập DPChat (42×42 bo 11px)
     // Khi có phiên bản mới: hiện chấm tròn tinh tế 8px góc trên-phải (viền cắt trùng nền rail),
     // bấm vào sẽ nhảy thẳng tới tab Hệ thống để cập nhật ngay.
     let st_settings = store.clone();
@@ -561,7 +646,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
             st_settings.update(cx, |s, cx| {
                 s.close_popovers();
                 if s.update_state.has_update_notice() {
-                    s.settings_target_tab = Some(4);
+                    s.settings_target_tab = Some(3);
                 } else {
                     s.settings_target_tab = None;
                 }
@@ -702,9 +787,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     let mut btn_plat_zalo = div()
         .id("rail-platform-zalo")
         .relative()
-        .w(px(42.0))
-        .h(px(28.0))
-        .rounded(px(8.0))
+        .size(px(38.0))
+        .rounded_full()
         .bg(if is_zalo {
             hexa(0x0068FF, 1.0)
         } else {
@@ -719,7 +803,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.5))
+        .text_size(px(9.5))
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(if is_zalo {
             hexa(0xffffff, 1.0)
@@ -741,8 +825,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         btn_plat_zalo = btn_plat_zalo.child(
             div()
                 .absolute()
-                .top(px(-4.0))
-                .right(px(-4.0))
+                .top(px(-2.0))
+                .right(px(-2.0))
                 .min_w(px(16.0))
                 .h(px(16.0))
                 .px(px(3.5))
@@ -761,9 +845,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
     let mut btn_plat_line = div()
         .id("rail-platform-line")
         .relative()
-        .w(px(42.0))
-        .h(px(28.0))
-        .rounded(px(8.0))
+        .size(px(38.0))
+        .rounded_full()
         .bg(if is_line {
             hexa(0x06C755, 1.0)
         } else {
@@ -778,7 +861,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.5))
+        .text_size(px(9.5))
         .font_weight(gpui::FontWeight::BOLD)
         .text_color(if is_line {
             hexa(0xffffff, 1.0)
@@ -800,8 +883,8 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         btn_plat_line = btn_plat_line.child(
             div()
                 .absolute()
-                .top(px(-4.0))
-                .right(px(-4.0))
+                .top(px(-2.0))
+                .right(px(-2.0))
                 .min_w(px(16.0))
                 .h(px(16.0))
                 .px(px(3.5))
@@ -814,6 +897,65 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(gpui::rgb(0xffffff))
                 .child(format!("{}", line_unread.min(99))),
+        );
+    }
+
+    let st_plat_tg = store.clone();
+    let mut btn_plat_tg = div()
+        .id("rail-platform-telegram")
+        .relative()
+        .size(px(38.0))
+        .rounded_full()
+        .bg(if is_tg {
+            hexa(0x2AABEE, 1.0)
+        } else {
+            pal.rail_hover
+        })
+        .border_1()
+        .border_color(if is_tg {
+            hexa(0x64B5F6, 1.0)
+        } else {
+            gpui::transparent_black()
+        })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(10.5))
+        .font_weight(gpui::FontWeight::BOLD)
+        .text_color(if is_tg {
+            hexa(0xffffff, 1.0)
+        } else {
+            pal.rail_ink
+        })
+        .cursor_pointer()
+        .tooltip(move |window, cx| Tooltip::new("Telegram PC").build(window, cx))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            crate::app::line_actions::switch_platform(
+                st_plat_tg.clone(),
+                crate::app::store::PlatformKind::Telegram,
+                cx,
+            );
+        })
+        .child("TG");
+    if tg_unread > 0 {
+        btn_plat_tg = btn_plat_tg.child(
+            div()
+                .absolute()
+                .top(px(-2.0))
+                .right(px(-2.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(3.5))
+                .rounded_full()
+                .bg(gpui::rgb(0xef4444))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(9.0))
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(gpui::rgb(0xffffff))
+                .child(format!("{}", tg_unread.min(99))),
         );
     }
 
@@ -833,6 +975,7 @@ pub fn render_rail(store: &Entity<AppStore>, _window: &mut Window, cx: &mut App)
         .child(me_btn)
         .child(btn_plat_zalo)
         .child(btn_plat_line)
+        .child(btn_plat_tg)
         .child(div().w(px(32.0)).h(px(1.0)).my(px(2.0)).bg(pal.line_soft))
         .child(tab_chat)
         .child(tab_contacts)

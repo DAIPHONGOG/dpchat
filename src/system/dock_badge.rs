@@ -12,7 +12,7 @@
 //!
 //! ```text
 //! signal com.canonical.Unity.LauncherEntry.Update(s app_uri, a{sv} props)
-//!   app_uri = "application://dpzalo.desktop"
+//!   app_uri = "application://dpchat.desktop"
 //!   props   = { "count": int64, "count-visible": bool }   (count != 0 → true)
 //!   path    = /com/canonical/unity/launcherentry/<pid>    (AppArmor snap-safe)
 //! ```
@@ -22,8 +22,8 @@
 //! (`appIconIndicators.js:756 lookupById(app.id)`); Plasma cũng match theo
 //! desktop id. Vì thế **app phải có .desktop** (window-backed app của GNOME có
 //! id `window:<n>`, không match được): `crate::system::appicon` cài
-//! `dpzalo.desktop` + icon hicolor khi chạy, id trùng WM_CLASS/app_id
-//! (`dpzalo`, tên binary) → shell gắn đúng icon.
+//! `dpchat.desktop` + icon hicolor khi chạy, id trùng WM_CLASS/app_id
+//! (`dpchat`, tên binary) → shell gắn đúng icon.
 //!
 //! Độ bền:
 //! - publisher poll `tray::unread_total()` (nguồn única, cùng static với bake
@@ -44,8 +44,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Nhận diện app — phải trùng id `.desktop`, `StartupWMClass` và WM_CLASS/app_id
-/// cửa sổ (binary name `dpzalo`). Sửa một chỗ nào đó phải sửa cả `appicon.rs`.
-pub const DESKTOP_ID: &str = "dpzalo.desktop";
+/// cửa sổ (binary name `dpchat`). Sửa một chỗ nào đó phải sửa cả `appicon.rs`.
+pub const DESKTOP_ID: &str = "dpchat.desktop";
 /// Tên bus mà dock (Dash-to-Dock/Ubuntu Dock) tự own khi sống; owner change
 /// của nó = dock (re)start → re-emit.
 pub const UNITY_NAME: &str = "com.canonical.Unity";
@@ -163,7 +163,9 @@ fn set_macos_dock_badge(count: i64) {
     }
 
     extern "C" fn apply_badge_on_main(ctx: *mut c_void) {
+        // SAFETY: `ctx` được tạo từ `Box::into_raw(Box::new(Option<CString>))` và chuyển quyền sở hữu đúng một lần qua `dispatch_async_f`.
         let label_opt = unsafe { Box::from_raw(ctx as *mut Option<CString>) };
+        // SAFETY: Hàm chạy trên main queue macOS; mọi selector/class đều là API AppKit chuẩn và con trỏ null được kiểm tra trước khi gọi `objc_msgSend`.
         unsafe {
             let pool = objc_autoreleasePoolPush();
             let msg0: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
@@ -221,6 +223,7 @@ fn set_macos_dock_badge(count: i64) {
         None
     };
     let boxed = Box::into_raw(Box::new(label_cstr)) as *mut c_void;
+    // SAFETY: `_dispatch_main_q` là main queue tĩnh của libdispatch; `apply_badge_on_main` sẽ lấy lại và giải phóng `boxed` đúng một lần.
     unsafe {
         dispatch_async_f(
             std::ptr::addr_of_mut!(_dispatch_main_q),
@@ -319,9 +322,9 @@ mod tests {
 
     #[test]
     fn app_uri_matches_desktop_id() {
-        assert_eq!(app_uri(), "application://dpzalo.desktop");
+        assert_eq!(app_uri(), "application://dpchat.desktop");
         // Dash-to-dock strip scheme: `appUri.replace(/(^\w+:|^)\/\//, '')`
-        // → key = "dpzalo.desktop" — phải khớp DESKTOP_ID.
+        // → key = "dpchat.desktop" — phải khớp DESKTOP_ID.
         let key = app_uri().replace("application://", "");
         assert_eq!(key, DESKTOP_ID);
     }

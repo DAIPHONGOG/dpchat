@@ -99,6 +99,7 @@ fn register_macos_font_file(path: &Path) -> bool {
         if bytes.is_empty() {
             return false;
         }
+        // SAFETY: `bytes` hợp lệ trong suốt `CFURLCreateFromFileSystemRepresentation`; cả `url` và `err` (nếu khác null) đều được giải phóng bằng `CFRelease`.
         unsafe {
             let url = CFURLCreateFromFileSystemRepresentation(
                 std::ptr::null(),
@@ -408,7 +409,7 @@ fn build_name() -> Vec<u8> {
     let entries: &[(u16, &str)] = &[
         (1, FAMILY_NAME),
         (2, SUBFAMILY_NAME),
-        (3, "DPZalo:ZaloEmoji:2.0"),
+        (3, "DPChat:ZaloEmoji:2.0"),
         (4, FAMILY_NAME),
         (5, "Version 2.0"),
         (6, POSTSCRIPT_NAME),

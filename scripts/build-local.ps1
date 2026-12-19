@@ -1,7 +1,7 @@
 ﻿<#
 .SYNOPSIS
-  Build & đóng gói DPZalo Windows x64 ngay trên PC (MSVC x64 + lld-link + Rust + Inno Setup 6).
-  - Tự nạp vcvars64.bat, LLVM lld-link, Strawberry Perl, NASM, CMake và DPZALO_UPDATER_PUBKEY (~/.dpzalo-updater.pub).
+  Build & đóng gói DPChat Windows x64 ngay trên PC (MSVC x64 + lld-link + Rust + Inno Setup 6).
+  - Tự nạp vcvars64.bat, LLVM lld-link, Strawberry Perl, NASM, CMake và DPCHAT_UPDATER_PUBKEY (~/.dpchat-updater.pub).
   - Hỗ trợ chế độ -Fast (profile fast: opt-level=3 + incremental + bỏ LTO, bỏ nén zip/installer) cho phát triển hằng ngày.
   - Chế độ mặc định / -Publish: build --release (ThinLTO + strip), chạy đủ unit test workspace, nén .zip nhanh bằng tar.exe và đóng gói Inno Setup 6 đa luồng.
 
@@ -58,59 +58,102 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $env:PATH = ($extraPaths -join ";") + ";" + $env:PATH
 }
 
-# 3. Nạp khoá công khai Ed25519 để nhúng vào dpzalo.exe
-if ([string]::IsNullOrWhiteSpace($env:DPZALO_UPDATER_PUBKEY)) {
-    $pubFile = Join-Path $env:USERPROFILE ".dpzalo-updater.pub"
+# 3. Nạp khoá công khai Ed25519 để nhúng vào dpchat.exe
+if ([string]::IsNullOrWhiteSpace($env:DPCHAT_UPDATER_PUBKEY)) {
+    $pubFile = Join-Path $env:USERPROFILE ".dpchat-updater.pub"
+    if (-not (Test-Path $pubFile)) {
+        $pubFile = Join-Path $env:USERPROFILE ".dpzalo-updater.pub"
+    }
     if (Test-Path $pubFile) {
-        $env:DPZALO_UPDATER_PUBKEY = (Get-Content -Raw $pubFile).Trim()
+        $env:DPCHAT_UPDATER_PUBKEY = (Get-Content -Raw $pubFile).Trim()
     } else {
-        throw "Không tìm thấy $pubFile và DPZALO_UPDATER_PUBKEY đang rỗng!"
+        throw "Không tìm thấy ~/.dpchat-updater.pub và DPCHAT_UPDATER_PUBKEY đang rỗng!"
     }
 }
 
 $verLine = Select-String -Path "Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
 $Version = $verLine.Matches[0].Groups[1].Value
+$env:DPCHAT_APP_VERSION = $Version
+
+# 3b. Nạp cặp Telegram API mặc định ngoài Git (~/.dpchat-telegram-api.json) để máy mới quét QR ngay không cần tự lấy API
+if ([string]::IsNullOrWhiteSpace($env:DPCHAT_TG_API_ID) -or [string]::IsNullOrWhiteSpace($env:DPCHAT_TG_API_HASH)) {
+    $tgApiCandidates = @(
+        (Join-Path $env:USERPROFILE ".dpchat-telegram-api.json"),
+        "F:\DPChat\data\telegram-api.json"
+    )
+    foreach ($cand in $tgApiCandidates) {
+        if (Test-Path $cand) {
+            try {
+                $tgJson = Get-Content -Raw $cand | ConvertFrom-Json
+                if ($tgJson.api_id -and ([int]$tgJson.api_id -gt 0) -and -not [string]::IsNullOrWhiteSpace($tgJson.api_hash) -and $tgJson.api_hash.Trim().Length -ge 16) {
+                    $env:DPCHAT_TG_API_ID = "$($tgJson.api_id)"
+                    $env:DPCHAT_TG_API_HASH = $tgJson.api_hash.Trim()
+                    Write-Host "[build-local] Đã nạp Telegram API mặc định (ID=$($tgJson.api_id)) từ $cand (ẩn ngoài Git)." -ForegroundColor Cyan
+                    break
+                }
+            } catch {
+                Write-Host "[build-local] Cảnh báo: không đọc được $cand ($($_.Exception.Message))" -ForegroundColor Yellow
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($env:DPCHAT_TG_API_ID)) {
+        Write-Host "[build-local] Lưu ý: chưa có ~/.dpchat-telegram-api.json — bản build sẽ không nhúng sẵn Telegram API." -ForegroundColor Yellow
+    }
+}
 
 $BuildProfile = if ($Fast) { "fast" } else { "release" }
-$ExePath = Join-Path $RepoRoot "target\$BuildProfile\dpzalo.exe"
+$ExePath = Join-Path $RepoRoot "target\$BuildProfile\dpchat.exe"
 
-Write-Host "[build-local] Đang biên dịch DPZalo v$Version (profile=$BuildProfile, x64 + lld-link)..." -ForegroundColor Cyan
+Write-Host "[build-local] Đang biên dịch DPChat v$Version (profile=$BuildProfile, x64 + lld-link)..." -ForegroundColor Cyan
 $swStep = [System.Diagnostics.Stopwatch]::StartNew()
 if ($Fast) {
-    & cargo build --profile fast --bin dpzalo
+    & cargo build --profile fast --bin dpchat
 } else {
-    & cargo build --release --bin dpzalo
+    & cargo build --release --bin dpchat
 }
 if ($LASTEXITCODE -ne 0) { throw "cargo build thất bại (exit=$LASTEXITCODE)" }
 $swStep.Stop()
 $timings["Build ($BuildProfile)"] = [math]::Round($swStep.Elapsed.TotalSeconds, 2)
 
 if (-not $SkipTests) {
-    Write-Host "[build-local] Chạy kiểm thử đơn vị (zalo-core, zalo-media, line-app, dpzalo)..." -ForegroundColor Cyan
+    Write-Host "[build-local] Chạy kiểm thử đơn vị (zalo-core, zalo-media, line-app, dpchat)..." -ForegroundColor Cyan
     $swStep.Restart()
     & cargo test -p zalo-core -p zalo-media -p line-app --lib
     if ($LASTEXITCODE -ne 0) { throw "cargo test thư viện workspace thất bại" }
-    & cargo test --bin dpzalo -- --skip live
-    if ($LASTEXITCODE -ne 0) { throw "cargo test dpzalo thất bại" }
+    & cargo test --bin dpchat -- --skip live
+    if ($LASTEXITCODE -ne 0) { throw "cargo test dpchat thất bại" }
     $swStep.Stop()
     $timings["Tests (dev)"] = [math]::Round($swStep.Elapsed.TotalSeconds, 2)
 }
 
-$PkgDir = Join-Path $RepoRoot "dist\dpzalo-windows-x64"
+$PkgDir = Join-Path $RepoRoot "dist\dpchat-windows-x64"
 $BinDir = Join-Path $PkgDir "bin"
-$ZipOut = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
-$UpdateZipOut = Join-Path $RepoRoot "dist\dpzalo-update-windows-x64.zip"
-$setupOut = Join-Path $RepoRoot "dist\DPZalo-Setup-x64.exe"
+$ZipOut = Join-Path $RepoRoot "dist\dpchat-windows-x64.zip"
+$UpdateZipOut = Join-Path $RepoRoot "dist\dpchat-update-windows-x64.zip"
+$setupOut = Join-Path $RepoRoot "dist\DPChat-Setup-x64.exe"
 
 if (-not $Fast) {
     # 4. Chuẩn bị bin/ffmpeg.exe + bin/ffprobe.exe (tái sử dụng từ dist\ nếu đã có)
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
     if (-not (Test-Path (Join-Path $BinDir "ffmpeg.exe")) -or -not (Test-Path (Join-Path $BinDir "ffprobe.exe"))) {
-        $oldZip = Get-ChildItem -Path (Join-Path $RepoRoot "dist") -Recurse -Filter "dpzalo-windows-x64.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $reuseBinDirs = @(
+            (Join-Path $RepoRoot "dist\dpzalo-windows-x64\bin"),
+            "F:\DPChat\bin",
+            "F:\DPZalo\bin"
+        ) | Where-Object { (Test-Path (Join-Path $_ "ffmpeg.exe")) -and (Test-Path (Join-Path $_ "ffprobe.exe")) }
+        if ($reuseBinDirs) {
+            $srcBin = $reuseBinDirs | Select-Object -First 1
+            Write-Host "[build-local] Tái sử dụng bin/ffmpeg.exe từ $srcBin..." -ForegroundColor Cyan
+            Copy-Item (Join-Path $srcBin "*") $BinDir -Force
+        }
+    }
+
+    if (-not (Test-Path (Join-Path $BinDir "ffmpeg.exe")) -or -not (Test-Path (Join-Path $BinDir "ffprobe.exe"))) {
+        $oldZip = Get-ChildItem -Path (Join-Path $RepoRoot "dist") -Recurse -Include "dpchat-windows-x64.zip","dpzalo-windows-x64.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($oldZip) {
             Write-Host "[build-local] Tái sử dụng bin/ffmpeg.exe từ $($oldZip.FullName)..." -ForegroundColor Cyan
-            $tmpEx = Join-Path $env:TEMP "dpzalo-ff-reuse"
+            $tmpEx = Join-Path $env:TEMP "dpchat-ff-reuse"
             if (Test-Path $tmpEx) { Remove-Item -Recurse -Force $tmpEx }
             Expand-Archive -Path $oldZip.FullName -DestinationPath $tmpEx -Force
             if (Test-Path (Join-Path $tmpEx "bin\ffmpeg.exe")) {
@@ -141,11 +184,11 @@ if (-not $Fast) {
 
     # 5. Đóng gói Portable .zip (đủ FFmpeg), gói Auto-Update nhẹ (~28 MB) & Installer Setup.exe
     $swStep.Restart()
-    Write-Host "[build-local] Đóng gói dist\dpzalo-windows-x64.zip & gói Auto-Update..." -ForegroundColor Cyan
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PkgDir "dpzalo.ico"), (Join-Path $PkgDir "dpzalo.png")
-    Copy-Item $ExePath (Join-Path $PkgDir "dpzalo.exe") -Force
-    Copy-Item "assets\dpzalo.ico" (Join-Path $PkgDir "dpzalo.ico") -Force
-    Copy-Item "assets\dpzalo.png" (Join-Path $PkgDir "dpzalo.png") -Force
+    Write-Host "[build-local] Đóng gói dist\dpchat-windows-x64.zip & gói Auto-Update..." -ForegroundColor Cyan
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $PkgDir "dpchat.ico"), (Join-Path $PkgDir "dpchat.png")
+    Copy-Item $ExePath (Join-Path $PkgDir "dpchat.exe") -Force
+    Copy-Item "assets\dpchat.ico" (Join-Path $PkgDir "dpchat.ico") -Force
+    Copy-Item "assets\dpchat.png" (Join-Path $PkgDir "dpchat.png") -Force
     Set-Content -Path (Join-Path $PkgDir "portable.mode") -Value "portable=1" -Encoding Ascii
 
     if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
@@ -153,16 +196,16 @@ if (-not $Fast) {
 
     $tarCmd = Get-Command tar.exe -ErrorAction SilentlyContinue
     if ($tarCmd) {
-        & $tarCmd.Source -a -c -f $ZipOut -C $PkgDir dpzalo.exe dpzalo.ico dpzalo.png portable.mode bin
-        if ($LASTEXITCODE -ne 0) { throw "tar.exe nén dpzalo-windows-x64.zip thất bại" }
-        & $tarCmd.Source -a -c -f $UpdateZipOut -C $PkgDir dpzalo.exe dpzalo.ico dpzalo.png portable.mode
-        if ($LASTEXITCODE -ne 0) { throw "tar.exe nén dpzalo-update-windows-x64.zip thất bại" }
+        & $tarCmd.Source -a -c -f $ZipOut -C $PkgDir dpchat.exe dpchat.ico dpchat.png portable.mode bin
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe nén dpchat-windows-x64.zip thất bại" }
+        & $tarCmd.Source -a -c -f $UpdateZipOut -C $PkgDir dpchat.exe dpchat.ico dpchat.png portable.mode
+        if ($LASTEXITCODE -ne 0) { throw "tar.exe nén dpchat-update-windows-x64.zip thất bại" }
     } else {
         Compress-Archive -Path "$PkgDir\*" -DestinationPath $ZipOut -Force
         Compress-Archive -Path @(
-            (Join-Path $PkgDir "dpzalo.exe"),
-            (Join-Path $PkgDir "dpzalo.ico"),
-            (Join-Path $PkgDir "dpzalo.png"),
+            (Join-Path $PkgDir "dpchat.exe"),
+            (Join-Path $PkgDir "dpchat.ico"),
+            (Join-Path $PkgDir "dpchat.png"),
             (Join-Path $PkgDir "portable.mode")
         ) -DestinationPath $UpdateZipOut -Force
     }
@@ -176,21 +219,21 @@ if (-not $Fast) {
     ) | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($iscc) {
         $swStep.Restart()
-        Write-Host "[build-local] Đóng gói dist\DPZalo-Setup-x64.exe (Inno Setup 6 đa luồng)..." -ForegroundColor Cyan
-        & $iscc "/DMyAppVersion=$Version" "packaging\windows\dpzalo.iss"
+        Write-Host "[build-local] Đóng gói dist\DPChat-Setup-x64.exe (Inno Setup 6 đa luồng)..." -ForegroundColor Cyan
+        & $iscc "/DMyAppVersion=$Version" "packaging\windows\dpchat.iss"
         if ($LASTEXITCODE -ne 0) { throw "Inno Setup đóng gói thất bại" }
         $swStep.Stop()
         $timings["Inno Setup"] = [math]::Round($swStep.Elapsed.TotalSeconds, 2)
     } else {
-        Write-Host "[build-local] Không thấy Inno Setup 6 — bỏ qua DPZalo-Setup-x64.exe." -ForegroundColor Yellow
+        Write-Host "[build-local] Không thấy Inno Setup 6 — bỏ qua DPChat-Setup-x64.exe." -ForegroundColor Yellow
     }
 }
 
 $swStep.Restart()
-$portableRoot = "F:\DPZalo"
+$portableRoot = "F:\DPChat"
 if (Test-Path "F:\") {
-    Write-Host "[build-local] Đồng bộ bản chạy DPZalo v$Version ($BuildProfile) sang $portableRoot..." -ForegroundColor Cyan
-    Stop-Process -Name "dpzalo" -Force -ErrorAction SilentlyContinue
+    Write-Host "[build-local] Đồng bộ bản chạy DPChat v$Version ($BuildProfile) sang $portableRoot..." -ForegroundColor Cyan
+    Stop-Process -Name "dpchat" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
     New-Item -ItemType Directory -Force -Path (Join-Path $portableRoot "bin") | Out-Null
     New-Item -ItemType Directory -Force -Path (Join-Path $portableRoot "data") | Out-Null
@@ -198,33 +241,33 @@ if (Test-Path "F:\") {
     if (-not (Test-Path (Join-Path $portableRoot "portable.mode"))) {
         Set-Content -Path (Join-Path $portableRoot "portable.mode") -Value "portable=1" -Encoding Ascii
     }
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $portableRoot "dpzalo.ico"), (Join-Path $portableRoot "dpzalo.png"), (Join-Path $portableRoot "data\dpzalo.png")
-    Copy-Item $ExePath (Join-Path $portableRoot "dpzalo.exe") -Force
-    Copy-Item "assets\dpzalo.ico" (Join-Path $portableRoot "dpzalo.ico") -Force
-    Copy-Item "assets\dpzalo.png" (Join-Path $portableRoot "dpzalo.png") -Force
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $portableRoot "dpchat.ico"), (Join-Path $portableRoot "dpchat.png"), (Join-Path $portableRoot "data\dpchat.png")
+    Copy-Item $ExePath (Join-Path $portableRoot "dpchat.exe") -Force
+    Copy-Item "assets\dpchat.ico" (Join-Path $portableRoot "dpchat.ico") -Force
+    Copy-Item "assets\dpchat.png" (Join-Path $portableRoot "dpchat.png") -Force
     if (-not $Fast) {
         if (Test-Path $BinDir) {
             Copy-Item (Join-Path $BinDir "*") (Join-Path $portableRoot "bin") -Force
         }
         if (Test-Path $ZipOut) {
-            Copy-Item $ZipOut (Join-Path $portableRoot "releases\dpzalo-windows-x64.zip") -Force
+            Copy-Item $ZipOut (Join-Path $portableRoot "releases\dpchat-windows-x64.zip") -Force
         }
         if (Test-Path $setupOut) {
-            Copy-Item $setupOut (Join-Path $portableRoot "releases\DPZalo-Setup-x64.exe") -Force
+            Copy-Item $setupOut (Join-Path $portableRoot "releases\DPChat-Setup-x64.exe") -Force
         }
     }
 }
 
-$localInstalled = Join-Path $env:LOCALAPPDATA "Programs\DPZalo\dpzalo.exe"
+$localInstalled = Join-Path $env:LOCALAPPDATA "Programs\DPChat\dpchat.exe"
 if (Test-Path (Split-Path $localInstalled -Parent)) {
-    Write-Host "[build-local] Đồng bộ dpzalo.exe v$Version vào %LOCALAPPDATA%\Programs\DPZalo..." -ForegroundColor Cyan
-    Stop-Process -Name "dpzalo" -Force -ErrorAction SilentlyContinue
+    Write-Host "[build-local] Đồng bộ dpchat.exe v$Version vào %LOCALAPPDATA%\Programs\DPChat..." -ForegroundColor Cyan
+    Stop-Process -Name "dpchat" -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 400
     $localDir = Split-Path $localInstalled -Parent
-    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $localDir "dpzalo.ico"), (Join-Path $localDir "dpzalo.png")
+    Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $localDir "dpchat.ico"), (Join-Path $localDir "dpchat.png")
     Copy-Item $ExePath $localInstalled -Force
-    Copy-Item "assets\dpzalo.ico" (Join-Path $localDir "dpzalo.ico") -Force
-    Copy-Item "assets\dpzalo.png" (Join-Path $localDir "dpzalo.png") -Force
+    Copy-Item "assets\dpchat.ico" (Join-Path $localDir "dpchat.ico") -Force
+    Copy-Item "assets\dpchat.png" (Join-Path $localDir "dpchat.png") -Force
     Set-Content -Path (Join-Path $localDir "portable.mode") -Value "portable=1" -Encoding Ascii
 }
 $swStep.Stop()
@@ -237,7 +280,7 @@ foreach ($k in $timings.Keys) {
     $summaryParts += "${k}=$($timings[$k])s"
 }
 Write-Host ("[build-local] Thống kê thời gian: " + ($summaryParts -join " | ") + " | TỔNG=${totalSec}s") -ForegroundColor Yellow
-Write-Host "[build-local] HOÀN TẤT BUILD DPZalo v$Version ($BuildProfile)!" -ForegroundColor Green
+Write-Host "[build-local] HOÀN TẤT BUILD DPChat v$Version ($BuildProfile)!" -ForegroundColor Green
 
 if ($Publish) {
     & (Join-Path $PSScriptRoot "publish-nuc.ps1") -Version $Version -Notes $Notes

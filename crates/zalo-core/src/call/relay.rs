@@ -299,7 +299,7 @@ impl RelayClient {
     }
 
     pub fn set_p2p_peer(&self, addr: SocketAddr) {
-        *self.p2p_peer.lock().unwrap() = Some(addr);
+        *self.p2p_peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
     }
 
     pub fn set_p2p_side(&mut self, side: u8) {
@@ -308,7 +308,7 @@ impl RelayClient {
 
     /// Danh sách candidate P2P của đối phương (từ `extendData.p2p`).
     pub fn set_p2p_candidates(&self, addrs: Vec<SocketAddr>) {
-        *self.p2p_candidates.lock().unwrap() = addrs;
+        *self.p2p_candidates.lock().unwrap_or_else(|e| e.into_inner()) = addrs;
     }
 
     /// Gửi 1 vòng hello P2P tới các candidate **chưa trả lời**.
@@ -323,13 +323,13 @@ impl RelayClient {
     /// hello/0x02 và **không phát media**.
     pub fn send_p2p_hello_round(&self) -> io::Result<()> {
         let round = self.p2p_round.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as u16;
-        let mut targets = self.p2p_candidates.lock().unwrap().clone();
+        let mut targets = self.p2p_candidates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(peer) = self.p2p_peer() {
             if !targets.contains(&peer) {
                 targets.insert(0, peer);
             }
         }
-        let confirmed = self.p2p_confirmed.lock().unwrap().clone();
+        let confirmed = self.p2p_confirmed.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (i, addr) in targets.iter().enumerate() {
             if confirmed.contains(addr) {
                 continue;
@@ -347,13 +347,13 @@ impl RelayClient {
 
     /// Còn địa chỉ P2P nào chưa trả lời không (để biết có nên gửi hello nữa).
     pub fn p2p_pending(&self) -> bool {
-        let mut targets = self.p2p_candidates.lock().unwrap().clone();
+        let mut targets = self.p2p_candidates.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(peer) = self.p2p_peer() {
             if !targets.contains(&peer) {
                 targets.insert(0, peer);
             }
         }
-        let confirmed = self.p2p_confirmed.lock().unwrap();
+        let confirmed = self.p2p_confirmed.lock().unwrap_or_else(|e| e.into_inner());
         targets.iter().any(|a| !confirmed.contains(a))
     }
 
@@ -703,7 +703,7 @@ impl RelayClient {
 
     /// Lấy `(lsr, dlsr)` từ gói Audio Sender Report gần nhất của đối phương cho RTCP RR/SR block.
     pub fn peer_audio_lsr(&self) -> (u32, u32) {
-        let Some((lsr, at)) = *self.peer_audio_sr.lock().unwrap() else {
+        let Some((lsr, at)) = *self.peer_audio_sr.lock().unwrap_or_else(|e| e.into_inner()) else {
             return (0, 0);
         };
         let dlsr = ((at.elapsed().as_millis() as u64) * 65_536 / 1000) as u32;
@@ -843,7 +843,7 @@ impl RelayClient {
 
     /// Địa chỉ P2P của đối phương (học từ packet `7f 00 …`).
     pub fn p2p_peer(&self) -> Option<SocketAddr> {
-        *self.p2p_peer.lock().unwrap()
+        *self.p2p_peer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Trả về `true` khi đường P2P đã thông hai chiều và còn nhận gói trong 2.5s gần nhất
@@ -902,7 +902,7 @@ impl RelayClient {
         if pkt.len() < 10 {
             return;
         }
-        *self.p2p_peer.lock().unwrap() = Some(from);
+        *self.p2p_peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
         let n = self.p2p_dbg.fetch_add(1, Ordering::Relaxed);
         if n < 20 {
             dbg(&format!("P2P {from} type=0x{:02x} len={}", pkt[7], pkt.len()));
@@ -973,7 +973,7 @@ impl RelayClient {
                 let msw = u32::from_be_bytes([buf[o + 8], buf[o + 9], buf[o + 10], buf[o + 11]]);
                 let lsw = u32::from_be_bytes([buf[o + 12], buf[o + 13], buf[o + 14], buf[o + 15]]);
                 let lsr = ((msw & 0xffff) << 16) | (lsw >> 16);
-                *self.peer_audio_sr.lock().unwrap() = Some((lsr, Instant::now()));
+                *self.peer_audio_sr.lock().unwrap_or_else(|e| e.into_inner()) = Some((lsr, Instant::now()));
             }
             o += len;
         }
@@ -1001,7 +1001,7 @@ impl RelayClient {
     /// Log gói đầu tiên nhận từ mỗi nguồn (chẩn đoán chiều vào).
     fn note_source(&self, from: SocketAddr, pkt: &[u8]) {
         let first = {
-            let mut set = self.seen_srcs.lock().unwrap();
+            let mut set = self.seen_srcs.lock().unwrap_or_else(|e| e.into_inner());
             set.len() < 24 && set.insert(from)
         };
         if first {
@@ -1032,14 +1032,14 @@ impl RelayClient {
             };
             self.p2p_kind_counts[slot].fetch_add(1, Ordering::Relaxed);
             // Địa chỉ này đã trả lời → dừng gửi hello tới nó.
-            self.p2p_confirmed.lock().unwrap().insert(from);
+            self.p2p_confirmed.lock().unwrap_or_else(|e| e.into_inner()).insert(from);
             if matches!(pkt[7], 0x02 | 0x03 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09) {
                 self.p2p_bidirectional.store(true, Ordering::Relaxed);
-                *self.last_p2p_rx.lock().unwrap() = Some(Instant::now());
+                *self.last_p2p_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             }
             // Media P2P: type 0x06 (audio) / 0x08 (video), RTP v2 ngay sau prefix 9 byte
             if (pkt[7] == 0x06 || pkt[7] == 0x08) && pkt[9] >> 6 == 2 {
-                *self.p2p_peer.lock().unwrap() = Some(from);
+                *self.p2p_peer.lock().unwrap_or_else(|e| e.into_inner()) = Some(from);
                 return Ok(Some(&pkt[super::zrtc::P2P_HEADER..]));
             }
             self.handle_p2p_control(pkt, from);

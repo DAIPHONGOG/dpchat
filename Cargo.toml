@@ -4,19 +4,21 @@ members = [
     "crates/zalo-app",
     "crates/zalo-media",
     "crates/line-app",
+    "crates/telegram-app",
+    "crates/dpchat-vault",
 ]
 exclude = [
     "crates/xim-ctext-patch",
 ]
 
 [package]
-name = "dpzalo"
-version = "2.0.0-beta.8"
+name = "dpchat"
+version = "3.4.8"
 edition = "2021"
-description = "DPZalo - native desktop client for Zalo"
+description = "DPChat - ứng dụng nhắn tin đa nền tảng (Zalo · LINE · Telegram)"
 license = "GPL-3.0-only"
-authors = ["DPZalo Internal"]
-repository = "https://khanhhuyen.store/dpzalo"
+authors = ["DPChat Internal"]
+repository = "https://khanhhuyen.store/dpchat"
 
 [dependencies]
 mimalloc = { version = "0.1", default-features = false }
@@ -36,6 +38,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 zalo-core = { path = "crates/zalo-core" }
 zalo-app = { path = "crates/zalo-app" }
 line-app = { path = "crates/line-app" }
+telegram-app = { path = "crates/telegram-app" }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 futures-lite = "2"
 arboard = "3"
@@ -73,7 +76,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -85,31 +91,31 @@ windows-sys = { version = "0.61", features = [
 embed-resource = "3.0"
 
 [package.metadata.deb]
-name = "dpzalo"
-maintainer = "DPZalo Contributors"
+name = "dpchat"
+maintainer = "DPChat Contributors"
 section = "net"
 priority = "optional"
 depends = "$auto, libvulkan1, libwayland-client0, libxkbcommon0"
 recommends = "ffmpeg"
 extended-description = """\
-DPZalo is a native GPU-accelerated Rust desktop client for Zalo built with GPUI, \
+DPChat is a native GPU-accelerated Rust multi-platform desktop chat client (Zalo, LINE, Telegram) built with GPUI, \
 supporting smooth native rendering, 1-1 & group audio/video calls, sync-v2 history, \
 ZStyle/RTF messages, interactive polls, and floating incoming call alerts."""
 assets = [
-    ["target/release/dpzalo", "usr/bin/dpzalo", "755"],
-    ["packaging/linux/dpzalo.desktop", "usr/share/applications/dpzalo.desktop", "644"],
-    ["packaging/linux/local.dpzalo.DPZalo.metainfo.xml", "usr/share/metainfo/local.dpzalo.DPZalo.metainfo.xml", "644"],
-    ["packaging/linux/local.dpzalo.DPZalo.policy", "usr/share/polkit-1/actions/local.dpzalo.DPZalo.policy", "644"],
-    ["assets/dpzalo.png", "usr/share/icons/hicolor/256x256/apps/dpzalo.png", "644"],
+    ["target/release/dpchat", "usr/bin/dpchat", "755"],
+    ["packaging/linux/dpchat.desktop", "usr/share/applications/dpchat.desktop", "644"],
+    ["packaging/linux/local.dpchat.DPChat.metainfo.xml", "usr/share/metainfo/local.dpchat.DPChat.metainfo.xml", "644"],
+    ["packaging/linux/local.dpchat.DPChat.policy", "usr/share/polkit-1/actions/local.dpchat.DPChat.policy", "644"],
+    ["assets/dpchat.png", "usr/share/icons/hicolor/256x256/apps/dpchat.png", "644"],
 ]
 
 [package.metadata.generate-rpm]
 assets = [
-    { source = "target/release/dpzalo", dest = "/usr/bin/dpzalo", mode = "755" },
-    { source = "packaging/linux/dpzalo.desktop", dest = "/usr/share/applications/dpzalo.desktop", mode = "644" },
-    { source = "packaging/linux/local.dpzalo.DPZalo.metainfo.xml", dest = "/usr/share/metainfo/local.dpzalo.DPZalo.metainfo.xml", mode = "644" },
-    { source = "packaging/linux/local.dpzalo.DPZalo.policy", dest = "/usr/share/polkit-1/actions/local.dpzalo.DPZalo.policy", mode = "644" },
-    { source = "assets/dpzalo.png", dest = "/usr/share/icons/hicolor/256x256/apps/dpzalo.png", mode = "644" },
+    { source = "target/release/dpchat", dest = "/usr/bin/dpchat", mode = "755" },
+    { source = "packaging/linux/dpchat.desktop", dest = "/usr/share/applications/dpchat.desktop", mode = "644" },
+    { source = "packaging/linux/local.dpchat.DPChat.metainfo.xml", dest = "/usr/share/metainfo/local.dpchat.DPChat.metainfo.xml", mode = "644" },
+    { source = "packaging/linux/local.dpchat.DPChat.policy", dest = "/usr/share/polkit-1/actions/local.dpchat.DPChat.policy", mode = "644" },
+    { source = "assets/dpchat.png", dest = "/usr/share/icons/hicolor/256x256/apps/dpchat.png", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

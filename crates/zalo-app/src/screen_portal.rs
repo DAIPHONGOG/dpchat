@@ -50,7 +50,7 @@ mod linux {
 
     fn unique_token(prefix: &str) -> String {
         let n = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("dpzalo_{prefix}_{}_{n}", std::process::id())
+        format!("dpchat_{prefix}_{}_{n}", std::process::id())
     }
 
     fn sender_token(conn: &Connection) -> Result<String, String> {

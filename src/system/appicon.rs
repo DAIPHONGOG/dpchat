@@ -9,31 +9,31 @@
 //! Module này khởi tạo định danh ứng dụng ở phạm vi người dùng (idempotent,
 //! không cần quyền quản trị) theo chuẩn XDG Desktop Entry:
 //!
-//! - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/dpzalo.png` — logo app
-//!   (resize từ `assets/dpzalo.png` nhúng trong binary);
-//! - `$XDG_DATA_HOME/applications/dpzalo.desktop` — entry `StartupWMClass=
-//!   dpzalo`, trùng binary name (WM_CLASS/app_id GTK lấy từ prgname) → cả X11
+//! - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/dpchat.png` — logo app
+//!   (resize từ `assets/dpchat.png` nhúng trong binary);
+//! - `$XDG_DATA_HOME/applications/dpchat.desktop` — entry `StartupWMClass=
+//!   dpchat`, trùng binary name (WM_CLASS/app_id GTK lấy từ prgname) → cả X11
 //!   (WM_CLASS) lẫn Wayland (app_id) match đúng app.
 //!
 //! Quản lý state:
 //! - file **thiếu** → ghi mới;
-//! - file do DPZalo-R ghi (mang dòng marker đầu file) → **ghi lại** (cập nhật
+//! - file do DPChat-R ghi (mang dòng marker đầu file) → **ghi lại** (cập nhật
 //!   `Exec` sau khi đổi chỗ binary);
 //! - file có sẵn **không** mang marker (user/tự cài) → giữ nguyên tuyệt đối.
 //!
-//! Tắt hẳn bằng `DPZALO_NO_DESKTOP_INSTALL=1`.
+//! Tắt hẳn bằng `DPCHAT_NO_DESKTOP_INSTALL=1`.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 /// Trùng `DESKTOP_ID` của dock_badge — desktop id mà Unity LauncherEntry dùng.
-pub const APP_ID: &str = "dpzalo";
+pub const APP_ID: &str = "dpchat";
 /// Dòng marker đánh dấu file do module này ghi (được phép ghi lại).
-pub const MANAGED_MARKER: &str = "# Managed by DPZalo-R";
+pub const MANAGED_MARKER: &str = "# Managed by DPChat-R";
 /// Cỡ icon cài vào hicolor (GNOME/KDE upscale đẹp, downscale chuẩn).
 pub const ICON_SIZE: u32 = 256;
 /// Env tắt cài đặt identity.
-pub const OPT_OUT_ENV: &str = "DPZALO_NO_DESKTOP_INSTALL";
+pub const OPT_OUT_ENV: &str = "DPCHAT_NO_DESKTOP_INSTALL";
 
 /// XDG data dir từ env — thuần để test. `XDG_DATA_HOME` phải absolute mới
 /// tính (spec XDG); thiếu/rớt → `$HOME/.local/share`; không HOME → None.
@@ -82,15 +82,15 @@ fn quote_exec(exe: &str) -> String {
 }
 
 /// Nội dung desktop entry. `StartupWMClass` + id trùng binary name
-/// (`dpzalo`) nên WM_CLASS X11 / app_id Wayland (từ prgname GTK) match ngay.
+/// (`dpchat`) nên WM_CLASS X11 / app_id Wayland (từ prgname GTK) match ngay.
 pub fn desktop_entry(exe: &str) -> String {
     format!(
         "{MANAGED_MARKER} — ghi lại mỗi lần chạy; xoá file này để tắt.\n\
 [Desktop Entry]\n\
 Type=Application\n\
-Name=DPZalo\n\
+Name=DPChat\n\
 GenericName=Zalo Client\n\
-Comment=Nhắn tin Zalo trên Linux (DPZalo-R)\n\
+Comment=Nhắn tin Zalo trên Linux (DPChat-R)\n\
 Exec={}\n\
 Icon={APP_ID}\n\
 Terminal=false\n\
@@ -147,7 +147,7 @@ fn resize_png(png: &[u8], size: u32) -> Result<Vec<u8>, image::ImageError> {
 }
 
 /// Gọi một lần khi install (main thread). Mọi lỗi im lặng — identity là
-/// best-effort; tắt bằng `DPZALO_NO_DESKTOP_INSTALL=1`. Chỉ áp dụng trên Linux (XDG).
+/// best-effort; tắt bằng `DPCHAT_NO_DESKTOP_INSTALL=1`. Chỉ áp dụng trên Linux (XDG).
 pub fn ensure_installed() {
     #[cfg(not(target_os = "linux"))]
     {
@@ -169,7 +169,7 @@ pub fn ensure_installed() {
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| APP_ID.to_string());
-        match install_into(&data_dir, &exe, include_bytes!("../../assets/dpzalo.png")) {
+        match install_into(&data_dir, &exe, include_bytes!("../../assets/dpchat.png")) {
             Ok(()) => {
                 let (_, entry) = identity_paths(&data_dir);
                 info!("[shell] appicon: identity sẵn sàng ({})", entry.display());
@@ -185,7 +185,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "dpzalo-appicon-{tag}-{}-{}",
+            "dpchat-appicon-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -228,15 +228,15 @@ mod tests {
         let (icon, entry) = identity_paths(&base);
         assert_eq!(
             icon,
-            PathBuf::from("/xdg/icons/hicolor/256x256/apps/dpzalo.png")
+            PathBuf::from("/xdg/icons/hicolor/256x256/apps/dpchat.png")
         );
-        assert_eq!(entry, PathBuf::from("/xdg/applications/dpzalo.desktop"));
+        assert_eq!(entry, PathBuf::from("/xdg/applications/dpchat.desktop"));
     }
 
     /// Appicon size: resize PNG nhúng đúng 256×256, PNG hợp lệ, không rỗng.
     #[test]
     fn icon_resizes_to_hicolor_size() {
-        let bytes = resize_png(include_bytes!("../../assets/dpzalo.png"), ICON_SIZE).unwrap();
+        let bytes = resize_png(include_bytes!("../../assets/dpchat.png"), ICON_SIZE).unwrap();
         assert!(bytes.len() > 32);
         let img = image::load_from_memory(&bytes).unwrap();
         assert_eq!((img.width(), img.height()), (ICON_SIZE, ICON_SIZE));
@@ -245,19 +245,19 @@ mod tests {
 
     #[test]
     fn desktop_entry_declares_identity() {
-        let text = desktop_entry("/usr/local/bin/dpzalo");
+        let text = desktop_entry("/usr/local/bin/dpchat");
         assert!(text.starts_with(MANAGED_MARKER), "marker phải là dòng đầu");
         assert!(text.contains("[Desktop Entry]"));
-        assert!(text.contains("Exec=/usr/local/bin/dpzalo"));
-        assert!(text.contains("Icon=dpzalo"));
-        assert!(text.contains("StartupWMClass=dpzalo"));
+        assert!(text.contains("Exec=/usr/local/bin/dpchat"));
+        assert!(text.contains("Icon=dpchat"));
+        assert!(text.contains("StartupWMClass=dpchat"));
         assert!(text.contains("Type=Application"));
         assert!(text.contains("Terminal=false"));
     }
 
     #[test]
     fn exec_with_spaces_is_quoted() {
-        assert_eq!(quote_exec("/opt/my app/dpzalo"), "\"/opt/my app/dpzalo\"");
+        assert_eq!(quote_exec("/opt/my app/dpchat"), "\"/opt/my app/dpchat\"");
         assert_eq!(quote_exec("/plain/path"), "/plain/path");
         assert_eq!(quote_exec(""), "\"\"");
     }
@@ -265,22 +265,22 @@ mod tests {
     #[test]
     fn install_creates_both_files_idempotent() {
         let dir = temp_dir("fresh");
-        let png = include_bytes!("../../assets/dpzalo.png");
-        install_into(&dir, "/bin/dpzalo", png).unwrap();
+        let png = include_bytes!("../../assets/dpchat.png");
+        install_into(&dir, "/bin/dpchat", png).unwrap();
         let (icon, entry) = identity_paths(&dir);
         assert!(icon.exists());
         assert!(entry.exists());
         let first = std::fs::read_to_string(&entry).unwrap();
-        assert_eq!(first, desktop_entry("/bin/dpzalo"));
+        assert_eq!(first, desktop_entry("/bin/dpchat"));
 
         // Chạy lại cùng Exec → file không đổi (idempotent).
-        install_into(&dir, "/bin/dpzalo", png).unwrap();
+        install_into(&dir, "/bin/dpchat", png).unwrap();
         assert_eq!(std::fs::read_to_string(&entry).unwrap(), first);
 
         // Đổi chỗ binary + file mang marker → ghi lại đúng Exec mới.
-        install_into(&dir, "/new/place/dpzalo", png).unwrap();
+        install_into(&dir, "/new/place/dpchat", png).unwrap();
         let second = std::fs::read_to_string(&entry).unwrap();
-        assert!(second.contains("Exec=/new/place/dpzalo"));
+        assert!(second.contains("Exec=/new/place/dpchat"));
         assert!(second.starts_with(MANAGED_MARKER));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -294,8 +294,8 @@ mod tests {
         std::fs::write(&entry, "[Desktop Entry]\nName=Custom\n").unwrap();
         install_into(
             &dir,
-            "/bin/dpzalo",
-            include_bytes!("../../assets/dpzalo.png"),
+            "/bin/dpchat",
+            include_bytes!("../../assets/dpchat.png"),
         )
         .unwrap();
         assert_eq!(
@@ -314,8 +314,8 @@ mod tests {
         std::fs::write(&icon, b"user icon bytes").unwrap();
         install_into(
             &dir,
-            "/bin/dpzalo",
-            include_bytes!("../../assets/dpzalo.png"),
+            "/bin/dpchat",
+            include_bytes!("../../assets/dpchat.png"),
         )
         .unwrap();
         assert_eq!(std::fs::read(&icon).unwrap(), b"user icon bytes");

@@ -58,7 +58,9 @@ impl AnnexBParser {
             }
             return out;
         }
-        let last = *starts.last().unwrap();
+        let Some(&last) = starts.last() else {
+            return out;
+        };
         let mut prev = starts[0];
         for &s in &starts[1..] {
             out.push(self.buf[prev..s].to_vec());
@@ -338,7 +340,7 @@ impl VideoCapture {
                 Some(s) => s,
                 None => return,
             };
-            *child2.lock().unwrap() = Some(c);
+            *child2.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
             let mut parser = AnnexBParser::new();
             let mut buf = [0u8; 8192];
             loop {
@@ -510,7 +512,7 @@ impl VideoCapture {
                     let _ = c.wait();
                     return;
                 };
-                *child2.lock().unwrap() = Some(c);
+                *child2.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
                 let mut buf = [0u8; 4096];
                 let mut total_bytes = 0usize;
                 loop {
@@ -673,7 +675,7 @@ impl VideoCapture {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
 
-        // Bỏ FD_CLOEXEC chỉ cho đúng `raw_fd` ngay trước exec để gst-launch-1.0 kế thừa PipeWire fd.
+        // SAFETY: Callback `pre_exec` chỉ gọi `fcntl(F_GETFD/F_SETFD)` async-signal-safe trên `raw_fd` hợp lệ để bỏ `FD_CLOEXEC` trước khi `exec`.
         unsafe {
             cmd.pre_exec(move || {
                 let flags = libc::fcntl(raw_fd, libc::F_GETFD);

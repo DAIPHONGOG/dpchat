@@ -24,7 +24,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
-          key: ci-dpzalo-windows-x64
+          key: ci-dpchat-windows-x64
       - name: Ensure LLVM (lld-link), Strawberry Perl, NASM & CMake
         shell: pwsh
         run: |
@@ -64,8 +64,8 @@ jobs:
       - name: Build, test workspace, clippy & Python syntax check
         shell: pwsh
         run: |
-          cargo build --bin dpzalo
-          cargo test --bin dpzalo -- --skip live
+          cargo build --bin dpchat
+          cargo test --bin dpchat -- --skip live
           cargo test -p zalo-core -p zalo-media -p line-app --lib
           cargo clippy --workspace -- -D clippy::correctness -D clippy::let_underscore_future
           python -m py_compile scripts/generate-latest-json.py scripts/gen-updater-keys.py

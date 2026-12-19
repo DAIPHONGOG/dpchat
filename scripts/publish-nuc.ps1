@@ -1,17 +1,17 @@
 ﻿<#
 .SYNOPSIS
-  1-Click phát hành DPZalo Windows lên NUC (https://khanhhuyen.store/dpzalo)
+  1-Click phát hành DPChat Windows lên NUC (https://khanhhuyen.store/dpchat)
   theo đúng cơ chế SSH tar-pipe + xác minh live của Web cho Mít.
 
   Hỗ trợ 2 chế độ:
-  - Mặc định: lấy gói từ dist\dpzalo-windows-x64.zip (+ DPZalo-Setup-x64.exe nếu có),
+  - Mặc định: lấy gói từ dist\dpchat-windows-x64.zip (+ DPChat-Setup-x64.exe nếu có),
     tự sinh latest.json + releases.json đã ký Ed25519 rồi đẩy lên NUC.
-  - -FromBundleDir <path>: đẩy trực tiếp thư mục giải nén từ artifact `dpzalo-nuc-bundle`
+  - -FromBundleDir <path>: đẩy trực tiếp thư mục giải nén từ artifact `dpchat-nuc-bundle`
     tải về từ GitHub Actions (đã có sẵn latest.json + releases.json đã ký).
 
 .EXAMPLE
   .\scripts\publish-nuc.ps1 -Notes "Bản phát hành v1.0.0"
-  .\scripts\publish-nuc.ps1 -FromBundleDir "$env:USERPROFILE\Downloads\dpzalo-nuc-bundle"
+  .\scripts\publish-nuc.ps1 -FromBundleDir "$env:USERPROFILE\Downloads\dpchat-nuc-bundle"
 #>
 param(
     [string]$Version = "",
@@ -33,10 +33,11 @@ $RemoteDir = $cfg.remoteDir
 $BaseUrl = $cfg.siteUrl.TrimEnd('/')
 
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "  PUBLISH DPZALO -> $Target ($BaseUrl)" -ForegroundColor Cyan
+Write-Host "  PUBLISH DPCHAT -> $Target ($BaseUrl)" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
-$StageRoot = Join-Path $RepoRoot "dist\nuc-publish"
+$StageRoot = Join-Path $RepoRoot "dist\nuc-publish-dpchat"
+$SingleTagToUpload = ""
 
 if (-not [string]::IsNullOrWhiteSpace($FromBundleDir)) {
     if (-not (Test-Path (Join-Path $FromBundleDir "latest.json"))) {
@@ -53,26 +54,30 @@ if (-not [string]::IsNullOrWhiteSpace($FromBundleDir)) {
     }
     $Version = $Version.TrimStart("v", "V")
     $Tag = "v$Version"
+    $SingleTagToUpload = $Tag
 
-    $ZipPath = Join-Path $RepoRoot "dist\dpzalo-windows-x64.zip"
-    $UpdateZipPath = Join-Path $RepoRoot "dist\dpzalo-update-windows-x64.zip"
-    $SetupPath = Join-Path $RepoRoot "dist\DPZalo-Setup-x64.exe"
+    $ZipPath = Join-Path $RepoRoot "dist\dpchat-windows-x64.zip"
+    $UpdateZipPath = Join-Path $RepoRoot "dist\dpchat-update-windows-x64.zip"
+    $SetupPath = Join-Path $RepoRoot "dist\DPChat-Setup-x64.exe"
     if (-not (Test-Path $ZipPath)) {
         throw "Không tìm thấy $ZipPath. Hãy build bản Windows release hoặc dùng -FromBundleDir."
     }
 
     $VerDir = Join-Path $StageRoot $Tag
     New-Item -ItemType Directory -Force -Path $VerDir | Out-Null
-    Copy-Item $ZipPath (Join-Path $VerDir "dpzalo-windows-x64.zip") -Force
+    Copy-Item $ZipPath (Join-Path $VerDir "dpchat-windows-x64.zip") -Force
     if (Test-Path $UpdateZipPath) {
-        Copy-Item $UpdateZipPath (Join-Path $VerDir "dpzalo-update-windows-x64.zip") -Force
+        Copy-Item $UpdateZipPath (Join-Path $VerDir "dpchat-update-windows-x64.zip") -Force
     }
     if (Test-Path $SetupPath) {
-        Copy-Item $SetupPath (Join-Path $VerDir "DPZalo-Setup-x64.exe") -Force
+        Copy-Item $SetupPath (Join-Path $VerDir "DPChat-Setup-x64.exe") -Force
     }
 
     if ([string]::IsNullOrWhiteSpace($env:UPDATER_SIGNING_KEY)) {
-        $keyFile = Join-Path $env:USERPROFILE ".dpzalo-updater.key"
+        $keyFile = Join-Path $env:USERPROFILE ".dpchat-updater.key"
+        if (-not (Test-Path $keyFile)) {
+            $keyFile = Join-Path $env:USERPROFILE ".dpzalo-updater.key"
+        }
         if (Test-Path $keyFile) {
             $env:UPDATER_SIGNING_KEY = (Get-Content -Raw $keyFile).Trim()
         }
@@ -101,14 +106,14 @@ if (-not [string]::IsNullOrWhiteSpace($FromBundleDir)) {
     }
     py -3 @pyArgs
     if ($LASTEXITCODE -ne 0) {
-        throw "Tạo manifest latest.json thất bại (kiểm tra UPDATER_SIGNING_KEY / ~/.dpzalo-updater.key)."
+        throw "Tạo manifest latest.json thất bại (kiểm tra UPDATER_SIGNING_KEY / ~/.dpchat-updater.key)."
     }
     if (Test-Path $existingRel) { Remove-Item $existingRel -Force }
     Write-Host "  [OK] Gói phát hành sẵn sàng tại: $StageRoot" -ForegroundColor Green
 }
 
 if ($SkipUpload) {
-    Write-Host "[dpzalo] Bỏ qua bước tải lên NUC (-SkipUpload)." -ForegroundColor DarkGray
+    Write-Host "[dpchat] Bỏ qua bước tải lên NUC (-SkipUpload)." -ForegroundColor DarkGray
     exit 0
 }
 
@@ -120,13 +125,17 @@ if ($LASTEXITCODE -ne 0) { throw "Không kết nối SSH tới NUC $Target!" }
 # để client không bao giờ tải phải latest.json trỏ tới file .zip chưa upload xong.
 Push-Location $StageRoot
 try {
-    $verDirs = Get-ChildItem -Directory -Filter 'v*' | Select-Object -ExpandProperty Name
+    $verDirs = if (-not [string]::IsNullOrWhiteSpace($SingleTagToUpload) -and (Test-Path $SingleTagToUpload)) {
+        @($SingleTagToUpload)
+    } else {
+        Get-ChildItem -Directory -Filter 'v*' | Select-Object -ExpandProperty Name
+    }
     if ($verDirs) {
         $tarVer = "tar.exe -cf - $($verDirs -join ' ') | ssh.exe -p $Port $Target `"tar -xf - -C '$RemoteDir'`""
         & cmd.exe /c $tarVer
         if ($LASTEXITCODE -ne 0) { throw "Đẩy thư mục phiên bản lên NUC thất bại!" }
     }
-    $indexTemplate = Join-Path $PSScriptRoot "dpzalo-index.html"
+    $indexTemplate = Join-Path $PSScriptRoot "dpchat-index.html"
     if (Test-Path $indexTemplate) {
         Copy-Item $indexTemplate (Join-Path $StageRoot "index.html") -Force
     }
@@ -159,6 +168,6 @@ if (-not $ok) {
 
 Write-Host ""
 Write-Host "========================================================" -ForegroundColor Green
-Write-Host "  PUBLISH DPZALO LEN NUC THANH CONG 100%!" -ForegroundColor Green
+Write-Host "  PUBLISH DPCHAT LEN NUC THANH CONG 100%!" -ForegroundColor Green
 Write-Host "  URL: $BaseUrl/latest.json" -ForegroundColor Green
 Write-Host "========================================================" -ForegroundColor Green

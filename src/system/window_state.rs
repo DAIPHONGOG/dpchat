@@ -78,7 +78,7 @@ pub fn position_is_sane(x: i32, y: i32, monitors: &[Rect]) -> bool {
     })
 }
 
-/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống DPZalo Studio).
+/// 4 câu phản hồi nhanh mặc định khi từ chối cuộc gọi (giống DPChat Studio).
 pub fn default_quick_replies() -> Vec<String> {
     vec![
         "Anh/em đang bận chút, lát gọi lại nhé!".into(),
@@ -88,7 +88,7 @@ pub fn default_quick_replies() -> Vec<String> {
     ]
 }
 
-/// Tuỳ chọn shell + Thiết lập DPZalo — file `shell-settings.json`.
+/// Tuỳ chọn shell + Thiết lập DPChat — file `shell-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ShellSettings {
@@ -106,13 +106,13 @@ pub struct ShellSettings {
     pub notifications: bool,
     /// Ẩn nội dung tin nhắn trên thông báo hệ thống (chỉ hiện "Bạn có tin nhắn mới").
     pub notify_hide_preview: bool,
-    /// Hiện thông báo desktop ngay cả khi cửa sổ DPZalo đang mở/focus.
+    /// Hiện thông báo desktop ngay cả khi cửa sổ DPChat đang mở/focus.
     pub notify_when_focused: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
     /// Chỉ khởi động ẩn khi còn phiên và khay hệ thống khả dụng.
     pub start_minimized: bool,
-    /// Tự khởi động DPZalo cùng phiên đăng nhập Linux (XDG autostart).
+    /// Tự khởi động DPChat cùng phiên đăng nhập Linux (XDG autostart).
     pub autostart: bool,
     /// Tự động kiểm tra bản cập nhật mới từ GitHub Releases ở nền.
     pub auto_check_updates: bool,
@@ -124,13 +124,13 @@ pub struct ShellSettings {
     pub noti_sound: String,
     /// Tên file ringtone trong sounds dir ("" = ringtone mặc định).
     pub ringtone: String,
-    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
+    /// DPChat Studio · Riêng tư: chặn gửi tín hiệu "Đang nhập…".
     pub hide_typing: bool,
-    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
+    /// DPChat Studio · Riêng tư: chặn gửi tín hiệu "Đã nhận".
     pub hide_delivered: bool,
-    /// DPZalo Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
+    /// DPChat Studio · Riêng tư: chặn gửi tín hiệu "Đã xem".
     pub hide_seen: bool,
-    /// DPZalo Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
+    /// DPChat Studio · Phản hồi nhanh khi từ chối cuộc gọi đến.
     pub quick_reply_enabled: bool,
     /// Tối đa 5 câu trả lời mẫu.
     pub quick_replies: Vec<String>,
@@ -167,6 +167,26 @@ pub struct ShellSettings {
     pub sidebar_droplet_y_ratio: f32,
     /// Ghi nhớ trạng thái đang thu gọn thanh danh sách desktop.
     pub sidebar_collapsed: bool,
+    /// Tự động đồng bộ bù tin nhắn hoàn toàn im lặng khi mở DPChat — áp dụng chung cho mọi nền tảng (Zalo, LINE, Telegram...).
+    pub auto_sync_on_startup: bool,
+    /// Mốc thời gian (epoch ms) lần đồng bộ ngầm thành công gần nhất theo từng nền tảng (`"zalo"`, `"line"`, `"telegram"`, ...).
+    pub last_auto_sync_ts_by_platform: std::collections::BTreeMap<String, i64>,
+    /// Bật/tắt thông báo desktop riêng cho nền tảng LINE (mặc định `true`, áp dụng cùng `notifications`).
+    pub line_notifications: bool,
+    /// Bật/tắt đồng bộ ngầm riêng cho nền tảng LINE khi mở app (mặc định `true`, áp dụng cùng `auto_sync_on_startup`).
+    pub line_auto_sync: bool,
+    /// Sẵn sàng cho nền tảng Telegram sắp ra mắt: bật/tắt thông báo desktop riêng cho Telegram.
+    pub telegram_notifications: bool,
+    /// Sẵn sàng cho nền tảng Telegram sắp ra mắt: bật/tắt đồng bộ ngầm riêng cho Telegram.
+    pub telegram_auto_sync: bool,
+    /// Bật/tắt tự động kéo tin nhắn thu hồi & ảnh gốc từ Trạm Intel NUC 24/7 khi mở DPChat.
+    pub nuc_vault_enabled: bool,
+    /// Bật/tắt chế độ Zalo Auto-Handover (bàn giao ca gác Zalo sang NUC khi tắt PC, chỉ dùng qua mạng LAN).
+    pub nuc_vault_zalo_enabled: bool,
+    /// Địa chỉ LAN mặc định của Trạm Intel NUC 24/7 (vd `http://192.168.5.200:8765`).
+    pub nuc_vault_url: String,
+    /// Địa chỉ dự phòng từ xa (tuỳ chọn, vd `https://khanhhuyen.store/dpchat-vault`).
+    pub nuc_vault_fallback_url: String,
 }
 
 /// Trạng thái định dạng văn bản giàu `Aa` được lưu bền vững trong `shell-settings.json`.
@@ -233,6 +253,16 @@ impl Default for ShellSettings {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: false,
+            auto_sync_on_startup: true,
+            last_auto_sync_ts_by_platform: std::collections::BTreeMap::new(),
+            line_notifications: true,
+            line_auto_sync: true,
+            telegram_notifications: true,
+            telegram_auto_sync: true,
+            nuc_vault_enabled: true,
+            nuc_vault_zalo_enabled: true,
+            nuc_vault_url: "http://192.168.5.200:8765".into(),
+            nuc_vault_fallback_url: String::new(),
         }
     }
 }
@@ -272,7 +302,14 @@ impl ShellSettings {
                 | "allow_unencrypted_storage"
                 | "account_display_seen"
                 | "sidebar_collapsed"
-                | "sidebar_bubble_timer_bar" => {
+                | "sidebar_bubble_timer_bar"
+                | "auto_sync_on_startup"
+                | "line_notifications"
+                | "line_auto_sync"
+                | "telegram_notifications"
+                | "telegram_auto_sync"
+                | "nuc_vault_enabled"
+                | "nuc_vault_zalo_enabled" => {
                     let Some(b) = v.as_bool() else { continue };
                     match k.as_str() {
                         "send_on_enter" => out.send_on_enter = b,
@@ -292,6 +329,13 @@ impl ShellSettings {
                         "account_display_seen" => out.account_display_seen = b,
                         "sidebar_collapsed" => out.sidebar_collapsed = b,
                         "sidebar_bubble_timer_bar" => out.sidebar_bubble_timer_bar = b,
+                        "auto_sync_on_startup" => out.auto_sync_on_startup = b,
+                        "line_notifications" => out.line_notifications = b,
+                        "line_auto_sync" => out.line_auto_sync = b,
+                        "telegram_notifications" => out.telegram_notifications = b,
+                        "telegram_auto_sync" => out.telegram_auto_sync = b,
+                        "nuc_vault_enabled" => out.nuc_vault_enabled = b,
+                        "nuc_vault_zalo_enabled" => out.nuc_vault_zalo_enabled = b,
                         _ => out.quick_reply_enabled = b,
                     }
                 }
@@ -501,7 +545,7 @@ pub fn sanitize_file_name(raw: &str) -> String {
 /// Thư mục dữ liệu app — cùng chỗ `api.rs` đặt session của zalo-app
 /// (`default_data_dir`). Không chứa secret ở lớp này.
 pub fn shell_data_dir() -> PathBuf {
-    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("dpzalo"))
+    zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("dpchat"))
 }
 
 pub fn window_state_path(dir: &Path) -> PathBuf {
@@ -622,7 +666,7 @@ fn settings_mutex() -> &'static std::sync::Mutex<ShellSettings> {
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
             {
-                let exists = base.join("autostart").join("dpzalo.desktop").is_file();
+                let exists = base.join("autostart").join("dpchat.desktop").is_file();
                 if st.autostart != exists {
                     st.autostart = exists;
                 }
@@ -650,7 +694,7 @@ pub fn settings() -> ShellSettings {
         .unwrap_or_default()
 }
 
-/// Đồng bộ file XDG autostart (`~/.config/autostart/dpzalo.desktop`) trên Linux.
+/// Đồng bộ file XDG autostart (`~/.config/autostart/dpchat.desktop`) trên Linux.
 #[cfg(target_os = "linux")]
 pub fn sync_autostart(enabled: bool) {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -659,7 +703,7 @@ pub fn sync_autostart(enabled: bool) {
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
     let Some(cfg_dir) = base else { return };
     let dir = cfg_dir.join("autostart");
-    let path = dir.join("dpzalo.desktop");
+    let path = dir.join("dpchat.desktop");
     if !enabled {
         let _ = fs::remove_file(&path);
         return;
@@ -667,16 +711,16 @@ pub fn sync_autostart(enabled: bool) {
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.to_str().map(str::to_string))
-        .unwrap_or_else(|| "dpzalo".to_string());
+        .unwrap_or_else(|| "dpchat".to_string());
     let content = format!(
-        "[Desktop Entry]\nType=Application\nName=DPZalo\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
+        "[Desktop Entry]\nType=Application\nName=DPChat\nComment=Zalo Desktop Client\nExec=\"{exe}\"\nTerminal=false\nCategories=Network;InstantMessaging;\nX-GNOME-Autostart-enabled=true\n"
     );
     if fs::create_dir_all(&dir).is_ok() {
         let _ = fs::write(&path, content);
     }
 }
 
-/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\DPZalo` có đang tồn tại không.
+/// Kiểm tra khóa Registry user-scope `HKCU\...\Run\DPChat` có đang tồn tại không.
 #[cfg(target_os = "windows")]
 fn query_windows_autostart_enabled() -> Option<bool> {
     use std::os::windows::process::CommandExt as _;
@@ -684,7 +728,7 @@ fn query_windows_autostart_enabled() -> Option<bool> {
     const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
     let status = std::process::Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
-        .args(["query", RUN_KEY, "/v", "DPZalo"])
+        .args(["query", RUN_KEY, "/v", "DPChat"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -711,21 +755,30 @@ pub fn sync_autostart(enabled: bool) {
             return;
         };
         let quoted = format!("\"{}\"", exe.to_string_lossy());
-        cmd.args(["add", RUN_KEY, "/v", "DPZalo", "/t", "REG_SZ", "/d", &quoted, "/f"]);
+        cmd.args(["add", RUN_KEY, "/v", "DPChat", "/t", "REG_SZ", "/d", &quoted, "/f"]);
     } else {
-        cmd.args(["delete", RUN_KEY, "/v", "DPZalo", "/f"]);
+        cmd.args(["delete", RUN_KEY, "/v", "DPChat", "/f"]);
     }
     let _ = cmd.status();
+
+    // Dọn khoá tự khởi động cũ `DPZalo` (nếu còn sót) để tránh chạy trùng 2 bản.
+    let _ = std::process::Command::new("reg")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["delete", RUN_KEY, "/v", "DPZalo", "/f"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
-/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/local.dpzalo.DPZalo.plist`.
+/// Đồng bộ tự khởi động trên macOS qua `~/Library/LaunchAgents/local.dpchat.DPChat.plist`.
 #[cfg(target_os = "macos")]
 pub fn sync_autostart(enabled: bool) {
     let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) else {
         return;
     };
     let dir = home.join("Library").join("LaunchAgents");
-    let plist_path = dir.join("local.dpzalo.app.plist");
+    let plist_path = dir.join("local.dpchat.app.plist");
     if !enabled {
         let _ = fs::remove_file(&plist_path);
         return;
@@ -739,7 +792,7 @@ pub fn sync_autostart(enabled: bool) {
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n\
 <dict>\n\
-  <key>Label</key><string>local.dpzalo.app</string>\n\
+  <key>Label</key><string>local.dpchat.app</string>\n\
   <key>ProgramArguments</key>\n\
   <array><string>{exe_escaped}</string></array>\n\
   <key>RunAtLoad</key><true/>\n\
@@ -775,7 +828,7 @@ fn persist_settings_tx() -> &'static std::sync::mpsc::Sender<PersistSettingsJob>
     TX.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<PersistSettingsJob>();
         let _ = std::thread::Builder::new()
-            .name("dpzalo-settings-io".to_string())
+            .name("dpchat-settings-io".to_string())
             .spawn(move || {
                 while let Ok(mut job) = rx.recv() {
                     // Coalesce burst liên tiếp (vd bấm nút +/- liên tục) nhưng vẫn giữ mọi cờ sync
@@ -820,6 +873,33 @@ pub fn update_settings(patch: &serde_json::Value) -> ShellSettings {
         sync_autostart: patch.get("autostart").is_some(),
     });
     merged
+}
+
+/// Ghi nhận mốc thời gian (epoch ms) lần đồng bộ ngầm thành công gần nhất cho một nền tảng
+/// (`"zalo"`, `"line"`, `"messenger"`, ...) và lưu bền vững xuống `shell-settings.json`.
+pub fn record_platform_auto_sync_ts(platform_key: &str, ts_ms: i64) -> ShellSettings {
+    if platform_key.trim().is_empty() || ts_ms <= 0 {
+        return settings();
+    }
+    let updated = match settings_mutex().lock() {
+        Ok(mut guard) => {
+            let entry = guard
+                .last_auto_sync_ts_by_platform
+                .entry(platform_key.to_string())
+                .or_insert(0);
+            if ts_ms > *entry {
+                *entry = ts_ms;
+            }
+            guard.clone()
+        }
+        Err(_) => settings(),
+    };
+    let _ = persist_settings_tx().send(PersistSettingsJob {
+        settings: updated.clone(),
+        sync_ringtone: false,
+        sync_autostart: false,
+    });
+    updated
 }
 
 /// Tự nhận diện thư mục Downloads mặc định theo hệ điều hành:
@@ -886,7 +966,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
-            "dpzalo-shell-ws-{tag}-{}-{}",
+            "dpchat-shell-ws-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1117,11 +1197,21 @@ mod tests {
             sidebar_bubble_timer_bar: false,
             sidebar_droplet_y_ratio: 0.46,
             sidebar_collapsed: true,
+            auto_sync_on_startup: true,
+            last_auto_sync_ts_by_platform: std::collections::BTreeMap::new(),
+            line_notifications: true,
+            line_auto_sync: true,
+            telegram_notifications: true,
+            telegram_auto_sync: true,
+            nuc_vault_enabled: true,
+            nuc_vault_zalo_enabled: true,
+            nuc_vault_url: "http://192.168.5.200:8765".into(),
+            nuc_vault_fallback_url: String::new(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 37);
+        assert_eq!(obj.len(), 47);
         assert_eq!(v["sidebar_bubble_timer_bar"], false);
         assert_eq!(v["primary_color"], "#eab308");
         assert_eq!(v["sidebar_reveal_mode"], "hover");

@@ -1,18 +1,18 @@
 name: Báo lỗi (Bug Report)
-description: Báo cáo lỗi chức năng, giao diện, đồng bộ, gọi điện hoặc gõ tiếng Việt trên DPZalo
+description: Báo cáo lỗi chức năng, giao diện, đồng bộ, gọi điện hoặc gõ tiếng Việt trên DPChat
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Cảm ơn bạn đã báo lỗi giúp DPZalo ổn định hơn!
+        Cảm ơn bạn đã báo lỗi giúp DPChat ổn định hơn!
         Vui lòng mô tả **1 lỗi cho mỗi issue** và che thông tin cá nhân/nhạy cảm trước khi đính kèm ảnh hoặc log.
 
   - type: input
     id: version
     attributes:
-      label: Phiên bản DPZalo
+      label: Phiên bản DPChat
       description: Xem trong Cài đặt → Hệ thống (hoặc commit hash nếu tự build)
       placeholder: "Ví dụ: v1.2.0"
     validations:

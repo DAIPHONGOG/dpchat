@@ -403,7 +403,7 @@ mod tests {
     fn test_path() -> std::path::PathBuf {
         std::env::temp_dir()
             .join(format!(
-                "dpzalo-pin-{}",
+                "dpchat-pin-{}",
                 vault::encode_hex(&vault::random_bytes::<12>().unwrap())
             ))
             .join("app-lock.json")

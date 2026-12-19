@@ -1,13 +1,13 @@
 [Desktop Entry]
 Type=Application
-Name=DPZalo
+Name=DPChat
 GenericName=Zalo Messaging Client
 Comment=Lightweight native Rust desktop client for Zalo
-Exec=dpzalo %U
-Icon=dpzalo
+Exec=dpchat %U
+Icon=dpchat
 Terminal=false
 Categories=Network;InstantMessaging;Chat;
-Keywords=zalo;dpzalo;chat;messaging;call;
+Keywords=zalo;dpchat;chat;messaging;call;
 StartupNotify=true
-StartupWMClass=dpzalo
+StartupWMClass=dpchat
 X-GNOME-UsesNotifications=true

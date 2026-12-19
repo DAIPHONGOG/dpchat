@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
-const TRAY_TITLE: &str = "DPZalo";
+const TRAY_TITLE: &str = "DPChat";
 const ORDERING: Ordering = Ordering::SeqCst;
 
 static BADGE_TOTAL: AtomicI64 = AtomicI64::new(0);
@@ -283,7 +283,7 @@ pub const WINDOW_ICON_SIZE: usize = 64;
 pub const TRAY_ARTWORK_RATIO: f32 = 0.92;
 
 pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
-    let img = image::load_from_memory(include_bytes!("../../assets/dpzalo.png"))
+    let img = image::load_from_memory(include_bytes!("../../assets/dpchat.png"))
         .ok()?
         .to_rgba8();
     let resized = image::imageops::resize(
@@ -300,7 +300,7 @@ pub fn base_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
 /// chuẩn hình thể nhất quán với Dock macOS (#88).
 pub fn tray_icon_rgba(size: usize) -> Option<(Vec<u8>, usize)> {
     let art = ((size as f32 * TRAY_ARTWORK_RATIO).round() as usize).clamp(8, size);
-    let img = image::load_from_memory(include_bytes!("../../assets/dpzalo.png"))
+    let img = image::load_from_memory(include_bytes!("../../assets/dpchat.png"))
         .ok()?
         .to_rgba8();
     let resized = image::imageops::resize(
@@ -361,14 +361,14 @@ mod platform {
         argb
     }
 
-    struct DPZaloTray {
+    struct DPChatTray {
         base_rgba: Vec<u8>,
         size: usize,
         unread: i64,
         event_tx: EventTx,
     }
 
-    impl DPZaloTray {
+    impl DPChatTray {
         fn emit(&self, payload: serde_json::Value) {
             if menu_event_is_echo(crate::system::unix_ms()) {
                 return;
@@ -379,9 +379,9 @@ mod platform {
         }
     }
 
-    impl ksni::Tray for DPZaloTray {
+    impl ksni::Tray for DPChatTray {
         fn id(&self) -> String {
-            "dpzalo".to_string()
+            "dpchat".to_string()
         }
 
         fn title(&self) -> String {
@@ -424,7 +424,7 @@ mod platform {
             let lang = Lang::from_code(&settings.lang);
             vec![
                 StandardItem {
-                    label: t(lang, "Mở DPZalo", "Open DPZalo").to_string(),
+                    label: t(lang, "Mở DPChat", "Open DPChat").to_string(),
                     activate: Box::new(|this: &mut Self| {
                         this.emit(json!({ "action": "show-main" }));
                     }),
@@ -464,7 +464,7 @@ mod platform {
         let Some((base_rgba, size)) = tray_icon_rgba(TRAY_ICON_SIZE) else {
             return;
         };
-        let tray = DPZaloTray {
+        let tray = DPChatTray {
             base_rgba,
             size,
             unread: unread_total(),
@@ -546,6 +546,10 @@ mod platform {
     /// Cỡ icon tray chuẩn của hệ thống theo DPI hiện hành (`SM_CXSMICON` — 16px
     /// logical nhân DPI scale). Cấp đúng cỡ này cho `Shell_NotifyIconW` thay vì
     /// DIB 32px cứng để icon tray không nhìn "to" so với các app khác (#79 follow-up).
+    ///
+    /// # Safety
+    ///
+    /// - Chỉ gọi trên Windows; `GetSystemMetrics` không yêu cầu điều kiện tiền đề con trỏ.
     unsafe fn tray_icon_px() -> usize {
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
         GetSystemMetrics(SM_CXSMICON).max(16) as usize
@@ -571,6 +575,12 @@ mod platform {
         }
     }
 
+    /// Tạo `HICON` 32bpp kèm badge số tin chưa đọc.
+    ///
+    /// # Safety
+    ///
+    /// - `base_rgba` phải có đúng `size * size * 4` byte (RGBA8).
+    /// - Người gọi chịu trách nhiệm giải phóng `HICON` khác null bằng `DestroyIcon`.
     unsafe fn create_hicon_32(base_rgba: &[u8], unread: i64, size: usize) -> HICON {
         let mut rgba = base_rgba.to_vec();
         let lbl = badge_label(unread);
@@ -608,7 +618,10 @@ mod platform {
         }
         ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
 
-        let mask_bytes = vec![0u8; (size * size) / 8];
+        // Win32 1bpp monochrome bitmap yêu cầu mỗi scanline căn chỉnh theo bội số 16-bit WORD (2 byte)
+        // để tránh đọc vượt biên trên các cỡ icon DPI 125%/150% (ví dụ 20x20, 24x24).
+        let mask_stride = size.div_ceil(16) * 2;
+        let mask_bytes = vec![0u8; mask_stride * size];
         let hbm_mask = CreateBitmap(
             size as i32,
             size as i32,
@@ -634,6 +647,11 @@ mod platform {
         hicon
     }
 
+    /// Hiển thị menu chuột phải cho tray icon tại vị trí con trỏ.
+    ///
+    /// # Safety
+    ///
+    /// - `hwnd` phải là handle cửa sổ hợp lệ thuộc luồng message-loop của tray hiện tại.
     unsafe fn show_context_menu(hwnd: HWND) {
         let settings = window_state::settings();
         let lang = Lang::from_code(&settings.lang);
@@ -641,7 +659,7 @@ mod platform {
         if hmenu.is_null() {
             return;
         }
-        let lbl_open = wide_nul(t(lang, "Mở DPZalo", "Open DPZalo"));
+        let lbl_open = wide_nul(t(lang, "Mở DPChat", "Open DPChat"));
         let lbl_settings = wide_nul(t(lang, "Cài đặt", "Settings"));
         let lbl_quit = wide_nul(t(lang, "Thoát", "Quit"));
 
@@ -706,14 +724,16 @@ mod platform {
 
     pub fn install(event_tx: EventTx) {
         let _ = EVENT_TX.set(event_tx);
+        // SAFETY: `tray_icon_px` chỉ đọc `GetSystemMetrics(SM_CXSMICON)` trên Windows.
         let size = unsafe { tray_icon_px() };
         let Some(base_rgba) = tray_icon_rgba(size).map(|(rgba, _)| rgba) else {
             return;
         };
         let _ = std::thread::Builder::new()
-            .name("dpzalo-win32-tray".into())
+            .name("dpchat-win32-tray".into())
+            // SAFETY: Luồng riêng sở hữu trọn vòng đời message window, tray icon và giải phóng `HICON`/cửa sổ trước khi thoát.
             .spawn(move || unsafe {
-                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("DPZaloTrayMessageWindow");
+                let hinst = GetModuleHandleW(ptr::null());                let class_name = wide_nul("DPChatTrayMessageWindow");
                 let wc = WNDCLASSW {
                     lpfnWndProc: Some(wnd_proc),
                     hInstance: hinst,
@@ -832,8 +852,8 @@ mod tests {
 
     #[test]
     fn window_title_with_badge() {
-        assert_eq!(window_title(0), "DPZalo");
-        assert_eq!(window_title(3), "(3) DPZalo");
+        assert_eq!(window_title(0), "DPChat");
+        assert_eq!(window_title(3), "(3) DPChat");
     }
 
     fn blank(size: usize) -> Vec<u8> {
@@ -965,7 +985,7 @@ mod tests {
     #[test]
     fn base_icon_sizes_and_badge_bake() {
         for size in [TRAY_ICON_SIZE, WINDOW_ICON_SIZE, 128] {
-            let (rgba, s) = base_icon_rgba(size).expect("decode dpzalo.png");
+            let (rgba, s) = base_icon_rgba(size).expect("decode dpchat.png");
             assert_eq!(s, size);
             assert_eq!(rgba.len(), size * size * 4);
             assert!(rgba.chunks_exact(4).any(|p| p[3] > 0));

@@ -1,4 +1,4 @@
-//! `zalo-core` — giao thức mạng, mã hoá gói tin, đăng nhập QR, WebSocket, sync-v2 và VoIP cho DPZalo.
+//! `zalo-core` — giao thức mạng, mã hoá gói tin, đăng nhập QR, WebSocket, sync-v2 và VoIP cho DPChat.
 
 pub mod api;
 pub mod call;

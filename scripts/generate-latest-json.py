@@ -79,8 +79,8 @@ def main() -> None:
     parser.add_argument("--version", required=True)
     parser.add_argument(
         "--base-url",
-        default="https://khanhhuyen.store/dpzalo",
-        help="Base HTTPS URL hosting updates (e.g. https://khanhhuyen.store/dpzalo)",
+        default="https://khanhhuyen.store/dpchat",
+        help="Base HTTPS URL hosting updates (e.g. https://khanhhuyen.store/dpchat)",
     )
     parser.add_argument("--assets-dir", required=True)
     parser.add_argument("--out-dir", default="", help="Optional output dir for latest.json/releases.json/SHA256SUMS.txt")
@@ -169,7 +169,7 @@ def main() -> None:
         0,
         {
             "tag_name": tag,
-            "name": f"DPZalo {tag}",
+            "name": f"DPChat {tag}",
             "body": args.notes.strip(),
             "published_at": pub_date,
             "html_url": release_url,

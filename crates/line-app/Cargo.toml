@@ -2,8 +2,13 @@
 name = "line-app"
 version = "0.2.0"
 edition = "2021"
-description = "DPZalo Pure Rust LINE personal platform engine (direct Thrift Compact + SQLite)"
+description = "DPChat Pure Rust LINE personal platform engine (direct Thrift Compact + SQLite)"
 license = "GPL-3.0-only"
+
+[features]
+default = ["vendored-openssl"]
+vendored-openssl = ["reqwest/default-tls", "rusqlite/bundled-sqlcipher-vendored-openssl"]
+pure-rust = ["reqwest/rustls-tls", "rusqlite/bundled"]
 
 [dependencies]
 aes = "0.8"
@@ -16,9 +21,9 @@ hkdf = "0.12"
 hmac = "0.12"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 qrcodegen = "1.8"
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["gzip"] }
 ring = "0.17"
-rusqlite = { version = "0.32", features = ["bundled-sqlcipher-vendored-openssl"] }
+rusqlite = { version = "0.32" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

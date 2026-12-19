@@ -326,19 +326,19 @@ pub fn speaker_layout(
 
 fn window_title_for(snap: &ActiveCallSnapshot, lang: Lang) -> String {
     match snap {
-        ActiveCallSnapshot::None => "DPZalo Call".to_string(),
+        ActiveCallSnapshot::None => "DPChat Call".to_string(),
         ActiveCallSnapshot::OneToOne(c) => {
             if c.name.trim().is_empty() {
-                "DPZalo Call".to_string()
+                "DPChat Call".to_string()
             } else {
-                format!("DPZalo Call — {}", c.name.trim())
+                format!("DPChat Call — {}", c.name.trim())
             }
         }
         ActiveCallSnapshot::Group(g) => {
             if g.name.trim().is_empty() {
-                format!("DPZalo Call — {}", t(lang, "Cuộc gọi nhóm", "Group call"))
+                format!("DPChat Call — {}", t(lang, "Cuộc gọi nhóm", "Group call"))
             } else {
-                format!("DPZalo Call — {}", g.name.trim())
+                format!("DPChat Call — {}", g.name.trim())
             }
         }
     }
@@ -471,7 +471,7 @@ pub fn sync_active_call_window(
         inactive_frame_interval: Some(Duration::from_micros(16_667)),
         window_min_size: Some(size(px(360.0), px(420.0))),
         window_background: WindowBackgroundAppearance::Opaque,
-        app_id: Some("dpzalo-active-call".to_string()),
+        app_id: Some("dpchat-active-call".to_string()),
         ..Default::default()
     };
 

@@ -24,7 +24,7 @@ use crate::chat::{
 use crate::core::AppCore;
 
 const MIN_BACKOFF_SECS: u64 = 2;
-const MAX_BACKOFF_SECS: u64 = 30;
+const MAX_BACKOFF_SECS: u64 = 15;
 /// Kiểm tra generation & watchdog liveness định kỳ để dừng/reconnect ngay kể cả khi WS im lặng.
 const GEN_POLL: Duration = Duration::from_millis(500);
 /// Chu kỳ gửi gói keepalive ứng dụng Zalo (`cmd=2, sub=1`, `{"eventId": ts_ms}`) để push router
@@ -106,6 +106,7 @@ async fn run(core: Arc<AppCore>, generation: u64) {
     let mut backoff = MIN_BACKOFF_SECS;
     let mut had_prior_disconnect = false;
     let mut consecutive_failures: u32 = 0;
+    let mut start_idx: usize = 0;
     loop {
         if core.current_live_generation() != generation {
             return;
@@ -118,16 +119,21 @@ async fn run(core: Arc<AppCore>, generation: u64) {
         if urls.is_empty() {
             return;
         }
+        let n_urls = urls.len();
+        start_idx %= n_urls;
 
         let mut connected_in_round = false;
-        for url in urls {
+        for step in 0..n_urls {
+            let idx = (start_idx + step) % n_urls;
+            let url = &urls[idx];
             if core.current_live_generation() != generation {
                 return;
             }
-            match WsConnection::connect(&url, &session.cookies, PC_USER_AGENT).await {
+            match WsConnection::connect(url, &session.cookies, PC_USER_AGENT).await {
                 Ok(mut conn) => {
                     connected_in_round = true;
-                    eprintln!("[live] WS đã kết nối");
+                    start_idx = idx;
+                    eprintln!("[live] WS đã kết nối (node {}/{})", idx + 1, n_urls);
                     // Làm ấm `short_uid` sớm để cuộc gọi 1-1 / nhóm đầu tiên không bao giờ bị our_short=0.
                     let core_uid = core.clone();
                     tokio::spawn(async move {
@@ -153,13 +159,15 @@ async fn run(core: Arc<AppCore>, generation: u64) {
                                 consecutive_failures = 0;
                             } else {
                                 consecutive_failures = consecutive_failures.saturating_add(1);
+                                start_idx = (idx + 1) % n_urls;
                             }
                         }
                     }
                     break;
                 }
                 Err(e) => {
-                    eprintln!("[live] WS kết nối lỗi: {e}");
+                    eprintln!("[live] WS kết nối lỗi (node {}/{}): {e}", idx + 1, n_urls);
+                    start_idx = (idx + 1) % n_urls;
                 }
             }
         }
@@ -349,11 +357,15 @@ async fn session_loop(
                     }
                     Ok(WsPoll::Closed) => {
                         eprintln!("[live] WS đóng kết nối -> sẽ tự kết nối lại");
-                        break Outcome::Closed { received };
+                        break Outcome::Closed {
+                            received: opened && received,
+                        };
                     }
                     Err(e) => {
                         eprintln!("[live] WS đọc lỗi: {e} -> sẽ tự kết nối lại");
-                        break Outcome::Closed { received };
+                        break Outcome::Closed {
+                            received: opened && received,
+                        };
                     }
                 }
             }
@@ -737,9 +749,9 @@ enum MsgBucket {
 
 /// Chuyển push WS thành sự kiện chat (tin mới, đã giao, đã xem, đang nhập).
 fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
-    // Debug push thô: DPZALO_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
+    // Debug push thô: DPCHAT_WS_DEBUG=1 → in shape event (cmd, keys, số lượng)
     // để soi vì sao push nhóm/khác không tới.
-    if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
+    if std::env::var_os("DPCHAT_WS_DEBUG").is_some_and(|v| v == "1") {
         let data = v.get("data");
         let mut keys: Vec<String> = data
             .and_then(|d| d.as_object())
@@ -938,7 +950,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 continue;
             }
             if act_type != "file_done" {
-                if std::env::var("DPZALO_WS_DEBUG").as_deref() == Ok("1") && !act_type.is_empty() {
+                if std::env::var("DPCHAT_WS_DEBUG").as_deref() == Ok("1") && !act_type.is_empty() {
                     eprintln!("[ws-control] unhandled act_type={act_type} content={content}");
                 }
                 continue;
@@ -1584,7 +1596,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     //   trả `idTo = me_uid` & `uidFrom = <partner>` khiến logic cũ bắt nhầm thread là chính mình!).
     let hdr_cmd = v.get("cmd").and_then(|x| x.as_u64()).unwrap_or(0) as u16;
     let hdr_sub = v.get("subCmd").and_then(|x| x.as_u64()).unwrap_or(0) as u8;
-    let ws_debug = std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1");
+    let ws_debug = std::env::var_os("DPCHAT_WS_DEBUG").is_some_and(|v| v == "1");
     let frame_is_seen = matches!((hdr_cmd, hdr_sub), (502, 2 | 3) | (522, 2 | 3) | (503, _));
     let frame_is_receipt = matches!(hdr_cmd, 502 | 503 | 522 | 523);
 

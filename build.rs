@@ -1,9 +1,9 @@
 fn main() {
-    println!("cargo:rerun-if-changed=packaging/windows/dpzalo.rc");
-    println!("cargo:rerun-if-changed=assets/dpzalo.ico");
+    println!("cargo:rerun-if-changed=packaging/windows/dpchat.rc");
+    println!("cargo:rerun-if-changed=assets/dpchat.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        embed_resource::compile("packaging/windows/dpzalo.rc", embed_resource::NONE)
+        embed_resource::compile("packaging/windows/dpchat.rc", embed_resource::NONE)
             .manifest_optional()
             .unwrap();
     }

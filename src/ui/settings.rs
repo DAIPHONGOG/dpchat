@@ -1,4 +1,4 @@
-//! Hộp thoại Thiết lập DPZalo trên GPUI (5 tab:
+//! Hộp thoại Thiết lập DPChat trên GPUI (5 tab:
 //! Chung · Riêng tư · Âm thanh · Phản hồi nhanh · Hệ thống) + modal Đồng bộ lịch sử.
 
 use std::cell::Cell;
@@ -27,51 +27,116 @@ use crate::ui::theme::{Palette, hex, hexa, palette, sync_gpui_component_theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsTab {
+    /// Nhóm 1 — Chung toàn ứng dụng
     General,
-    Privacy,
-    Sound,
-    QuickReply,
+    Notifications,
+    SyncStorage,
     System,
+    /// Nhóm 2 — Nền tảng chat độc lập
+    Zalo,
+    Line,
+    Telegram,
 }
 
 impl SettingsTab {
     fn from_index(idx: usize) -> Self {
         match idx {
-            1 => Self::Privacy,
-            2 => Self::Sound,
-            3 => Self::QuickReply,
-            4 => Self::System,
+            1 => Self::Notifications,
+            2 => Self::SyncStorage,
+            3 => Self::System,
+            4 => Self::Zalo,
+            5 => Self::Line,
+            6 => Self::Telegram,
             _ => Self::General,
         }
     }
 
-    fn all() -> [Self; 5] {
+    fn general_tabs() -> [Self; 4] {
         [
             Self::General,
-            Self::Privacy,
-            Self::Sound,
-            Self::QuickReply,
+            Self::Notifications,
+            Self::SyncStorage,
             Self::System,
         ]
+    }
+
+    fn platform_tabs() -> [Self; 3] {
+        [Self::Zalo, Self::Line, Self::Telegram]
     }
 
     fn id(self) -> &'static str {
         match self {
             Self::General => "set-tab-general",
-            Self::Privacy => "set-tab-privacy",
-            Self::Sound => "set-tab-sound",
-            Self::QuickReply => "set-tab-quickreply",
+            Self::Notifications => "set-tab-notifications",
+            Self::SyncStorage => "set-tab-sync-storage",
             Self::System => "set-tab-system",
+            Self::Zalo => "set-tab-zalo",
+            Self::Line => "set-tab-line",
+            Self::Telegram => "set-tab-telegram",
+        }
+    }
+
+    fn icon_kind(self) -> IconKind {
+        match self {
+            Self::General => IconKind::Sparkles,
+            Self::Notifications => IconKind::Bell,
+            Self::SyncStorage => IconKind::Sync,
+            Self::System => IconKind::Shield,
+            Self::Zalo => IconKind::Chat,
+            Self::Line => IconKind::Users,
+            Self::Telegram => IconKind::Send,
         }
     }
 
     fn label(self, lang: Lang) -> &'static str {
         match self {
-            Self::General => t(lang, "Chung", "General"),
-            Self::Privacy => t(lang, "Riêng tư", "Privacy"),
-            Self::Sound => t(lang, "Âm thanh", "Sound"),
-            Self::QuickReply => t(lang, "Phản hồi", "Quick Reply"),
-            Self::System => t(lang, "Hệ thống", "System"),
+            Self::General => t(lang, "Giao diện & hiển thị", "Appearance"),
+            Self::Notifications => t(lang, "Thông báo & âm thanh", "Notifications & sound"),
+            Self::SyncStorage => t(lang, "Đồng bộ & lưu trữ", "Sync & storage"),
+            Self::System => t(lang, "Bảo mật & hệ thống", "Security & system"),
+            Self::Zalo => "Zalo",
+            Self::Line => "LINE",
+            Self::Telegram => "Telegram",
+        }
+    }
+
+    fn subtitle(self, lang: Lang) -> &'static str {
+        match self {
+            Self::General => t(
+                lang,
+                "Ngôn ngữ, giao diện sáng/tối, phông chữ, màu chủ đạo và soạn thảo",
+                "Language, theme, fonts, primary color and composing",
+            ),
+            Self::Notifications => t(
+                lang,
+                "Thông báo desktop tổng, âm báo tin nhắn và nhạc chuông cuộc gọi",
+                "Global desktop alerts, message tones and call ringtones",
+            ),
+            Self::SyncStorage => t(
+                lang,
+                "Tự động đồng bộ ngầm đa nền tảng, thư mục tải xuống và dữ liệu Portable",
+                "Multi-platform silent startup sync, downloads and portable storage",
+            ),
+            Self::System => t(
+                lang,
+                "Khoá ứng dụng PIN 6 số, tự khởi động, khay hệ thống và cập nhật phiên bản",
+                "6-digit App Lock, autostart, system tray and app updates",
+            ),
+            Self::Zalo => t(
+                lang,
+                "Tài khoản Zalo, lá chắn riêng tư, phản hồi nhanh và nhập dữ liệu Zalo cũ",
+                "Zalo account, privacy shields, quick replies and legacy data import",
+            ),
+            Self::Line => t(
+                lang,
+                "Tài khoản LINE trực tiếp, mã hoá E2EE Letter Sealing, đồng bộ và bộ đệm LINE",
+                "Direct LINE account, E2EE Letter Sealing, sync and media cache",
+            ),
+            Self::Telegram => t(
+                lang,
+                "Nền tảng sắp ra mắt (thuần Rust MTProto) — cấu hình sẵn sàng trước khi kích hoạt",
+                "Upcoming platform (pure Rust MTProto) — pre-configured for future rollout",
+            ),
         }
     }
 }
@@ -684,6 +749,10 @@ pub struct SettingsModalView {
     primary_hex_open: bool,
     hex_closed_at: Option<std::time::Instant>,
     primary_hex_input: Entity<InputState>,
+    tg_nuc_2fa_input: Entity<InputState>,
+    slash_key_input: Entity<InputState>,
+    slash_title_input: Entity<InputState>,
+    slash_body_input: Entity<InputState>,
     picker_h: f32,
     picker_s: f32,
     picker_v: f32,
@@ -725,6 +794,19 @@ impl SettingsModalView {
             ))
         });
         let primary_hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("#0b7cff"));
+        let tg_nuc_2fa_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Nhập mật khẩu 2FA Telegram cho NUC…")
+                .masked(true)
+        });
+        let slash_key_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Phím tắt (vd: stk, chao)"));
+        let slash_title_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Tiêu đề ngắn…"));
+        let slash_body_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Nội dung mẫu (hỗ trợ {date}, {time}, {datetime}, {day})…")
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
@@ -811,6 +893,10 @@ impl SettingsModalView {
             primary_hex_open: false,
             hex_closed_at: None,
             primary_hex_input,
+            tg_nuc_2fa_input,
+            slash_key_input,
+            slash_title_input,
+            slash_body_input,
             picker_h: 212.0,
             picker_s: 0.96,
             picker_v: 1.0,
@@ -1006,11 +1092,11 @@ impl SettingsModalView {
     }
 
     fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
-        if tab != SettingsTab::Sound && self.playing_file.is_some() {
+        if tab != SettingsTab::Notifications && self.playing_file.is_some() {
             sound::stop_preview();
             self.playing_file = None;
         }
-        if tab != SettingsTab::QuickReply {
+        if tab != SettingsTab::Zalo {
             self.editing_qr_idx = None;
         }
         self.font_dropdown_open = false;
@@ -1020,8 +1106,12 @@ impl SettingsModalView {
         if tab == SettingsTab::System {
             updater_actions::load_releases_history(self.store.clone(), false, cx);
         }
-        if tab == SettingsTab::Privacy {
+        if tab == SettingsTab::Zalo {
             self.load_account_display_seen(false, cx);
+            crate::app::nuc_vault::refresh_status(self.store.clone(), cx);
+        }
+        if tab == SettingsTab::Line || tab == SettingsTab::Telegram {
+            crate::app::nuc_vault::refresh_status(self.store.clone(), cx);
         }
         cx.notify();
     }
@@ -2153,9 +2243,6 @@ impl SettingsModalView {
         let st_fn_md = self.store.clone();
         let st_fn_lg = self.store.clone();
         let st_enter = self.store.clone();
-        let st_noti = self.store.clone();
-        let st_preview = self.store.clone();
-        let st_focus = self.store.clone();
 
         let appearance_group = div()
             .w_full()
@@ -3100,7 +3187,7 @@ impl SettingsModalView {
                     )
             });
 
-        let messaging_group = div()
+        let composing_group = div()
             .w_full()
             .rounded(px(12.0))
             .bg(pal.surface)
@@ -3116,14 +3203,14 @@ impl SettingsModalView {
                 if cfg.send_on_enter {
                     t(
                         lang,
-                        "Enter gửi · Shift+Enter xuống dòng",
-                        "Enter sends · Shift+Enter new line",
+                        "Enter gửi · Shift+Enter xuống dòng (áp dụng chung cho các nền tảng)",
+                        "Enter sends · Shift+Enter new line (applies across platforms)",
                     )
                 } else {
                     t(
                         lang,
-                        "Ctrl+Enter gửi · Enter xuống dòng",
-                        "Ctrl+Enter sends · Enter new line",
+                        "Ctrl+Enter gửi · Enter xuống dòng (áp dụng chung cho các nền tảng)",
+                        "Ctrl+Enter sends · Enter new line (applies across platforms)",
                     )
                 },
                 cfg.send_on_enter,
@@ -3133,19 +3220,155 @@ impl SettingsModalView {
                 move |v, window, cx| {
                     apply_shell_patch(&st_enter, json!({ "send_on_enter": v }), Some(window), cx);
                 },
+            ));
+
+        let (cache_items, cache_bytes) = crate::app::media_cache::cache_memory_stats();
+        let cache_mb = cache_bytes as f64 / (1024.0 * 1024.0);
+        let mem_desc = match crate::app::media_cache::current_process_memory_mb() {
+            Some((ws_mb, priv_mb)) => format!(
+                "Working Set: {ws_mb:.0} MB · Private RAM: {priv_mb:.0} MB · Cache ảnh: {cache_items} mục ({cache_mb:.1} MB)"
+            ),
+            None => format!("Cache ảnh GPU: {cache_items} mục ({cache_mb:.1} MB)"),
+        };
+        let st_reclaim = self.store.clone();
+        let memory_group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent_border)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(icon(IconKind::Sliders, 14.5, pal.accent_fg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .child(t(lang, "Bộ nhớ đang dùng", "Memory usage")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(pal.muted)
+                                    .child(mem_desc),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("set-ram-reclaim-now")
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_ink)
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::reclaim_memory_now(st_reclaim.clone(), true, true, cx);
+                    })
+                    .child(t(lang, "Giải phóng RAM ngay", "Free RAM now")),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_title(
+                t(lang, "Giao diện & hiển thị", "Appearance & display"),
+                pal,
             ))
+            .child(appearance_group)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Soạn thảo tin nhắn", "Message composing"),
+                        pal,
+                    )),
+            )
+            .child(composing_group)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Bộ nhớ & Hiệu năng (RAM)", "Memory & Performance (RAM)"),
+                        pal,
+                    )),
+            )
+            .child(memory_group)
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Chung 2: Thông báo & âm thanh
+    // -----------------------------------------------------------------------
+
+    fn render_notifications_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let st_noti = self.store.clone();
+        let st_preview = self.store.clone();
+        let st_focus = self.store.clone();
+        let noti_group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
             .child(grouped_toggle_row(
                 "set-notifications",
                 IconKind::Bell,
-                t(lang, "Thông báo desktop", "Desktop notifications"),
+                t(lang, "Thông báo desktop (tổng)", "Desktop notifications (global)"),
                 t(
                     lang,
-                    "Hiển thị thông báo hệ thống khi có tin nhắn mới",
-                    "Show system notifications for incoming messages",
+                    "Công tắc tổng cho thông báo hệ thống của Zalo, LINE và Telegram",
+                    "Master switch for desktop alerts across Zalo, LINE and Telegram",
                 ),
                 cfg.notifications,
                 false,
-                true,
+                false,
                 pal,
                 move |v, window, cx| {
                     apply_shell_patch(&st_noti, json!({ "notifications": v }), Some(window), cx);
@@ -3183,8 +3406,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Vẫn bắn thông báo khi DPZalo đang hiện phía trước",
-                    "Send alerts even when DPZalo is in foreground",
+                    "Vẫn bắn thông báo khi DPChat đang hiện phía trước",
+                    "Send alerts even when DPChat is in foreground",
                 ),
                 cfg.notify_when_focused,
                 !cfg.notifications,
@@ -3203,48 +3426,386 @@ impl SettingsModalView {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.5))
+            .gap(px(10.0))
             .child(section_title(
-                t(lang, "Giao diện & hiển thị", "Appearance & display"),
+                t(lang, "Thông báo hệ thống", "System notifications"),
                 pal,
             ))
-            .child(appearance_group)
+            .child(noti_group)
             .child(
                 div()
-                    .mt(px(2.0))
+                    .mt(px(4.0))
                     .child(section_title(
-                        t(lang, "Soạn thảo & thông báo", "Messaging & notifications"),
+                        t(lang, "Âm thanh & nhạc chuông", "Sounds & ringtones"),
                         pal,
                     )),
             )
-            .child(messaging_group)
-            .child(
-                div()
-                    .mt(px(2.0))
-                    .child(section_title(
-                        t(lang, "Tải xuống & lưu trữ", "Downloads & storage"),
-                        pal,
-                    )),
+            .child(self.render_sound_tab(lang, cfg, pal, cx))
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Chung 3: Đồng bộ đa nền tảng & Lưu trữ
+    // -----------------------------------------------------------------------
+
+    fn render_sync_storage_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (zalo_logged, line_logged) = {
+            let s = self.store.read(cx);
+            (s.logged_in, s.line_logged_in)
+        };
+        let auto_sync_on = crate::app::startup_sync::is_enabled(cfg);
+        let summary_opt = crate::app::startup_sync::format_platform_sync_summary(
+            &cfg.last_auto_sync_ts_by_platform,
+            0,
+            0,
+        );
+        let last_sync_desc = if let Some(summary) = summary_opt {
+            if lang.is_en() {
+                format!("Runs silently on startup across platforms · {summary}")
+            } else {
+                format!("Chạy im lặng mỗi khi mở DPChat · {summary}")
+            }
+        } else {
+            t(
+                lang,
+                "Tự động kéo bù tin nhắn & thu hồi im lặng cho mọi nền tảng đang đăng nhập khi mở app.",
+                "Silently catch up missed messages & recalls for all logged-in platforms on startup.",
             )
-            .child({
-                let eff_dir = window_state::effective_download_dir();
-                let eff_str = eff_dir.to_string_lossy().to_string();
-                let is_custom = !cfg.download_dir.trim().is_empty();
-                let st_pick = self.store.clone();
-                let st_rst = self.store.clone();
-                let st_stor = self.store.clone();
-                let title_pick = t(
-                    lang,
-                    "Chọn thư mục tải xuống mặc định",
-                    "Choose default download folder",
+            .to_string()
+        };
+        let st_toggle = self.store.clone();
+        let st_sync_all = self.store.clone();
+
+        let platform_status_row = |id: &'static str,
+                                   name: &'static str,
+                                   dot_rgb: u32,
+                                   connected: bool,
+                                   upcoming: bool,
+                                   platform_enabled: bool,
+                                   last_ts: Option<String>,
+                                   target: SettingsTab,
+                                   with_divider: bool| {
+            let view_jump = cx.entity();
+            let status_txt = if upcoming {
+                t(lang, "Sắp ra mắt · Sẵn khung đồng bộ", "Upcoming · Ready").to_string()
+            } else if !connected {
+                t(lang, "Chưa đăng nhập", "Not signed in").to_string()
+            } else if !auto_sync_on || !platform_enabled {
+                t(lang, "Đang tắt tự đồng bộ", "Auto-sync paused").to_string()
+            } else if let Some(ts) = last_ts {
+                if lang.is_en() {
+                    format!("Synced {ts}")
+                } else {
+                    format!("Đồng bộ gần nhất: {ts}")
+                }
+            } else {
+                t(lang, "Sẵn sàng tự đồng bộ khi mở app", "Ready on next startup").to_string()
+            };
+            div()
+                .id(id)
+                .w_full()
+                .px(px(12.0))
+                .py(px(8.0))
+                .when(with_divider, |d| d.border_t_1().border_color(pal.line_soft))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .size(px(8.0))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(if connected {
+                                    hex(dot_rgb)
+                                } else {
+                                    pal.faint
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(1.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(pal.muted)
+                                        .truncate()
+                                        .child(status_txt),
+                                ),
+                        ),
                 )
-                .to_string();
+                .child(
+                    div()
+                        .id((id, 1usize))
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(7.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text2)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            view_jump.update(cx, |this, cx| {
+                                this.select_tab(target, cx);
+                            });
+                        })
+                        .child(t(lang, "Cấu hình →", "Configure →")),
+                )
+        };
+
+        let zalo_ts = crate::app::startup_sync::format_single_platform_ts(
+            &cfg.last_auto_sync_ts_by_platform,
+            crate::app::startup_sync::SyncPlatform::Zalo,
+        );
+        let line_ts = crate::app::startup_sync::format_single_platform_ts(
+            &cfg.last_auto_sync_ts_by_platform,
+            crate::app::startup_sync::SyncPlatform::Line,
+        );
+
+        let eff_dir = window_state::effective_download_dir();
+        let eff_str = eff_dir.to_string_lossy().to_string();
+        let is_custom = !cfg.download_dir.trim().is_empty();
+        let st_pick = self.store.clone();
+        let st_rst = self.store.clone();
+        let st_stor = self.store.clone();
+        let title_pick = t(
+            lang,
+            "Chọn thư mục tải xuống mặc định",
+            "Choose default download folder",
+        )
+        .to_string();
+
+        let data_dir = zalo_app::default_data_dir().ok();
+        let is_portable = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("portable.mode").is_file()))
+            .unwrap_or(false);
+        let data_path_str = data_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".to_string());
+        let badge_label = if is_portable {
+            t(
+                lang,
+                "Thư mục dữ liệu DPChat (Portable)",
+                "DPChat data folder (Portable)",
+            )
+        } else {
+            t(lang, "Thư mục dữ liệu DPChat", "DPChat data folder")
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(section_title(
+                t(
+                    lang,
+                    "Đồng bộ ngầm đa nền tảng khi mở ứng dụng",
+                    "Multi-platform silent startup sync",
+                ),
+                pal,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .rounded(px(12.0))
+                    .bg(pal.surface)
+                    .border_1()
+                    .border_color(pal.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(icon(IconKind::Sync, 16.0, pal.accent_fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .child(t(
+                                                lang,
+                                                "Tự động đồng bộ ngầm khi mở DPChat",
+                                                "Auto-sync silently on startup",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(last_sync_desc),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .id("set-sync-now-all")
+                                            .px(px(9.0))
+                                            .py(px(4.5))
+                                            .rounded(px(7.0))
+                                            .bg(pal.surface2)
+                                            .border_1()
+                                            .border_color(pal.border)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(pal.surface3))
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                crate::app::startup_sync::trigger_all_logged_in_platforms(
+                                                    st_sync_all.clone(),
+                                                    "manual_settings",
+                                                    cx,
+                                                );
+                                                st_sync_all.update(cx, |s, cx| {
+                                                    s.show_toast(
+                                                        "Đã kích hoạt đồng bộ ngầm cho các nền tảng đang đăng nhập",
+                                                        false,
+                                                        cx,
+                                                    );
+                                                });
+                                            })
+                                            .child(t(lang, "Đồng bộ ngay", "Sync now")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("set-toggle-auto-sync-startup")
+                                            .px(px(10.0))
+                                            .py(px(4.5))
+                                            .rounded(px(7.0))
+                                            .bg(if auto_sync_on {
+                                                pal.accent_soft
+                                            } else {
+                                                pal.surface3
+                                            })
+                                            .border_1()
+                                            .border_color(if auto_sync_on {
+                                                pal.accent_border
+                                            } else {
+                                                pal.border
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if auto_sync_on {
+                                                pal.accent_fg
+                                            } else {
+                                                pal.muted
+                                            })
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                cx.stop_propagation();
+                                                crate::app::startup_sync::set_enabled(
+                                                    &st_toggle,
+                                                    !auto_sync_on,
+                                                    cx,
+                                                );
+                                            })
+                                            .child(if auto_sync_on {
+                                                t(lang, "Đang bật", "Enabled")
+                                            } else {
+                                                t(lang, "Đang tắt", "Disabled")
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .child(platform_status_row(
+                        "set-sync-row-zalo",
+                        "Zalo",
+                        0x0068ff,
+                        zalo_logged,
+                        false,
+                        true,
+                        zalo_ts,
+                        SettingsTab::Zalo,
+                        true,
+                    ))
+                    .child(platform_status_row(
+                        "set-sync-row-line",
+                        "LINE",
+                        0x06c755,
+                        line_logged,
+                        false,
+                        cfg.line_auto_sync,
+                        line_ts,
+                        SettingsTab::Line,
+                        true,
+                    ))
+                    .child(platform_status_row(
+                        "set-sync-row-telegram",
+                        "Telegram",
+                        0x2aabee,
+                        false,
+                        true,
+                        cfg.telegram_auto_sync,
+                        None,
+                        SettingsTab::Telegram,
+                        true,
+                    )),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(lang, "Tải xuống & lưu trữ chung", "Downloads & shared storage"),
+                        pal,
+                    )),
+            )
+            .child(
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(7.5))
+                    .py(px(8.5))
                     .rounded(px(11.0))
-                    .bg(pal.surface2)
+                    .bg(pal.surface)
                     .border_1()
                     .border_color(pal.border)
                     .flex()
@@ -3336,7 +3897,7 @@ impl SettingsModalView {
                                         .px(px(8.0))
                                         .py(px(5.0))
                                         .rounded(px(7.0))
-                                        .bg(pal.surface)
+                                        .bg(pal.surface2)
                                         .border_1()
                                         .border_color(pal.border)
                                         .flex()
@@ -3388,31 +3949,15 @@ impl SettingsModalView {
                                     .child(icon(IconKind::PieChart, 12.5, pie_fg))
                                     .child(t(lang, "Dung lượng", "Storage"))
                             }),
-                    )
-            })
-            .child({
-                let st_legacy = self.store.clone();
-                let data_dir = zalo_app::default_data_dir().ok();
-                let is_portable = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("portable.mode").is_file()))
-                    .unwrap_or(false);
-                let data_path_str = data_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "—".to_string());
-                let badge_label = if is_portable {
-                    t(lang, "Thư mục dữ liệu DPZalo (Portable)", "DPZalo data folder (Portable)")
-                } else {
-                    t(lang, "Thư mục dữ liệu DPZalo", "DPZalo data folder")
-                };
-                let open_path = data_dir.clone();
+                    ),
+            )
+            .child(
                 div()
                     .w_full()
                     .px(px(12.0))
-                    .py(px(7.5))
+                    .py(px(8.5))
                     .rounded(px(11.0))
-                    .bg(pal.surface2)
+                    .bg(pal.surface)
                     .border_1()
                     .border_color(pal.border)
                     .flex()
@@ -3441,7 +3986,7 @@ impl SettingsModalView {
                                     .child(data_path_str),
                             ),
                     )
-                    .when_some(open_path, |el, dir_to_open| {
+                    .when_some(data_dir, |el, dir_to_open| {
                         el.child(
                             div()
                                 .id("set-open-data-dir")
@@ -3466,96 +4011,955 @@ impl SettingsModalView {
                                 .child(icon(IconKind::Folder, 12.5, pal.accent_fg))
                                 .child(t(lang, "Mở thư mục", "Open folder")),
                         )
-                    })
-                    .child(
-                        div()
-                            .id("set-import-legacy-zalo")
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(pal.accent)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(pal.accent_ink)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                crate::app::social_actions::open_legacy_import_modal(
-                                    st_legacy.clone(),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Thẻ Khoá ứng dụng PIN 6 số dùng chung toàn DPChat (nằm trong Bảo mật & hệ thống)
+    // -----------------------------------------------------------------------
+
+    fn render_app_lock_card(&self, lang: Lang, pal: Palette, cx: &mut Context<Self>) -> AnyElement {
+        use crate::app::app_lock::{IdleTimer, INTERVALS};
+
+        let lock = &self.store.read(cx).app_lock;
+        let timer = lock.timer;
+        let pin_store = self.store.clone();
+        let timer_store = self.store.clone();
+        let desc = if lock.enabled {
+            t(
+                lang,
+                "Nhấn Ctrl+L để khoá ngay toàn bộ DPChat (Zalo, LINE, Telegram)",
+                "Press Ctrl+L to lock all of DPChat immediately",
+            )
+        } else {
+            t(
+                lang,
+                "Nhấn Ctrl+L để tạo mã PIN 6 số bảo vệ toàn bộ ứng dụng",
+                "Press Ctrl+L to create a 6-digit PIN protecting the whole app",
+            )
+        };
+        let mut group = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
+                "app-pin",
+                IconKind::Lock,
+                t(lang, "Khoá ứng dụng", "App lock"),
+                desc,
+                lock.enabled,
+                lock.busy,
+                false,
+                pal,
+                move |_, _, cx| super::app_lock::configure(&pin_store, cx),
+            ));
+        if lock.enabled {
+            group = group.child(grouped_toggle_row(
+                "app-auto-lock",
+                IconKind::Clock,
+                t(lang, "Tự khoá", "Auto-lock"),
+                t(
+                    lang,
+                    "Khoá khi không thao tác trong DPChat",
+                    "Lock after inactivity in DPChat",
+                ),
+                timer.enabled,
+                lock.busy,
+                true,
+                pal,
+                move |enabled, _, cx| {
+                    super::app_lock::set_timer(&timer_store, IdleTimer { enabled, ..timer }, cx);
+                },
+            ));
+            if timer.enabled {
+                let options = INTERVALS
+                    .into_iter()
+                    .map(|minutes| {
+                        let store = self.store.clone();
+                        seg_btn(
+                            ("pin-idle", minutes as usize),
+                            None,
+                            minutes.to_string(),
+                            timer.minutes == minutes,
+                            pal,
+                            move |_, cx| {
+                                super::app_lock::set_timer(
+                                    &store,
+                                    IdleTimer { minutes, ..timer },
                                     cx,
                                 );
-                            })
-                            .child(icon(IconKind::Download, 12.5, pal.accent_ink))
-                            .child(t(lang, "Lấy dữ liệu Zalo cũ", "Import legacy Zalo")),
-                    )
+                            },
+                        )
+                    })
+                    .collect();
+                group = group.child(grouped_seg_row(
+                    IconKind::Clock,
+                    t(lang, "Tự khoá sau (phút)", "Auto-lock after (minutes)"),
+                    true,
+                    pal,
+                    options,
+                ));
+            }
+        }
+        group.into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Nền tảng 1: ZALO (tách biệt hoàn toàn khỏi LINE & Telegram)
+    // -----------------------------------------------------------------------
+
+    fn render_zalo_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        hidden_pin_count: usize,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (logged_in, me_name, my_uid, saved_cnt, nuc_st) = {
+            let s = self.store.read(cx);
+            (
+                s.logged_in,
+                s.me.name.clone(),
+                s.my_uid.clone(),
+                s.saved_accounts.len(),
+                s.nuc_vault.clone(),
+            )
+        };
+        let st_switch = self.store.clone();
+        let st_qr = self.store.clone();
+        let st_legacy = self.store.clone();
+        let st_stor = self.store.clone();
+        let st_sync = self.store.clone();
+
+        let account_card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(if logged_in {
+                hexa(0x0068ff, if pal.is_dark { 0.35 } else { 0.28 })
+            } else {
+                pal.border
             })
-            .child({
-                let auto_sync_on = crate::api::auto_sync_on_startup_enabled();
-                let last_ts = crate::api::last_auto_sync_ts();
-                let last_sync_desc = if last_ts > 0 {
-                    let secs = last_ts / 1000;
-                    let formatted = time::OffsetDateTime::from_unix_timestamp(secs)
-                        .ok()
-                        .and_then(|dt| {
-                            let off = time::UtcOffset::current_local_offset()
-                                .unwrap_or(time::UtcOffset::UTC);
-                            let local = dt.to_offset(off);
-                            Some(format!(
-                                "{:02}:{:02} {:02}/{:02}/{}",
-                                local.hour(),
-                                local.minute(),
-                                local.day(),
-                                local.month() as u8,
-                                local.year()
-                            ))
-                        })
-                        .unwrap_or_default();
-                    if lang.is_en() {
-                        format!("Silent background sync on startup · Last synced: {formatted}")
-                    } else {
-                        format!("Chạy im lặng mỗi khi mở lại app (không hỏi lại) · Gần nhất: {formatted}")
-                    }
-                } else {
-                    t(
-                        lang,
-                        "Tự động kéo bù tin nhắn im lặng mỗi khi tắt bật lại phần mềm, không hỏi lại sau lần đầu.",
-                        "Automatically catch up missed messages silently on startup without prompting again.",
-                    )
-                    .to_string()
-                };
-                let st_toggle = self.store.clone();
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
                 div()
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(11.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(36.0))
+                            .rounded(px(10.0))
+                            .bg(hex(0x0068ff))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(hex(0xffffff))
+                            .child("Z"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(if logged_in {
+                                        if me_name.trim().is_empty() {
+                                            format!("Zalo · UID {my_uid}")
+                                        } else {
+                                            me_name
+                                        }
+                                    } else {
+                                        t(lang, "Zalo chưa đăng nhập", "Zalo not signed in")
+                                            .to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(if logged_in {
+                                        format!("UID: {my_uid} · {saved_cnt} tài khoản đã lưu")
+                                    } else {
+                                        t(
+                                            lang,
+                                            "Quét mã QR để kết nối tài khoản Zalo cá nhân",
+                                            "Scan QR code to connect your Zalo account",
+                                        )
+                                        .to_string()
+                                    }),
+                            ),
+                    ),
+            )
+            .child(if logged_in {
+                div()
+                    .id("set-zalo-accounts-btn")
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(8.0))
+                    .bg(hexa(0x0068ff, if pal.is_dark { 0.18 } else { 0.10 }))
+                    .border_1()
+                    .border_color(hexa(0x0068ff, 0.32))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0x0068ff))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hexa(0x0068ff, if pal.is_dark { 0.26 } else { 0.16 })))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_switch.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            s.account_switcher_open = true;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, "Đa tài khoản", "Accounts"))
+                    .into_any_element()
+            } else {
+                div()
+                    .id("set-zalo-login-btn")
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(8.0))
+                    .bg(hex(0x0068ff))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_qr.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            cx.notify();
+                        });
+                        crate::app::line_actions::switch_platform(
+                            st_qr.clone(),
+                            crate::app::store::PlatformKind::Zalo,
+                            cx,
+                        );
+                    })
+                    .child(t(lang, "Đăng nhập Zalo", "Sign in Zalo"))
+                    .into_any_element()
+            });
+
+        let zalo_data_card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("set-zalo-import-legacy")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.accent)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.accent_ink)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::social_actions::open_legacy_import_modal(
+                            st_legacy.clone(),
+                            cx,
+                        );
+                    })
+                    .child(icon(IconKind::Download, 13.0, pal.accent_ink))
+                    .child(t(lang, "Lấy dữ liệu Zalo cũ", "Import legacy Zalo")),
+            )
+            .child(
+                div()
+                    .id("set-zalo-sync-phone")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
                     .bg(pal.surface2)
                     .border_1()
                     .border_color(pal.border)
                     .flex()
                     .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_sync.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            s.sync_open = true;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Sync, 13.0, pal.accent_fg))
+                    .child(t(lang, "Đồng bộ từ điện thoại", "Sync from phone")),
+            )
+            .child(
+                div()
+                    .id("set-zalo-storage-btn")
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_stor.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            s.storage_modal_open = true;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::PieChart, 13.0, pal.accent_fg))
+                    .child(t(lang, "Dung lượng Zalo", "Zalo storage")),
+            );
+
+        let zalo_nuc_card = {
+            let st_zalo_pull = self.store.clone();
+            let st_zalo_stop = self.store.clone();
+            let st_zalo_ref = self.store.clone();
+            let st_zalo_tog = self.store.clone();
+            let has_token = crate::app::nuc_vault::load_vault_token().is_some();
+
+            let mode_label = if !nuc_st.online {
+                t(lang, "Chưa kết nối NUC", "NUC offline")
+            } else {
+                match nuc_st.zalo_mode.as_str() {
+                    "guarding" => t(lang, "Đang trực gác 24/7", "Guarding 24/7"),
+                    "standby" => t(lang, "Đang chờ PC (Standby)", "Standby (PC active)"),
+                    "expired" => t(lang, "Phiên NUC hết hạn", "NUC session expired"),
+                    _ => t(lang, "Chưa kích hoạt", "Inactive"),
+                }
+            };
+
+            let status_desc = if !has_token {
+                t(
+                    lang,
+                    "Chưa tìm thấy tệp nuc-vault.token trong thư mục dữ liệu DPChat.",
+                    "Missing nuc-vault.token in DPChat data folder.",
+                )
+                .to_string()
+            } else if !nuc_st.online {
+                if nuc_st.last_error.is_empty() {
+                    format!("Đang kết nối tới {}…", cfg.nuc_vault_url)
+                } else {
+                    format!("{} ({})", cfg.nuc_vault_url, nuc_st.last_error)
+                }
+            } else if !nuc_st.zalo_last_error.is_empty() {
+                nuc_st.zalo_last_error.clone()
+            } else if nuc_st.zalo_has_session {
+                format!(
+                    "Trạng thái: {} · {} tin thu hồi Zalo đã lưu ({} tin tạm · chỉ chạy LAN {})",
+                    mode_label,
+                    nuc_st.zalo_recalled_count,
+                    nuc_st.zalo_cached_count,
+                    cfg.nuc_vault_url
+                )
+            } else {
+                format!(
+                    "Trạng thái: {} · Tự đồng bộ phiên mã hoá qua LAN ({}) trong 15s, bàn giao khi tắt DPChat (chỉ-đọc, không đá PC).",
+                    mode_label, cfg.nuc_vault_url
+                )
+            };
+
+            let mut actions_row = div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("set-nuc-zalo-pull")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(hex(0x0068ff))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xffffff))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::pull_zalo_recalled_now(
+                                st_zalo_pull.clone(),
+                                cx,
+                            );
+                        })
+                        .child(icon(IconKind::Download, 12.5, hex(0xffffff)))
+                        .child(if nuc_st.zalo_pulling {
+                            t(lang, "Đang kéo từ NUC…", "Pulling…")
+                        } else {
+                            t(lang, "Kéo tin thu hồi Zalo ngay", "Pull Zalo recalls")
+                        }),
+                );
+
+            if nuc_st.zalo_has_session {
+                actions_row = actions_row.child(
+                    div()
+                        .id("set-nuc-zalo-stop")
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.5))
+                        .text_color(pal.danger)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::stop_nuc_zalo(st_zalo_stop.clone(), cx);
+                        })
+                        .child(t(lang, "Dừng trực Zalo trên NUC", "Stop NUC Zalo guard")),
+                );
+            }
+
+            actions_row = actions_row.child(
+                div()
+                    .id("set-nuc-zalo-refresh")
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .text_size(px(11.5))
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::nuc_vault::refresh_status(st_zalo_ref.clone(), cx);
+                    })
+                    .child(if nuc_st.checking {
+                        t(lang, "Đang kiểm tra…", "Checking…")
+                    } else {
+                        t(lang, "Làm mới", "Refresh")
+                    }),
+            );
+
+            div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(if nuc_st.online && nuc_st.zalo_has_session {
+                    hexa(0x0068ff, if pal.is_dark { 0.35 } else { 0.28 })
+                } else {
+                    pal.border
+                })
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "set-nuc-zalo-enabled",
+                    IconKind::Cloud,
+                    t(
+                        lang,
+                        "Trạm lưu tin 24/7 trên Intel NUC (Zalo Auto-Handover)",
+                        "Intel NUC 24/7 Vault (Zalo Auto-Handover)",
+                    ),
+                    status_desc,
+                    cfg.nuc_vault_zalo_enabled,
+                    false,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_zalo_tog,
+                            json!({ "nuc_vault_zalo_enabled": v }),
+                            Some(window),
+                            cx,
+                        );
+                        if !v {
+                            crate::app::nuc_vault::stop_nuc_zalo(st_zalo_tog.clone(), cx);
+                        }
+                    },
+                ))
+                .child(actions_row)
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title(
+                t(lang, "Tài khoản & dữ liệu Zalo", "Zalo account & data"),
+                pal,
+            ))
+            .child(account_card)
+            .child(zalo_data_card)
+            .child(zalo_nuc_card)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(self.render_privacy_tab(lang, cfg, hidden_pin_count, pal, cx)),
+            )
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .child(section_title(
+                        t(
+                            lang,
+                            "Phản hồi nhanh & cảm xúc Zalo",
+                            "Zalo quick replies & reactions",
+                        ),
+                        pal,
+                    )),
+            )
+            .child(self.render_quick_reply_tab(lang, cfg, pal, cx))
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Nền tảng 2: LINE (độc lập hoàn toàn — kết nối trực tiếp Pure Rust)
+    // -----------------------------------------------------------------------
+
+    fn render_line_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (
+            line_logged,
+            line_prof,
+            has_e2ee,
+            acc_cnt,
+            conv_cnt,
+            recalled_cnt,
+            trash_cnt,
+            nuc_st,
+        ) = {
+            let s = self.store.read(cx);
+            (
+                s.line_logged_in,
+                s.line_profile.clone(),
+                s.line_has_e2ee_keys,
+                s.line_accounts.len(),
+                s.line_conversations.len(),
+                s.line_recalled_count,
+                s.line_trash_count,
+                s.nuc_vault.clone(),
+            )
+        };
+        let line_ts = crate::app::startup_sync::format_single_platform_ts(
+            &cfg.last_auto_sync_ts_by_platform,
+            crate::app::startup_sync::SyncPlatform::Line,
+        );
+        let line_dir = zalo_app::default_data_dir()
+            .ok()
+            .map(|d| d.join("platforms").join("line"));
+        let line_dir_str = line_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".to_string());
+
+        let st_acc = self.store.clone();
+        let st_login = self.store.clone();
+        let st_logout = self.store.clone();
+        let st_noti = self.store.clone();
+        let st_sync_tog = self.store.clone();
+        let st_sync_now = self.store.clone();
+        let st_clear_cache = self.store.clone();
+        let st_album = self.store.clone();
+        let st_trash = self.store.clone();
+
+        let line_name = line_prof
+            .as_ref()
+            .map(|p| p.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "Tài khoản LINE".to_string());
+        let line_mid = line_prof
+            .as_ref()
+            .map(|p| p.mid.clone())
+            .unwrap_or_default();
+
+        let account_card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(if line_logged {
+                hexa(0x06c755, if pal.is_dark { 0.38 } else { 0.32 })
+            } else {
+                pal.border
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
                     .gap(px(10.0))
-                    .child(icon(IconKind::Sync, 16.0, pal.accent_fg))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .size(px(36.0))
+                            .rounded(px(10.0))
+                            .bg(hex(0x06c755))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(hex(0xffffff))
+                            .child("LINE"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(if line_logged {
+                                        line_name
+                                    } else {
+                                        t(lang, "LINE chưa đăng nhập", "LINE not signed in")
+                                            .to_string()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(pal.muted)
+                                    .truncate()
+                                    .child(if line_logged {
+                                        format!(
+                                            "Kết nối trực tiếp · {conv_cnt} hội thoại · {acc_cnt} tài khoản · MID {line_mid}"
+                                        )
+                                    } else {
+                                        t(
+                                            lang,
+                                            "Kết nối trực tiếp tới máy chủ LINE (Pure Rust, không cần máy chủ trung gian)",
+                                            "Direct connection to LINE servers (Pure Rust, no bridge required)",
+                                        )
+                                        .to_string()
+                                    }),
+                            ),
+                    ),
+            )
+            .child(if line_logged {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("set-line-accounts-btn")
+                            .px(px(10.0))
+                            .py(px(5.5))
+                            .rounded(px(8.0))
+                            .bg(hexa(0x06c755, if pal.is_dark { 0.18 } else { 0.10 }))
+                            .border_1()
+                            .border_color(hexa(0x06c755, 0.34))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0x06c755))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hexa(0x06c755, if pal.is_dark { 0.26 } else { 0.18 })))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_acc.update(cx, |s, cx| {
+                                    s.settings_open = false;
+                                    s.active_platform = crate::app::store::PlatformKind::Line;
+                                    s.line_account_modal_open = true;
+                                    cx.notify();
+                                });
+                            })
+                            .child(t(lang, "Đa tài khoản", "Accounts")),
+                    )
+                    .child(
+                        div()
+                            .id("set-line-logout-btn")
+                            .px(px(9.0))
+                            .py(px(5.5))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(pal.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_logout.update(cx, |s, cx| {
+                                    s.settings_open = false;
+                                    cx.notify();
+                                });
+                                crate::app::line_actions::line_logout(st_logout.clone(), cx);
+                            })
+                            .child(icon(IconKind::Logout, 12.5, pal.danger))
+                            .child(t(lang, "Đăng xuất", "Sign out")),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .id("set-line-login-btn")
+                    .px(px(10.0))
+                    .py(px(5.5))
+                    .rounded(px(8.0))
+                    .bg(hex(0x06c755))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_login.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            cx.notify();
+                        });
+                        crate::app::line_actions::switch_platform(
+                            st_login.clone(),
+                            crate::app::store::PlatformKind::Line,
+                            cx,
+                        );
+                    })
+                    .child(t(lang, "Đăng nhập LINE", "Sign in LINE"))
+                    .into_any_element()
+            });
+
+        let e2ee_card = div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(9.5))
+            .rounded(px(11.0))
+            .bg(if has_e2ee {
+                hexa(0x06c755, if pal.is_dark { 0.10 } else { 0.08 })
+            } else {
+                pal.surface
+            })
+            .border_1()
+            .border_color(if has_e2ee {
+                hexa(0x06c755, 0.30)
+            } else {
+                pal.border
+            })
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(icon(
+                IconKind::Lock,
+                16.0,
+                if has_e2ee { hex(0x06c755) } else { pal.muted },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text)
+                            .child(if has_e2ee {
+                                t(
+                                    lang,
+                                    "Letter Sealing (E2EE v2) — Đã đồng bộ khoá giải mã",
+                                    "Letter Sealing (E2EE v2) — Encryption keys synced",
+                                )
+                            } else {
+                                t(
+                                    lang,
+                                    "Letter Sealing (E2EE v2) — Chưa có khoá E2EE",
+                                    "Letter Sealing (E2EE v2) — No E2EE keys yet",
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(pal.muted)
+                            .whitespace_normal()
+                            .child(t(
+                                lang,
+                                "Tự động mã hoá & giải mã đầu cuối cho tin nhắn chữ, ảnh, video và tệp đính kèm LINE.",
+                                "Automatically encrypts & decrypts LINE messages, photos, videos and files end-to-end.",
+                            )),
+                    ),
+            );
+
+        let line_prefs = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
+                "set-line-notifications",
+                IconKind::Bell,
+                t(lang, "Thông báo tin nhắn & cuộc gọi LINE", "LINE notifications"),
+                if cfg.notifications {
+                    t(
+                        lang,
+                        "Hiển thị thông báo desktop riêng cho tin nhắn và cuộc gọi đến từ LINE",
+                        "Show desktop alerts for incoming LINE messages and calls",
+                    )
+                } else {
+                    t(
+                        lang,
+                        "Đang bị chặn bởi công tắc Thông báo desktop (tổng)",
+                        "Muted because global Desktop notifications are turned off",
+                    )
+                },
+                cfg.line_notifications,
+                !cfg.notifications,
+                false,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_noti,
+                        json!({ "line_notifications": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ))
+            .child(grouped_toggle_row(
+                "set-line-auto-sync",
+                IconKind::Sync,
+                t(
+                    lang,
+                    "Tự động đồng bộ ngầm LINE khi mở DPChat",
+                    "Auto-sync LINE silently on startup",
+                ),
+                if let Some(ts) = line_ts {
+                    if lang.is_en() {
+                        format!("Catches up top 8 rooms & recalls silently · Last synced: {ts}")
+                    } else {
+                        format!("Kéo bù ngầm 8 phòng gần nhất & đối chiếu thu hồi · Gần nhất: {ts}")
+                    }
+                } else {
+                    t(
+                        lang,
+                        "Kéo bù ngầm danh sách phòng & đối chiếu tin thu hồi khi tắt bật lại app",
+                        "Silently catch up rooms & recalled messages when reopening DPChat",
+                    )
+                    .to_string()
+                },
+                cfg.line_auto_sync,
+                !cfg.auto_sync_on_startup,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(&st_sync_tog, json!({ "line_auto_sync": v }), Some(window), cx);
+                },
+            ));
+
+        let line_tools = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(0.0))
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(pal.text)
                                     .child(t(
                                         lang,
-                                        "Tự động đồng bộ khi mở DPZalo",
-                                        "Auto-sync silently on startup",
+                                        "Thư mục dữ liệu riêng của LINE",
+                                        "Dedicated LINE data directory",
                                     )),
                             )
                             .child(
@@ -3563,46 +4967,1178 @@ impl SettingsModalView {
                                     .text_size(px(11.0))
                                     .text_color(pal.muted)
                                     .truncate()
-                                    .child(last_sync_desc),
+                                    .child(line_dir_str),
+                            ),
+                    )
+                    .when_some(line_dir, |el, dir_open| {
+                        el.child(
+                            div()
+                                .id("set-line-open-dir")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .text_size(px(11.5))
+                                .text_color(pal.text)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = open::that(&dir_open);
+                                })
+                                .child(icon(IconKind::Folder, 12.5, hex(0x06c755)))
+                                .child(t(lang, "Mở thư mục", "Open folder")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("set-line-sync-now")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(hex(0x06c755))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0xffffff))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::startup_sync::trigger_line_manual_catchup(
+                                    st_sync_now.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Sync, 13.0, hex(0xffffff)))
+                            .child(t(lang, "Đồng bộ bù LINE ngay", "Sync LINE now")),
+                    )
+                    .child(
+                        div()
+                            .id("set-line-clear-cache")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::line_actions::line_clear_media_cache(
+                                    st_clear_cache.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Trash, 13.0, pal.muted))
+                            .child(t(lang, "Dọn bộ đệm ảnh/album", "Clear media cache")),
+                    )
+                    .child(
+                        div()
+                            .id("set-line-open-albums")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_album.update(cx, |s, cx| {
+                                    s.settings_open = false;
+                                    s.active_platform = crate::app::store::PlatformKind::Line;
+                                    cx.notify();
+                                });
+                                crate::app::line_actions::line_open_albums(
+                                    st_album.clone(),
+                                    true,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Image, 13.0, hex(0x06c755)))
+                            .child(t(lang, "Kho Album tổng", "All Albums")),
+                    )
+                    .child(
+                        div()
+                            .id("set-line-open-trash")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_trash.update(cx, |s, cx| {
+                                    s.settings_open = false;
+                                    s.active_platform = crate::app::store::PlatformKind::Line;
+                                    s.line_rail_tab = 4;
+                                    cx.notify();
+                                });
+                                crate::app::line_actions::line_refresh_recalled_and_trash(
+                                    st_trash.clone(),
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Trash, 13.0, pal.muted))
+                            .child(format!("Thu hồi ({recalled_cnt}) · Rác ({trash_cnt})")),
+                    ),
+            );
+
+        let nuc_vault_card = {
+            let st_nuc_toggle = self.store.clone();
+            let st_nuc_ref = self.store.clone();
+            let st_nuc_qr = self.store.clone();
+            let st_nuc_cancel = self.store.clone();
+            let st_nuc_pull = self.store.clone();
+            let st_nuc_logout = self.store.clone();
+            let qr_img_opt = if !nuc_st.qr_png_b64.trim().is_empty() && !nuc_st.line_logged_in {
+                let src = format!("data:image/png;base64,{}", nuc_st.qr_png_b64.trim());
+                let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                if let Some(hit) = media_cache::request_image(src, 0, 0, move |k| {
+                    let _ = tx.send(k);
+                }) {
+                    Some(hit)
+                } else {
+                    let weak = self.store.downgrade();
+                    cx.spawn(async move |_, cx: &mut AsyncApp| {
+                        if rx.await.is_ok() {
+                            let _ = cx.update(|cx| {
+                                if let Some(st) = weak.upgrade() {
+                                    st.update(cx, |_, cx| cx.notify());
+                                }
+                            });
+                        }
+                    })
+                    .detach();
+                    None
+                }
+            } else {
+                None
+            };
+            let nuc_desc = if nuc_st.online {
+                if nuc_st.line_logged_in {
+                    format!(
+                        "Đang trực 24/7: {} · E2EE: {} · {} tin thu hồi đã lưu",
+                        if nuc_st.line_name.is_empty() {
+                            "LINE"
+                        } else {
+                            nuc_st.line_name.as_str()
+                        },
+                        if nuc_st.line_has_e2ee { "Đã bật" } else { "Chưa có" },
+                        nuc_st.line_recalled_count
+                    )
+                } else {
+                    format!(
+                        "NUC đang trực tuyến ({}) · Chưa đăng nhập phiên LINE phụ trên NUC",
+                        cfg.nuc_vault_url
+                    )
+                }
+            } else if !nuc_st.last_error.is_empty() {
+                nuc_st.last_error.clone()
+            } else {
+                format!(
+                    "Chưa kiểm tra kết nối ({}) · Bấm Làm mới để kết nối Trạm NUC 24/7",
+                    cfg.nuc_vault_url
+                )
+            };
+
+            let mut card = div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(if nuc_st.online && nuc_st.line_logged_in {
+                    hexa(0x06c755, if pal.is_dark { 0.36 } else { 0.30 })
+                } else {
+                    pal.border
+                })
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "set-nuc-vault-enabled",
+                    IconKind::Cloud,
+                    t(
+                        lang,
+                        "Trạm lưu tin 24/7 trên Intel NUC (xem tin thu hồi khi tắt PC)",
+                        "Intel NUC 24/7 Message Vault (view recalls while PC is off)",
+                    ),
+                    nuc_desc,
+                    cfg.nuc_vault_enabled,
+                    false,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_nuc_toggle,
+                            json!({ "nuc_vault_enabled": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ));
+
+            let mut actions_row = div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+
+            if nuc_st.online && nuc_st.line_logged_in {
+                actions_row = actions_row
+                    .child(
+                        div()
+                            .id("set-nuc-pull-now")
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(hex(0x06c755))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(hex(0xffffff))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::nuc_vault::pull_recalled_now(st_nuc_pull.clone(), cx);
+                            })
+                            .child(icon(IconKind::Download, 12.5, hex(0xffffff)))
+                            .child(if nuc_st.pulling {
+                                t(lang, "Đang kéo từ NUC…", "Pulling…")
+                            } else {
+                                t(lang, "Kéo tin thu hồi từ NUC ngay", "Pull recalls from NUC")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("set-nuc-logout-line")
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(11.5))
+                            .text_color(pal.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::nuc_vault::logout_nuc_line(st_nuc_logout.clone(), cx);
+                            })
+                            .child(t(lang, "Ngắt LINE trên NUC", "Disconnect NUC LINE")),
+                    );
+            } else {
+                actions_row = actions_row.child(
+                    div()
+                        .id("set-nuc-start-qr")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(hex(0x06c755))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xffffff))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::start_nuc_line_qr(st_nuc_qr.clone(), cx);
+                        })
+                        .child(icon(IconKind::Cloud, 12.5, hex(0xffffff)))
+                        .child(t(
+                            lang,
+                            "Kết nối QR LINE cho NUC (24/7)",
+                            "Connect LINE QR on NUC (24/7)",
+                        )),
+                );
+            }
+
+            actions_row = actions_row.child(
+                div()
+                    .id("set-nuc-refresh")
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::nuc_vault::refresh_status(st_nuc_ref.clone(), cx);
+                    })
+                    .child(icon(IconKind::Refresh, 12.0, pal.muted))
+                    .child(if nuc_st.checking {
+                        t(lang, "Đang kiểm tra…", "Checking…")
+                    } else {
+                        t(lang, "Kiểm tra NUC", "Check NUC")
+                    }),
+            );
+            card = card.child(actions_row);
+
+            if !nuc_st.line_logged_in
+                && matches!(nuc_st.qr_status.as_str(), "qr" | "pin" | "error")
+            {
+                let mut qr_box = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0));
+                if let Some(qr_render) = qr_img_opt {
+                    qr_box = qr_box.child(
+                        div()
+                            .size(px(148.0))
+                            .p(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(hex(0xffffff))
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex_shrink_0()
+                            .child(
+                                img(ImageSource::Render(qr_render))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
+                }
+                qr_box = qr_box.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .when(!nuc_st.qr_pin.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(hexa(0x06c755, if pal.is_dark { 0.22 } else { 0.14 }))
+                                    .border_1()
+                                    .border_color(hex(0x06c755))
+                                    .text_size(px(18.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hex(0x06c755))
+                                    .child(format!("Mã xác nhận NUC: {}", nuc_st.qr_pin)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(if nuc_st.qr_status == "error" {
+                                    pal.danger
+                                } else {
+                                    pal.text2
+                                })
+                                .whitespace_normal()
+                                .child(nuc_st.qr_msg.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("set-nuc-cancel-qr")
+                                .w(px(76.0))
+                                .px(px(9.0))
+                                .py(px(4.5))
+                                .rounded(px(7.0))
+                                .bg(pal.surface2)
+                                .border_1()
+                                .border_color(pal.border)
+                                .text_size(px(11.0))
+                                .text_color(pal.muted)
+                                .text_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    crate::app::nuc_vault::cancel_nuc_line_qr(
+                                        st_nuc_cancel.clone(),
+                                        cx,
+                                    );
+                                })
+                                .child(t(lang, "Huỷ mã QR", "Cancel QR")),
+                        ),
+                );
+                card = card.child(qr_box);
+            }
+            card
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(section_title(
+                t(lang, "Tài khoản & kết nối LINE", "LINE account & connection"),
+                pal,
+            ))
+            .child(account_card)
+            .child(e2ee_card)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(
+                        t(
+                            lang,
+                            "Trạm lưu tin 24/7 trên Intel NUC (bắt tin thu hồi khi tắt PC)",
+                            "Intel NUC 24/7 Vault (capture recalls while PC is off)",
+                        ),
+                        pal,
+                    )),
+            )
+            .child(nuc_vault_card)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(
+                        t(lang, "Thông báo & đồng bộ riêng LINE", "LINE notifications & sync"),
+                        pal,
+                    )),
+            )
+            .child(line_prefs)
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(
+                        t(lang, "Dữ liệu & tiện ích LINE", "LINE data & utilities"),
+                        pal,
+                    )),
+            )
+            .child(line_tools)
+            .into_any_element()
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Nền tảng 3: TELEGRAM (Sắp ra mắt — sẵn khung kiến trúc đa nền tảng)
+    // -----------------------------------------------------------------------
+
+    fn render_telegram_tab(
+        &self,
+        lang: Lang,
+        cfg: &window_state::ShellSettings,
+        pal: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (tg_logged, tg_prof, tg_api_ok, tg_api_id, tg_dialogs_cnt, tg_folders_cnt, nuc_st) = {
+            let s = self.store.read(cx);
+            (
+                s.tg_logged_in,
+                s.tg_profile.clone(),
+                s.tg_api_configured,
+                s.tg_api_id,
+                s.tg_dialogs.len(),
+                s.tg_folders.len(),
+                s.nuc_vault.clone(),
+            )
+        };
+        let st_noti = self.store.clone();
+        let st_sync = self.store.clone();
+        let st_open = self.store.clone();
+        let st_now = self.store.clone();
+        let st_out = self.store.clone();
+        let tg_dir = zalo_app::default_data_dir()
+            .ok()
+            .map(|d| d.join("platforms").join("telegram").display().to_string())
+            .unwrap_or_else(|| "data/platforms/telegram".to_string());
+
+        let badge_label = if tg_logged {
+            t(lang, "Đang kết nối", "Connected")
+        } else if tg_api_ok {
+            t(lang, "Sẵn sàng đăng nhập", "Ready to sign in")
+        } else {
+            t(lang, "Chưa cấu hình API", "API not configured")
+        };
+
+        let api_src_lbl = match crate::app::telegram_actions::tg_core().api_source() {
+            Some(telegram_app::TelegramApiSource::Embedded) => {
+                t(lang, "Tích hợp sẵn DPChat", "Built-in DPChat API")
+            }
+            Some(telegram_app::TelegramApiSource::Nuc) => {
+                t(lang, "Đồng bộ từ Trạm NUC", "Synced from NUC Vault")
+            }
+            Some(telegram_app::TelegramApiSource::Custom) => t(lang, "API riêng", "Custom API"),
+            None => t(lang, "Chưa cấu hình", "Not configured"),
+        };
+
+        let acc_summary = if let Some(ref p) = tg_prof {
+            let un = if p.username.is_empty() {
+                String::new()
+            } else {
+                format!(" (@{})", p.username)
+            };
+            format!(
+                "Tài khoản: {}{un} · {} hội thoại · {} thư mục · {api_src_lbl} (ID {tg_api_id})",
+                p.display_name(),
+                tg_dialogs_cnt,
+                tg_folders_cnt,
+            )
+        } else if tg_api_ok {
+            format!(
+                "Sẵn sàng đăng nhập ngay bằng mã QR hoặc SĐT (không cần tạo API) · Nguồn: {api_src_lbl}."
+            )
+        } else {
+            t(
+                lang,
+                "Kết nối trực tiếp thuần Rust (MTProto 2.0), hỗ trợ đăng nhập QR / SĐT + 2FA và giao diện tương đồng Telegram Desktop PC.",
+                "Direct Pure Rust MTProto 2.0 client supporting QR / Phone + 2FA login and a Telegram Desktop PC layout.",
+            )
+            .to_string()
+        };
+
+        let mut action_btns = div()
+            .mt(px(6.0))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("set-tg-open-workspace")
+                    .px(px(11.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(hex(0x2aabee))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hex(0xffffff))
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.92))
+                    .on_click(move |_, _, cx| {
+                        st_open.update(cx, |s, cx| {
+                            s.settings_open = false;
+                            cx.notify();
+                        });
+                        crate::app::line_actions::switch_platform(
+                            st_open.clone(),
+                            crate::app::store::PlatformKind::Telegram,
+                            cx,
+                        );
+                    })
+                    .child(if tg_logged {
+                        t(lang, "Mở Telegram ngay", "Open Telegram")
+                    } else {
+                        t(lang, "Đăng nhập Telegram", "Sign in to Telegram")
+                    }),
+            );
+
+        if tg_logged {
+            action_btns = action_btns
+                .child(
+                    div()
+                        .id("set-tg-sync-now")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.5))
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            crate::app::telegram_actions::sync_dialogs_and_folders(
+                                st_now.clone(),
+                                cx,
+                            );
+                        })
+                        .child(t(lang, "Đồng bộ ngay", "Sync now")),
+                )
+                .child(
+                    div()
+                        .id("set-tg-logout")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.5))
+                        .text_color(pal.danger)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            crate::app::telegram_actions::logout(st_out.clone(), cx);
+                        })
+                        .child(t(lang, "Đăng xuất Telegram", "Sign out")),
+                );
+        }
+
+        let hero = div()
+            .w_full()
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(hexa(0x2aabee, if pal.is_dark { 0.12 } else { 0.08 }))
+            .border_1()
+            .border_color(hexa(0x2aabee, 0.34))
+            .flex()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .size(px(40.0))
+                    .rounded(px(11.0))
+                    .bg(hex(0x2aabee))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(IconKind::Send, 19.0, hex(0xffffff))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pal.text)
+                                    .child("Telegram Desktop"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(hexa(0x2aabee, if pal.is_dark { 0.24 } else { 0.18 }))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(hex(0x2aabee))
+                                    .child(badge_label),
                             ),
                     )
                     .child(
                         div()
-                            .id("set-toggle-auto-sync-startup")
+                            .text_size(px(12.0))
+                            .text_color(pal.text2)
+                            .whitespace_normal()
+                            .child(acc_summary),
+                    )
+                    .child(action_btns),
+            );
+
+        let pre_prefs = div()
+            .w_full()
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(grouped_toggle_row(
+                "set-tg-notifications",
+                IconKind::Bell,
+                t(lang, "Thông báo tin nhắn Telegram", "Telegram notifications"),
+                t(
+                    lang,
+                    "Hiển thị thông báo hệ thống khi có tin nhắn Telegram mới",
+                    "Show desktop notifications for new Telegram messages",
+                ),
+                cfg.telegram_notifications,
+                !cfg.notifications,
+                false,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_noti,
+                        json!({ "telegram_notifications": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ))
+            .child(grouped_toggle_row(
+                "set-tg-auto-sync",
+                IconKind::Sync,
+                t(
+                    lang,
+                    "Tự động đồng bộ ngầm Telegram khi mở DPChat",
+                    "Auto-sync Telegram silently on startup",
+                ),
+                t(
+                    lang,
+                    "Tự đồng bộ Thư mục và Hội thoại Telegram ở nền qua SyncPlatform::Telegram",
+                    "Silently refreshes Telegram folders and dialogs on startup",
+                ),
+                cfg.telegram_auto_sync,
+                !cfg.auto_sync_on_startup,
+                true,
+                pal,
+                move |v, window, cx| {
+                    apply_shell_patch(
+                        &st_sync,
+                        json!({ "telegram_auto_sync": v }),
+                        Some(window),
+                        cx,
+                    );
+                },
+            ));
+
+        let nuc_tg_card = {
+            let st_nuc_toggle = self.store.clone();
+            let st_nuc_ref = self.store.clone();
+            let st_nuc_qr = self.store.clone();
+            let st_nuc_cancel = self.store.clone();
+            let st_nuc_pull = self.store.clone();
+            let st_nuc_logout = self.store.clone();
+            let st_nuc_2fa = self.store.clone();
+            let twofa_inp = self.tg_nuc_2fa_input.clone();
+
+            let qr_img_opt =
+                if !nuc_st.tg_qr_png_b64.trim().is_empty() && !nuc_st.tg_logged_in {
+                    let src = format!("data:image/png;base64,{}", nuc_st.tg_qr_png_b64.trim());
+                    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+                    if let Some(hit) = media_cache::request_image(src, 0, 0, move |k| {
+                        let _ = tx.send(k);
+                    }) {
+                        Some(hit)
+                    } else {
+                        let weak = self.store.downgrade();
+                        cx.spawn(async move |_, cx: &mut AsyncApp| {
+                            if rx.await.is_ok() {
+                                let _ = cx.update(|cx| {
+                                    if let Some(st) = weak.upgrade() {
+                                        st.update(cx, |_, cx| cx.notify());
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                        None
+                    }
+                } else {
+                    None
+                };
+
+            let nuc_desc = if nuc_st.online {
+                if nuc_st.tg_logged_in {
+                    format!(
+                        "Đang trực 24/7: {} · {} tin bị xoá/sửa đã bảo toàn",
+                        if nuc_st.tg_name.is_empty() {
+                            "Telegram"
+                        } else {
+                            nuc_st.tg_name.as_str()
+                        },
+                        nuc_st.tg_deleted_count
+                    )
+                } else if nuc_st.tg_vault_ready {
+                    format!(
+                        "NUC đang trực tuyến ({}) · Chưa liên kết phiên Telegram 24/7 trên NUC",
+                        cfg.nuc_vault_url
+                    )
+                } else {
+                    "NUC chưa nâng cấp module Telegram Anti-Delete — hãy cập nhật dpchat-vault trên NUC".into()
+                }
+            } else if !nuc_st.last_error.is_empty() {
+                nuc_st.last_error.clone()
+            } else {
+                format!(
+                    "Chưa kiểm tra kết nối ({}) · Bấm Kiểm tra NUC để kết nối Trạm 24/7",
+                    cfg.nuc_vault_url
+                )
+            };
+
+            let mut card = div()
+                .w_full()
+                .rounded(px(12.0))
+                .bg(pal.surface)
+                .border_1()
+                .border_color(if nuc_st.online && nuc_st.tg_logged_in {
+                    hexa(0x2aabee, if pal.is_dark { 0.36 } else { 0.30 })
+                } else {
+                    pal.border
+                })
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(grouped_toggle_row(
+                    "set-nuc-tg-vault-enabled",
+                    IconKind::Cloud,
+                    t(
+                        lang,
+                        "Trạm lưu tin 24/7 trên Intel NUC (Telegram Anti-Delete khi tắt PC)",
+                        "Intel NUC 24/7 Message Vault (Telegram Anti-Delete while PC is off)",
+                    ),
+                    nuc_desc,
+                    cfg.nuc_vault_enabled,
+                    false,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_nuc_toggle,
+                            json!({ "nuc_vault_enabled": v }),
+                            Some(window),
+                            cx,
+                        );
+                    },
+                ));
+
+            let mut actions_row = div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_t_1()
+                .border_color(pal.line_soft)
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0));
+
+            if nuc_st.online && nuc_st.tg_logged_in {
+                actions_row = actions_row
+                    .child(
+                        div()
+                            .id("set-nuc-tg-pull-now")
                             .px(px(10.0))
-                            .py(px(4.5))
-                            .rounded(px(7.0))
-                            .bg(if auto_sync_on {
-                                pal.accent_soft
-                            } else {
-                                pal.surface3
-                            })
-                            .border_1()
-                            .border_color(if auto_sync_on {
-                                pal.accent_border
-                            } else {
-                                pal.border
-                            })
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(hex(0x2aabee))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
                             .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if auto_sync_on {
-                                pal.accent_fg
-                            } else {
-                                pal.muted
-                            })
+                            .text_color(hex(0xffffff))
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
-                                crate::api::set_auto_sync_on_startup(!auto_sync_on);
-                                st_toggle.update(cx, |_, cx| cx.notify());
+                                crate::app::nuc_vault::pull_tg_deleted_now(st_nuc_pull.clone(), cx);
                             })
-                            .child(if auto_sync_on {
-                                t(lang, "Đang bật", "Enabled")
+                            .child(icon(IconKind::Download, 12.5, hex(0xffffff)))
+                            .child(if nuc_st.tg_pulling {
+                                t(lang, "Đang kéo từ NUC…", "Pulling…")
                             } else {
-                                t(lang, "Đang tắt", "Disabled")
+                                t(lang, "Kéo tin bị xoá từ NUC ngay", "Pull deleted from NUC")
                             }),
                     )
-            })
+                    .child(
+                        div()
+                            .id("set-nuc-tg-logout")
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .text_size(px(11.5))
+                            .text_color(pal.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                crate::app::nuc_vault::logout_nuc_tg(st_nuc_logout.clone(), cx);
+                            })
+                            .child(t(lang, "Ngắt Telegram trên NUC", "Disconnect NUC Telegram")),
+                    );
+            } else {
+                actions_row = actions_row.child(
+                    div()
+                        .id("set-nuc-tg-start-qr")
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(hex(0x2aabee))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hex(0xffffff))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.9))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::start_nuc_tg_qr(st_nuc_qr.clone(), cx);
+                        })
+                        .child(icon(IconKind::Cloud, 12.5, hex(0xffffff)))
+                        .child(t(
+                            lang,
+                            "Kết nối QR Telegram cho NUC (24/7)",
+                            "Connect Telegram QR on NUC (24/7)",
+                        )),
+                );
+            }
+
+            if nuc_st.tg_api_configured {
+                let st_nuc_api = self.store.clone();
+                actions_row = actions_row.child(
+                    div()
+                        .id("set-nuc-tg-sync-api")
+                        .px(px(9.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(pal.text)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::sync_tg_api_from_nuc_now(st_nuc_api.clone(), cx);
+                        })
+                        .child(icon(IconKind::Sync, 12.0, pal.accent_fg))
+                        .child(t(lang, "Đồng bộ API từ NUC", "Sync API from NUC")),
+                );
+            }
+
+            actions_row = actions_row.child(
+                div()
+                    .id("set-nuc-tg-refresh")
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .text_size(px(11.5))
+                    .text_color(pal.text)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        crate::app::nuc_vault::refresh_status(st_nuc_ref.clone(), cx);
+                    })
+                    .child(icon(IconKind::Refresh, 12.0, pal.muted))
+                    .child(if nuc_st.checking {
+                        t(lang, "Đang kiểm tra…", "Checking…")
+                    } else {
+                        t(lang, "Kiểm tra NUC", "Check NUC")
+                    }),
+            );
+            card = card.child(actions_row);
+
+            if !nuc_st.tg_logged_in
+                && matches!(nuc_st.tg_qr_status.as_str(), "qr" | "2fa" | "error")
+            {
+                let mut qr_box = div()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(pal.line_soft)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0));
+                if let Some(qr_render) = qr_img_opt {
+                    qr_box = qr_box.child(
+                        div()
+                            .size(px(148.0))
+                            .p(px(6.0))
+                            .rounded(px(10.0))
+                            .bg(hex(0xffffff))
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex_shrink_0()
+                            .child(
+                                img(ImageSource::Render(qr_render))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                    );
+                }
+                let mut right_col = div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(if nuc_st.tg_qr_status == "error" {
+                                pal.danger
+                            } else {
+                                pal.text2
+                            })
+                            .whitespace_normal()
+                            .child(nuc_st.tg_qr_msg.clone()),
+                    );
+                if nuc_st.tg_qr_status == "2fa" {
+                    right_col = right_col
+                        .child(Input::new(&self.tg_nuc_2fa_input))
+                        .child(
+                            div()
+                                .id("set-nuc-tg-2fa-submit")
+                                .w(px(164.0))
+                                .px(px(10.0))
+                                .py(px(5.5))
+                                .rounded(px(8.0))
+                                .bg(hex(0x2aabee))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hex(0xffffff))
+                                .text_center()
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let pwd = twofa_inp.read(cx).value().to_string();
+                                    crate::app::nuc_vault::submit_nuc_tg_2fa(
+                                        st_nuc_2fa.clone(),
+                                        pwd,
+                                        cx,
+                                    );
+                                })
+                                .child("Xác nhận 2FA trên NUC"),
+                        );
+                }
+                right_col = right_col.child(
+                    div()
+                        .id("set-nuc-tg-cancel-qr")
+                        .w(px(76.0))
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(7.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .text_size(px(11.0))
+                        .text_color(pal.muted)
+                        .text_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            crate::app::nuc_vault::cancel_nuc_tg_qr(st_nuc_cancel.clone(), cx);
+                        })
+                        .child(t(lang, "Huỷ QR", "Cancel")),
+                );
+                qr_box = qr_box.child(right_col);
+                card = card.child(qr_box);
+            }
+            card
+        };
+
+        let ready_card = div()
+            .w_full()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(pal.surface)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(pal.text)
+                    .child(t(
+                        lang,
+                        "Lưu trữ & kết nối Telegram (Thuần Rust MTProto 2.0)",
+                        "Telegram storage & MTProto 2.0 connection",
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child(format!("• Thư mục dữ liệu Portable: {tg_dir}")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child("• Hỗ trợ đầy đủ: Thư mục chat, Menu chuột phải, Emoji, Ảnh/Tệp/Chụp màn hình, Tìm nội dung (Ctrl+F), Dịch tự động và Trạm lưu tin 24/7 trên Intel NUC."),
+            );
+
+        div()
+            .flex_col()
+            .flex()
+            .gap(px(10.0))
+            .child(hero)
+            .child(section_title(
+                t(lang, "Trạm lưu tin 24/7 (Intel NUC)", "24/7 Message Vault (Intel NUC)"),
+                pal,
+            ))
+            .child(nuc_tg_card)
+            .child(section_title(
+                t(lang, "Tuỳ chọn Telegram", "Telegram preferences"),
+                pal,
+            ))
+            .child(pre_prefs)
+            .child(ready_card)
             .into_any_element()
     }
 
@@ -3638,73 +6174,15 @@ impl SettingsModalView {
         let st_deliv = self.store.clone();
         let st_seen = self.store.clone();
 
-        let pin_row = {
-            use crate::app::app_lock::{IdleTimer, INTERVALS};
-
-            let lock = &self.store.read(cx).app_lock;
-            let timer = lock.timer;
-            let pin_store = self.store.clone();
-            let timer_store = self.store.clone();
-            let desc = if lock.enabled {
-                t(lang, "Nhấn Ctrl+L để khoá ngay", "Press Ctrl+L to lock now")
-            } else {
-                t(lang, "Nhấn Ctrl+L để tạo PIN 6 số", "Press Ctrl+L to create a 6-digit PIN")
-            };
-            let mut group = div()
-                .w_full()
-                .rounded(px(12.0))
-                .bg(pal.surface)
-                .border_1()
-                .border_color(pal.border)
-                .flex()
-                .flex_col()
-                .child(grouped_toggle_row(
-                    "app-pin", IconKind::Lock, t(lang, "Khoá ứng dụng", "App lock"),
-                    desc, lock.enabled, lock.busy, false, pal,
-                    move |_, _, cx| super::app_lock::configure(&pin_store, cx),
-                ));
-            if lock.enabled {
-                group = group.child(grouped_toggle_row(
-                    "app-auto-lock", IconKind::Clock, t(lang, "Tự khoá", "Auto-lock"),
-                    t(lang, "Khoá khi không thao tác trong DPZalo", "Lock after inactivity in DPZalo"),
-                    timer.enabled, lock.busy, true, pal,
-                    move |enabled, _, cx| {
-                        super::app_lock::set_timer(&timer_store, IdleTimer { enabled, ..timer }, cx);
-                    },
-                ));
-                if timer.enabled {
-                    let options = INTERVALS.into_iter().map(|minutes| {
-                        let store = self.store.clone();
-                        seg_btn(
-                            ("pin-idle", minutes as usize),
-                            None,
-                            minutes.to_string(),
-                            timer.minutes == minutes,
-                            pal,
-                            move |_, cx| {
-                                super::app_lock::set_timer(&store, IdleTimer { minutes, ..timer }, cx);
-                            },
-                        )
-                    }).collect();
-                    group = group.child(grouped_seg_row(
-                        IconKind::Clock, t(lang, "Tự khoá sau (phút)", "Auto-lock after (minutes)"),
-                        true, pal, options,
-                    ));
-                }
-            }
-            group
-        };
-
         div()
             .flex()
             .flex_col()
             .gap(px(9.0))
-            .child(pin_row)
             .child(section_title(
                 t(
                     lang,
-                    "Lớp bảo vệ trạng thái hoạt động",
-                    "Activity privacy shields",
+                    "Riêng tư Zalo (trạng thái hoạt động)",
+                    "Zalo privacy (activity shields)",
                 ),
                 pal,
             ))
@@ -3790,8 +6268,8 @@ impl SettingsModalView {
                             .text_color(pal.text2)
                             .child(t(
                                 lang,
-                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong DPZalo trên máy tính, không đổi cài đặt Zalo điện thoại.",
-                                "The shields above apply locally inside DPZalo on desktop without modifying your Zalo mobile settings.",
+                                "Các tuỳ chọn trên chỉ áp dụng cục bộ trong DPChat trên máy tính, không đổi cài đặt Zalo điện thoại.",
+                                "The shields above apply locally inside DPChat on desktop without modifying your Zalo mobile settings.",
                             )),
                     ),
             )
@@ -4524,6 +7002,273 @@ impl SettingsModalView {
                             .child(t(lang, "Thêm", "Add")),
                     ),
             )
+            // --- Thẻ Tin nhắn nhanh (`/phím_tắt`) dùng chung cho cả Zalo · LINE · Telegram ---
+            .child({
+                let slash_items = self.store.read(cx).quick_replies.clone();
+                let st_sl_reset = self.store.clone();
+                let st_sl_add = self.store.clone();
+                let key_inp = self.slash_key_input.clone();
+                let title_inp = self.slash_title_input.clone();
+                let body_inp = self.slash_body_input.clone();
+
+                let mut sl_rows = div().w_full().flex().flex_col().gap(px(6.0));
+                for (si, item) in slash_items.iter().enumerate() {
+                    let st_sl_del = self.store.clone();
+                    let del_id = item.id.clone();
+                    sl_rows = sl_rows.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!("set-sl-item-{si}"))))
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(5.0))
+                                                    .bg(pal.accent_soft)
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(pal.accent_fg)
+                                                    .child(format!("/{}", item.shortcut)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text)
+                                                    .truncate()
+                                                    .child(item.title.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(item.content.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!("set-sl-del-{si}"))))
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(hexa(0xEF4444, 0.12))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.danger)
+                                    .cursor_pointer()
+                                    .on_click(move |_, _, cx| {
+                                        st_sl_del.update(cx, |s, cx| {
+                                            s.quick_replies.retain(|x| x.id != del_id);
+                                            let _ = crate::app::quick_replies::save_quick_replies(
+                                                &s.quick_replies,
+                                            );
+                                            s.show_toast("Đã xoá mẫu Tin nhắn nhanh", false, cx);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child("Xoá"),
+                            ),
+                    );
+                }
+
+                div()
+                    .w_full()
+                    .mt(px(14.0))
+                    .pt(px(14.0))
+                    .border_t_1()
+                    .border_color(pal.border_strong)
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(pal.text)
+                                            .child(format!(
+                                                "Tin nhắn nhanh (/phím_tắt) — dùng chung 3 nền tảng ({})",
+                                                slash_items.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.muted)
+                                            .child("Gõ dấu '/' ở đầu khung chat Zalo, LINE hoặc Telegram để chèn nhanh. Hỗ trợ biến {date}, {time}, {datetime}, {day}."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("set-sl-reset")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(7.0))
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.accent_soft))
+                                    .on_click(move |_, _, cx| {
+                                        st_sl_reset.update(cx, |s, cx| {
+                                            s.quick_replies =
+                                                crate::app::quick_replies::default_quick_replies();
+                                            let _ = crate::app::quick_replies::save_quick_replies(
+                                                &s.quick_replies,
+                                            );
+                                            s.show_toast("Đã khôi phục 4 mẫu Tin nhắn nhanh mặc định", false, cx);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child("Khôi phục mẫu"),
+                            ),
+                    )
+                    .child(sl_rows)
+                    .child(
+                        div()
+                            .w_full()
+                            .p(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().w(px(150.0)).child(Input::new(&self.slash_key_input).small().w_full()))
+                                    .child(div().flex_1().child(Input::new(&self.slash_title_input).small().w_full())),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(div().flex_1().child(Input::new(&self.slash_body_input).small().w_full()))
+                                    .child(
+                                        div()
+                                            .id("set-sl-add")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(8.0))
+                                            .bg(pal.accent)
+                                            .text_color(pal.accent_ink)
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(pal.accent2))
+                                            .on_click(move |_, window, cx| {
+                                                let sc = crate::app::quick_replies::normalize_shortcut(
+                                                    &key_inp.read(cx).value(),
+                                                );
+                                                let title = title_inp.read(cx).value().trim().to_string();
+                                                let body = body_inp.read(cx).value().trim().to_string();
+                                                if sc.is_empty() || body.is_empty() {
+                                                    st_sl_add.update(cx, |s, cx| {
+                                                        s.show_toast(
+                                                            "Vui lòng nhập Phím tắt (không dấu) và Nội dung mẫu",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    });
+                                                    return;
+                                                }
+                                                let final_title = if title.is_empty() {
+                                                    format!("/{sc}")
+                                                } else {
+                                                    title
+                                                };
+                                                let now_id = format!(
+                                                    "qr_{}",
+                                                    std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .map(|d| d.as_millis())
+                                                        .unwrap_or(0)
+                                                );
+                                                st_sl_add.update(cx, |s, cx| {
+                                                    if let Some(ex) = s
+                                                        .quick_replies
+                                                        .iter_mut()
+                                                        .find(|x| x.shortcut == sc)
+                                                    {
+                                                        ex.title = final_title;
+                                                        ex.content = body;
+                                                    } else {
+                                                        s.quick_replies.push(
+                                                            crate::app::quick_replies::QuickReplyItem {
+                                                                id: now_id,
+                                                                shortcut: sc.clone(),
+                                                                title: final_title,
+                                                                content: body,
+                                                            },
+                                                        );
+                                                    }
+                                                    let _ = crate::app::quick_replies::save_quick_replies(
+                                                        &s.quick_replies,
+                                                    );
+                                                    s.show_toast(
+                                                        format!("Đã lưu phím tắt /{sc} cho cả Zalo, LINE & Telegram"),
+                                                        false,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                                key_inp.update(cx, |i, cx| {
+                                                    i.set_value(String::new(), window, cx)
+                                                });
+                                                title_inp.update(cx, |i, cx| {
+                                                    i.set_value(String::new(), window, cx)
+                                                });
+                                                body_inp.update(cx, |i, cx| {
+                                                    i.set_value(String::new(), window, cx)
+                                                });
+                                            })
+                                            .child("+ Lưu mẫu"),
+                                    ),
+                            ),
+                    )
+            })
             .into_any_element()
     }
 
@@ -4539,7 +7284,7 @@ impl SettingsModalView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let logo_el: AnyElement = if let Some(logo) = media_cache::dpzalo_logo() {
+        let logo_el: AnyElement = if let Some(logo) = media_cache::dpchat_logo() {
             div()
                 .size(px(40.0))
                 .rounded(px(10.0))
@@ -4894,7 +7639,7 @@ impl SettingsModalView {
                                             .text_size(px(14.5))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(pal.text)
-                                            .child("DPZalo"),
+                                            .child("DPChat"),
                                     )
                                     .child(pill_badge(
                                         format!(
@@ -5060,8 +7805,8 @@ impl SettingsModalView {
                 ),
                 t(
                     lang,
-                    "Tự mở DPZalo khi bạn đăng nhập máy tính",
-                    "Launch DPZalo automatically when you sign in",
+                    "Tự mở DPChat khi bạn đăng nhập máy tính",
+                    "Launch DPChat automatically when you sign in",
                 ),
                 cfg.autostart,
                 false,
@@ -5108,7 +7853,7 @@ impl SettingsModalView {
                 t(
                     lang,
                     "Tắt tuỳ chọn này để bấm nút X thoát hẳn ứng dụng",
-                    "Turn off to quit DPZalo completely when closing the window",
+                    "Turn off to quit DPChat completely when closing the window",
                 ),
                 cfg.minimize_to_tray,
                 false,
@@ -5150,7 +7895,7 @@ impl SettingsModalView {
                 },
             ));
 
-        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát DPZalo thừa)
+        // Tầng 2b: Phím tắt dạng lưới 2×2 cân đối (bỏ nút Thoát DPChat thừa)
         let shortcuts_card = div()
             .w_full()
             .p(px(10.0))
@@ -5235,8 +7980,8 @@ impl SettingsModalView {
                     .text_center()
                     .child(t(
                         lang,
-                        "DPZalo là ứng dụng nội bộ độc lập, không liên kết với VNG / Zalo.",
-                        "DPZalo is an independent desktop client, not affiliated with VNG / Zalo.",
+                        "DPChat là ứng dụng nội bộ độc lập, không liên kết với VNG / Zalo.",
+                        "DPChat is an independent desktop client, not affiliated with VNG / Zalo.",
                     )),
             );
 
@@ -5246,6 +7991,19 @@ impl SettingsModalView {
             .flex()
             .flex_col()
             .gap(px(10.0))
+            .child(section_title(
+                t(lang, "Khoá bảo vệ ứng dụng (chung)", "App Lock security (global)"),
+                pal,
+            ))
+            .child(self.render_app_lock_card(lang, pal, cx))
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .child(section_title(
+                        t(lang, "Phiên bản & cập nhật", "Version & updates"),
+                        pal,
+                    )),
+            )
             .child(version_card)
             .child(
                 div()
@@ -5776,7 +8534,7 @@ impl SettingsModalView {
 
 impl Render for SettingsModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_open, target_tab, lang, cfg, hidden_pin_count, update_state) = {
+        let (is_open, target_tab, lang, cfg, hidden_pin_count, update_state, zalo_logged, line_logged, tg_logged) = {
             let s = self.store.read(cx);
             (
                 s.settings_open,
@@ -5785,6 +8543,9 @@ impl Render for SettingsModalView {
                 s.shell_settings.clone(),
                 s.hidden_pin_count(),
                 s.update_state.clone(),
+                s.logged_in,
+                s.line_logged_in,
+                s.tg_logged_in,
             )
         };
         if !is_open {
@@ -5799,8 +8560,12 @@ impl Render for SettingsModalView {
             if self.tab == SettingsTab::System {
                 updater_actions::load_releases_history(self.store.clone(), false, cx);
             }
-            if self.tab == SettingsTab::Privacy {
+            if self.tab == SettingsTab::Zalo {
                 self.load_account_display_seen(false, cx);
+                crate::app::nuc_vault::refresh_status(self.store.clone(), cx);
+            }
+            if self.tab == SettingsTab::Line || self.tab == SettingsTab::Telegram {
+                crate::app::nuc_vault::refresh_status(self.store.clone(), cx);
             }
         }
         if self.last_lang != lang {
@@ -5845,7 +8610,7 @@ impl Render for SettingsModalView {
             this.close(cx);
         });
 
-        let header_logo: AnyElement = if let Some(logo) = media_cache::dpzalo_logo() {
+        let header_logo: AnyElement = if let Some(logo) = media_cache::dpchat_logo() {
             img(ImageSource::Render(logo))
                 .size(px(28.0))
                 .rounded(px(7.0))
@@ -5890,7 +8655,7 @@ impl Render for SettingsModalView {
                             .text_size(px(15.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(pal.text)
-                            .child(t(lang, "Thiết lập DPZalo", "DPZalo Settings")),
+                            .child(t(lang, "Thiết lập DPChat", "DPChat Settings")),
                     ),
             )
             .child(
@@ -5907,113 +8672,203 @@ impl Render for SettingsModalView {
                     .child(icon(IconKind::Close, 16.0, pal.muted)),
             );
 
-        // Sleek 5-segment horizontal pill tab bar (`.za-tabs`)
-        let tabs_track_bg = if pal.is_dark {
-            hexa(0x080c14, 0.72)
+        // Sidebar điều hướng 2 nhóm rõ ràng: Chung toàn ứng dụng + Nền tảng chat (Zalo / LINE / Telegram)
+        let sidebar_bg = if pal.is_dark {
+            hexa(0x0b101b, 0.72)
         } else {
             pal.surface2
         };
-        let mut tab_bar = div()
-            .mx(px(16.0))
-            .mt(px(10.0))
-            .mb(px(6.0))
-            .p(px(3.0))
-            .rounded(px(11.0))
-            .bg(tabs_track_bg)
-            .border_1()
-            .border_color(pal.border)
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(3.0));
 
-        for tab_item in SettingsTab::all() {
+        let make_nav_item = |tab_item: SettingsTab, cx: &mut Context<Self>| {
             let is_active = self.tab == tab_item;
             let on_tab = cx.listener(move |this, _, _, cx| {
                 this.select_tab(tab_item, cx);
             });
-            let (pill_bg, pill_border, pill_fg) = if is_active {
+            let accent_rgb_opt = match tab_item {
+                SettingsTab::Zalo => Some(0x0068ff),
+                SettingsTab::Line => Some(0x06c755),
+                SettingsTab::Telegram => Some(0x2aabee),
+                _ => None,
+            };
+            let (row_bg, row_border, row_fg, ic_color) = if is_active {
+                let ac = accent_rgb_opt.unwrap_or(pal.accent_rgb);
                 (
-                    if pal.is_dark {
-                        pal.surface3
-                    } else {
-                        pal.surface
-                    },
-                    if pal.is_dark {
-                        hexa(pal.accent_rgb, 0.28)
-                    } else {
-                        pal.border_strong
-                    },
-                    if pal.is_dark {
-                        hex(0xffffff)
-                    } else {
-                        pal.text
-                    },
+                    hexa(ac, if pal.is_dark { 0.18 } else { 0.11 }),
+                    hexa(ac, if pal.is_dark { 0.34 } else { 0.28 }),
+                    if pal.is_dark { hex(0xffffff) } else { pal.text },
+                    hex(ac),
                 )
             } else {
                 (
                     gpui::transparent_black(),
                     gpui::transparent_black(),
-                    pal.muted,
+                    pal.text2,
+                    accent_rgb_opt.map(hex).unwrap_or(pal.muted),
                 )
             };
-            let mut tab_el = div()
+            let mut item = div()
                 .id(tab_item.id())
-                .flex_1()
-                .min_w_0()
-                .py(px(6.5))
-                .px(px(4.0))
-                .rounded(px(8.5))
-                .bg(pill_bg)
+                .w_full()
+                .px(px(10.0))
+                .py(px(7.5))
+                .rounded(px(9.0))
+                .bg(row_bg)
                 .border_1()
-                .border_color(pill_border)
+                .border_color(row_border)
                 .flex()
                 .items_center()
-                .justify_center()
-                .gap(px(5.0))
-                .text_size(px(12.0))
-                .font_weight(if is_active {
-                    FontWeight::SEMIBOLD
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .text_color(pill_fg)
-                .whitespace_nowrap()
-                .truncate()
+                .justify_between()
+                .gap(px(8.0))
                 .cursor_pointer()
                 .hover(move |s| {
                     if is_active {
                         s
                     } else {
-                        s.text_color(pal.text)
+                        s.bg(pal.surface3)
                     }
                 })
                 .on_click(on_tab)
-                .child(tab_item.label(lang));
-            if tab_item == SettingsTab::System && has_update_notice {
-                tab_el = tab_el.child(
+                .child(
                     div()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .flex_shrink_0()
-                        .bg(if update_ready { pal.green } else { pal.accent }),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(icon(tab_item.icon_kind(), 14.5, ic_color))
+                        .child(
+                            div()
+                                .text_size(px(12.2))
+                                .font_weight(if is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(row_fg)
+                                .truncate()
+                                .child(tab_item.label(lang)),
+                        ),
                 );
+            match tab_item {
+                SettingsTab::System if has_update_notice => {
+                    item = item.child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if update_ready { pal.green } else { pal.accent }),
+                    );
+                }
+                SettingsTab::Zalo => {
+                    item = item.child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if zalo_logged { hex(0x0068ff) } else { pal.faint }),
+                    );
+                }
+                SettingsTab::Line => {
+                    item = item.child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if line_logged { hex(0x06c755) } else { pal.faint }),
+                    );
+                }
+                SettingsTab::Telegram => {
+                    item = item.child(
+                        div()
+                            .size(px(7.0))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(if tg_logged { hex(0x2aabee) } else { pal.faint }),
+                    );
+                }
+                _ => {}
             }
-            tab_bar = tab_bar.child(tab_el);
+            item
+        };
+
+        let mut sidebar = div()
+            .w(px(212.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(sidebar_bg)
+            .border_r_1()
+            .border_color(pal.border)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(4.0))
+                    .pb(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.muted)
+                    .child(t(lang, "CHUNG TOÀN ỨNG DỤNG", "GENERAL APP")),
+            );
+        for tab_item in SettingsTab::general_tabs() {
+            sidebar = sidebar.child(make_nav_item(tab_item, cx));
+        }
+        sidebar = sidebar
+            .child(div().my(px(7.0)).h(px(1.0)).w_full().bg(pal.line_soft))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pb(px(4.0))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.muted)
+                    .child(t(lang, "NỀN TẢNG CHAT", "CHAT PLATFORMS")),
+            );
+        for tab_item in SettingsTab::platform_tabs() {
+            sidebar = sidebar.child(make_nav_item(tab_item, cx));
         }
 
         let body: AnyElement = match self.tab {
             SettingsTab::General => self.render_general_tab(lang, &cfg, pal, cx),
-            SettingsTab::Privacy => {
-                self.render_privacy_tab(lang, &cfg, hidden_pin_count, pal, cx)
-            }
-            SettingsTab::Sound => self.render_sound_tab(lang, &cfg, pal, cx),
-            SettingsTab::QuickReply => self.render_quick_reply_tab(lang, &cfg, pal, cx),
+            SettingsTab::Notifications => self.render_notifications_tab(lang, &cfg, pal, cx),
+            SettingsTab::SyncStorage => self.render_sync_storage_tab(lang, &cfg, pal, cx),
             SettingsTab::System => self.render_system_tab(lang, &cfg, &update_state, pal, cx),
+            SettingsTab::Zalo => self.render_zalo_tab(lang, &cfg, hidden_pin_count, pal, cx),
+            SettingsTab::Line => self.render_line_tab(lang, &cfg, pal, cx),
+            SettingsTab::Telegram => self.render_telegram_tab(lang, &cfg, pal, cx),
         };
 
+        let content_head = div()
+            .w_full()
+            .px(px(18.0))
+            .pt(px(12.0))
+            .pb(px(8.0))
+            .border_b_1()
+            .border_color(pal.line_soft)
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_size(px(14.5))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(pal.text)
+                    .child(self.tab.label(lang)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(pal.muted)
+                    .child(self.tab.subtitle(lang)),
+            );
+
         let vp_h = f32::from(window.viewport_size().height);
-        let modal_h = (vp_h - 68.0).clamp(560.0, 760.0);
+        let vp_w = f32::from(window.viewport_size().width);
+        let modal_h = (vp_h - 68.0).clamp(580.0, 760.0);
+        let modal_w = (vp_w - 48.0).clamp(640.0, 780.0);
 
         if self.release_preview_open {
             return self.render_release_notes_preview(lang, &update_state, modal_h, pal, cx);
@@ -6021,7 +8876,7 @@ impl Render for SettingsModalView {
 
         let card = div()
             .relative()
-            .w(px(580.0))
+            .w(px(modal_w))
             .h(px(modal_h))
             .max_h(px(780.0))
             .rounded(px(16.0))
@@ -6033,34 +8888,55 @@ impl Render for SettingsModalView {
             .flex()
             .flex_col()
             .child(header)
-            .child(tab_bar)
             .child(
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_hidden()
                     .flex()
-                    .flex_col()
+                    .flex_row()
+                    .overflow_hidden()
+                    .child(sidebar)
                     .child(
                         div()
-                            .id("settings-body-scroll")
+                            .relative()
                             .flex_1()
+                            .min_w_0()
                             .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .px(px(16.0))
-                            .pt(px(6.0))
-                            .pb(px(10.0))
-                            .child(body),
-                    )
-                    .child(vertical_scrollbar(
-                        "settings-body-scrollbar",
-                        &self.body_scroll,
-                        pal,
-                    )),
+                            .h_full()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(content_head)
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .id("settings-body-scroll")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .w_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(&self.body_scroll)
+                                            .px(px(18.0))
+                                            .pt(px(10.0))
+                                            .pb(px(14.0))
+                                            .child(body),
+                                    )
+                                    .child(vertical_scrollbar(
+                                        "settings-body-scrollbar",
+                                        &self.body_scroll,
+                                        pal,
+                                    )),
+                            ),
+                    ),
             )
             .when(self.sidebar_config_open, |el| {
                 el.child(self.render_sidebar_config_popup(lang, &cfg, modal_h, pal, cx))

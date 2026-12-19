@@ -1,4 +1,4 @@
-# Kế hoạch rà soát tính năng LINE (Mobile ↔ PC) & Lộ trình hoàn thiện DPZalo
+# Kế hoạch rà soát tính năng LINE (Mobile ↔ PC) & Lộ trình hoàn thiện DPChat
 
 ## Tóm tắt lộ trình 4 Pha
 - **Pha A (`v2.0.0-beta.6`) — Hiển thị trực tiếp Ảnh, Video, Sticker, Avatar & Tên người gửi trong nhóm:**

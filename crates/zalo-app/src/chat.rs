@@ -494,8 +494,14 @@ impl AppCore {
             }
         }
 
-        // Hợp nhất các hội thoại người dùng chủ động đánh dấu "Chưa đọc" trên server (`getUnreadMark`).
-        if let Ok(marked) = self.get_unread_marks().await {
+        // Chạy song song 3 API phụ trợ không phụ thuộc nhau (`getUnreadMark`, `getmute`, `getAliases`)
+        // với trần 6 giây mỗi lệnh thay vì chờ tuần tự tối đa 60 giây khi mạng chập chờn.
+        let (unread_marks_res, mute_res, aliases_res) = tokio::join!(
+            tokio::time::timeout(std::time::Duration::from_secs(6), self.get_unread_marks()),
+            tokio::time::timeout(std::time::Duration::from_secs(6), self.get_mute()),
+            tokio::time::timeout(std::time::Duration::from_secs(6), self.get_aliases()),
+        );
+        if let Ok(Ok(marked)) = unread_marks_res {
             for id in marked {
                 unread.insert(id);
             }
@@ -576,7 +582,12 @@ impl AppCore {
             }
         }
         if !unresolved_gids.is_empty() {
-            let dec = self.decrypt_global_ids(&unresolved_gids).await;
+            let dec = tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                self.decrypt_global_ids(&unresolved_gids),
+            )
+            .await
+            .unwrap_or_default();
             if !self.check_session_guard(&guard) {
                 return Err("phiên đã thay đổi".into());
             }
@@ -597,13 +608,21 @@ impl AppCore {
                 self.db.migrate_global_ids(&dec_pairs, &me_global);
                 if !dec_group_ids.is_empty() {
                     self.db.merge_group_ids(&dec_group_ids);
-                    let _ = self.group_infos_bulk(&dec_group_ids).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        self.group_infos_bulk(&dec_group_ids),
+                    )
+                    .await;
                     if !self.check_session_guard(&guard) {
                         return Err("phiên đã thay đổi".into());
                     }
                 }
                 if !dec_user_uids.is_empty() {
-                    let _ = self.user_profiles_bulk(&dec_user_uids).await;
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_secs(6),
+                        self.user_profiles_bulk(&dec_user_uids),
+                    )
+                    .await;
                     if !self.check_session_guard(&guard) {
                         return Err("phiên đã thay đổi".into());
                     }
@@ -611,14 +630,13 @@ impl AppCore {
             }
         }
 
-        // Đồng bộ danh sách hội thoại tắt thông báo từ server (`getmute`, best-effort)
-        // vào SQLite (không tạo dòng ma) + giữ tập overlay cho cả nhóm/bạn bè chưa nằm trong `conversations`.
+        // Đồng bộ danh sách hội thoại tắt thông báo từ kết quả `getmute` đã gọi song song ở trên.
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
-        let server_muted: std::collections::HashSet<String> = match self.get_mute().await {
-            Ok(v) => {
+        let server_muted: std::collections::HashSet<String> = match mute_res {
+            Ok(Ok(v)) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
@@ -626,7 +644,7 @@ impl AppCore {
                 self.db.sync_muted_flags(&muted_ids);
                 muted_ids.into_iter().collect()
             }
-            Err(_) => {
+            _ => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
@@ -732,10 +750,14 @@ impl AppCore {
                 }
             }
         }
-        // Backfill tên nhóm còn thiếu ("Nhóm <id>"/fallback id) qua getmg-v2,
+        // Backfill tên nhóm còn thiếu ("Nhóm <id>"/fallback id) qua getmg-v2 (trần 6s tránh treo threads),
         // và tự chữa lành đúng 1 lần các nhóm `derived` (ngoài 5 trang getlg/v3) từng bị
         // `user_profiles_bulk` phiên bản cũ ghi đè tên user lạ lên tên nhóm.
-        enrich_missing_group_names(self, &mut out).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            enrich_missing_group_names(self, &mut out),
+        )
+        .await;
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
@@ -751,7 +773,12 @@ impl AppCore {
                 .map(str::to_string)
                 .collect();
             if !derived_gids.is_empty() {
-                let infos = self.group_infos_bulk(&derived_gids).await;
+                let infos = tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    self.group_infos_bulk(&derived_gids),
+                )
+                .await
+                .unwrap_or_default();
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
@@ -807,22 +834,24 @@ impl AppCore {
                 self.db.set_setting("group_names_healed_v1", "1");
             }
         }
-        enrich_missing_user_names(self, &mut out).await;
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            enrich_missing_user_names(self, &mut out),
+        )
+        .await;
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
-        // Hợp nhất tên gợi nhớ (alias) người dùng đã đặt (`GET /api/alias/list/v2`, 12205).
-        // Giữ bản alias gần nhất theo `(session_gen, me_uid)` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
-        // về tên gốc trên hàng loạt thẻ hội thoại.
-        let aliases_map = match self.get_aliases().await {
-            Ok(m) => {
+        // Hợp nhất tên gợi nhớ (alias) từ kết quả `getAliases` đã gọi song song ở trên.
+        let aliases_map = match aliases_res {
+            Ok(Ok(m)) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
                 self.replace_alias_cache(&m);
                 m
             }
-            Err(_) => {
+            _ => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
@@ -1874,7 +1903,7 @@ impl AppCore {
                 }
             }
         }
-        if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
+        if std::env::var_os("DPCHAT_WS_DEBUG").is_some_and(|v| v == "1") {
             let preview: String = resp.to_string().chars().take(320).collect();
             eprintln!(
                 "[chat] getStatusMsg({tid}, group={is_group}) entries={parsed_entries:?} raw={preview}"
@@ -2564,12 +2593,12 @@ impl AppCore {
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
             .collect();
         let fname = if clean_name.is_empty() {
-            format!("dpzalo-cloud-{}.jpg", now_millis())
+            format!("dpchat-cloud-{}.jpg", now_millis())
         } else {
             // Giữ tên gốc — "My Documents" hiển thị đúng tên file người dùng gửi.
             clean_name
         };
-        let tmp_dir = crate::media::create_private_temp_dir("dpzalo-cloud-upload")?;
+        let tmp_dir = crate::media::create_private_temp_dir("dpchat-cloud-upload")?;
         let saved = match self.save_original_to_dir(url, &fname, &tmp_dir).await {
             Ok(p) => p,
             Err(e) => {
@@ -4234,7 +4263,7 @@ impl AppCore {
             &json!({
                 "time": now_s,
                 "imei": parts.imei,
-                "computer_name": "DPZalo Desktop",
+                "computer_name": "DPChat Desktop",
                 "language": "vi",
             }),
             Some(&parts.cookies),
@@ -5817,7 +5846,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----DPZaloAvatar{}", client_id);
+        let boundary = format!("----DPChatAvatar{}", client_id);
         let mut body = Vec::with_capacity(jpeg.len() + 256);
         body.extend_from_slice(
             format!(
@@ -5915,7 +5944,7 @@ impl AppCore {
             enc_q
         );
 
-        let boundary = format!("----DPZaloGroupAvatar{}", ts);
+        let boundary = format!("----DPChatGroupAvatar{}", ts);
         let mut body = Vec::with_capacity(jpeg_bytes.len() + 256);
         body.extend_from_slice(
             format!(
@@ -7262,7 +7291,7 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
         .unwrap_or("")
         .to_string();
-    if std::env::var_os("DPZALO_WS_DEBUG").is_some_and(|v| v == "1") {
+    if std::env::var_os("DPCHAT_WS_DEBUG").is_some_and(|v| v == "1") {
         let keys: Vec<&str> = info
             .as_object()
             .map(|o| o.keys().map(String::as_str).collect())
@@ -10384,7 +10413,7 @@ mod tests {
     fn missing_group_name_ids_detects_fallbacks_only() {
         let out = vec![
             // Nhóm với tên thật → không cần backfill.
-            json!({"id": "g1", "name": "Dự án DPZalo", "group": true}),
+            json!({"id": "g1", "name": "Dự án DPChat", "group": true}),
             // Nhóm fallback "Nhóm <id>" (derived registry) → cần backfill.
             json!({"id": "2000000000000000001", "name": "Nhóm 2000000000000000001", "group": true}),
             // Nhóm từ getlg thất bại tên = id → cần backfill.
@@ -10768,7 +10797,7 @@ mod tests {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-merge-{tag}-{}-{n}",
+            "dpchat-merge-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -10791,7 +10820,7 @@ mod tests {
         // registry hội thoại phải giữ tên/avatar/sĩ số đã persist qua
         // getlg/v3 + getmg-v2, `threads()` render đúng ngay từ lượt đầu.
         let (db, dir) = temp_db("group-identity");
-        db.remember_group("2000000000000000001", "Dự án DPZalo", "https://avt/z.png", 7);
+        db.remember_group("2000000000000000001", "Dự án DPChat", "https://avt/z.png", 7);
         db.update_conversation_last(
             "2000000000000000001",
             "group",
@@ -10819,7 +10848,7 @@ mod tests {
             .find(|t| t["id"] == "2000000000000000001")
             .expect("nhóm phải hiện trong threads");
         assert_eq!(t["group"], true);
-        assert_eq!(t["name"], "Dự án DPZalo");
+        assert_eq!(t["name"], "Dự án DPChat");
         assert_eq!(t["avatar"], "https://avt/z.png");
         assert_eq!(t["member"], 7);
         assert_eq!(t["last"], "họp lúc 9h");
@@ -11858,7 +11887,7 @@ mod group_info_tests {
     #[test]
     fn collect_getlg_groups_leaves_last_empty_and_extracts_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-getlg-{}-{}",
+            "dpchat-getlg-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -11924,7 +11953,7 @@ mod group_info_tests {
     #[test]
     fn friend_rows_and_merge_set_is_friend_and_overlay_member_avatars() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-isfriend-{}-{}",
+            "dpchat-isfriend-{}-{}",
             std::process::id(),
             super::now_millis()
         ));
@@ -12434,7 +12463,7 @@ mod live_debug_tests {
             let cid = cloud_t["id"].as_str().unwrap_or("");
             println!("[smoke] testing write/quote/react/recall on self-cloud thread={cid}");
             let s1 = core
-                .send_text(cid, "[dpzalo-smoke] ping")
+                .send_text(cid, "[dpchat-smoke] ping")
                 .await
                 .expect("send_text on self-cloud");
             let ec1 = s1.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);
@@ -12464,10 +12493,10 @@ mod live_debug_tests {
                 "cliMsgId": cli1,
                 "cliMsgType": "webchat",
                 "ts": now_millis(),
-                "msg": "[dpzalo-smoke] ping",
+                "msg": "[dpchat-smoke] ping",
             });
             let s2 = core
-                .send_text_with(cid, "[dpzalo-smoke] quote reply", Some(q_obj), None)
+                .send_text_with(cid, "[dpchat-smoke] quote reply", Some(q_obj), None)
                 .await
                 .expect("send_text_with quote on self-cloud");
             let ec2 = s2.pointer("/msg/error_code").and_then(Value::as_i64).unwrap_or(-1);

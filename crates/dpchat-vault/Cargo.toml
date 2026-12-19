@@ -1,0 +1,20 @@
+[package]
+name = "dpchat-vault"
+version = "0.1.0"
+edition = "2021"
+description = "DPChat 24/7 Headless Message Vault Daemon cho Intel NUC (LINE E2EE v2 + Zalo Auto-Handover + Telegram Anti-Delete)"
+license = "GPL-3.0-only"
+
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+line-app = { path = "../line-app", default-features = false, features = ["pure-rust"] }
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+telegram-app = { path = "../telegram-app", default-features = false, features = ["pure-rust"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+zalo-core = { path = "../zalo-core", default-features = false, features = ["pure-rust"] }

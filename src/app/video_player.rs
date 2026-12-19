@@ -347,7 +347,7 @@ impl VideoPlayer {
             let path_v = path.clone();
 
             std::thread::Builder::new()
-                .name("dpzalo-video-dec".to_string())
+                .name("dpchat-video-dec".to_string())
                 .spawn(move || {
                     run_video_decode_loop(
                         path_v,
@@ -375,7 +375,7 @@ impl VideoPlayer {
             let path_a = path;
 
             std::thread::Builder::new()
-                .name("dpzalo-video-aud".to_string())
+                .name("dpchat-video-aud".to_string())
                 .spawn(move || {
                     run_audio_decode_loop(
                         path_a,
@@ -603,7 +603,7 @@ fn run_video_decode_loop(
                     playing_ref.store(false, Ordering::SeqCst);
                     s.loading = false;
                     s.error = Some(format!(
-                        "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh dpzalo): {e}"
+                        "Không tìm thấy ffmpeg (cài ffmpeg vào PATH hoặc đặt cạnh dpchat): {e}"
                     ));
                 }
             }

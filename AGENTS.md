@@ -1,9 +1,10 @@
 # AGENTS.md
 
-Chuẩn kỹ thuật và quy ước phát triển cho **DPZalo** (`dpzalo`). Tài liệu này áp dụng chung cho cả lập trình viên và công cụ hỗ trợ lập trình (AI coding agents) làm việc trên repository.
+Chuẩn kỹ thuật và quy ước phát triển cho **DPChat** (`dpchat`). Tài liệu này áp dụng chung cho cả lập trình viên và công cụ hỗ trợ lập trình (AI coding agents) làm việc trên repository.
 
 Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/`:
 - `.agents/rules/architecture.md` — Kiến trúc Pure Rust + GPUI, tách luồng UI, tối ưu RAM/media và đa nền tảng.
+- `.agents/rules/rust-standards.md` — Quy chuẩn Rust (`rust-skills`), Async Tokio (`rust-async-patterns`) và An toàn bộ nhớ/FFI (`memory-safety-patterns`).
 - `.agents/rules/security-and-license.md` — Mã hoá dữ liệu tại chỗ, an toàn auto-updater, giấy phép GPL-3.0-only, nhãn hiệu và chính sách chống lạm dụng.
 - `.agents/rules/verification.md` — Cổng kiểm thử bắt buộc và quy ước phát hành.
 
@@ -19,5 +20,6 @@ Chi tiết từng mảng quy chuẩn nằm trong thư mục `.agents/rules/`:
    cargo check
    cargo test
    cargo test -p zalo-app
-   cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_future
+   cargo clippy --bin dpchat -- -D clippy::correctness -D clippy::let_underscore_future
    ```
+7. **Quy tắc phát hành (Chỉ NUC và Web):** Mặc định mỗi khi build/phát hành chỉ build trên PC (`scripts/build-local.ps1 -Publish`) và đẩy lên NUC + Web (`https://khanhhuyen.store/dpchat`). **Không tự ý `git push`, không đẩy tag hay chạy build lên GitHub** — chỉ thực hiện khi người dùng yêu cầu rõ *"build lên git"* / *"đẩy lên git"*.

@@ -1,5 +1,5 @@
 ---
-description: Mandatory build, test, clippy verification gate and release hygiene for dpzalo.
+description: Mandatory build, test, clippy verification gate and release hygiene for dpchat.
 ---
 
 # Verification & Release Standards
@@ -11,7 +11,7 @@ Before considering any code change complete, run and verify zero new errors acro
 cargo check
 cargo test
 cargo test -p zalo-app
-cargo clippy --bin dpzalo -- -D clippy::correctness -D clippy::let_underscore_future
+cargo clippy --bin dpchat -- -D clippy::correctness -D clippy::let_underscore_future
 ```
 
 When modifying Python release scripts (`scripts/generate-latest-json.py`), also verify syntax with `python3 -m py_compile`.

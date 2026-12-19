@@ -577,7 +577,7 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
                 run.push(j + 1);
                 j += 1;
             }
-            let last = *run.last().unwrap();
+            let last = run.last().copied().unwrap_or(i);
             push_dividers(&mut out, messages, i, last, prev_end_ts);
             out.push(Row::Msg {
                 idx: last,

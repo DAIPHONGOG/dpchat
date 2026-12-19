@@ -615,13 +615,15 @@ fn open_connection_at_with_timeout(
         }
     }
 
-    // Tối ưu tốc độ đọc/ghi đồng thời + giữ page B-tree đã giải mã SQLCipher nóng trong RAM (24 MiB):
+    // Tối ưu tốc độ đọc/ghi đồng thời + tiết kiệm RAM page cache SQLCipher (8 MiB writer + 12 MiB read pools)
+    // và giới hạn kích thước file WAL (16 MiB) để không phình 70+ MB trên ổ cứng/RAM.
     let _ = conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA wal_autocheckpoint = 1000;
+         PRAGMA journal_size_limit = 16777216;
          PRAGMA temp_store = MEMORY;
-         PRAGMA cache_size = -24000;
+         PRAGMA cache_size = -8000;
          PRAGMA mmap_size = 0;
          PRAGMA busy_timeout = {busy_ms};"
     ));
@@ -2224,9 +2226,9 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key_hex, 12000);
-        let bg_rc = open_read_connection_at(&path, db_key_hex, 4000);
-        let sc = open_read_connection_at(&path, db_key_hex, 8000);
+        let rc = open_read_connection_at(&path, db_key_hex, 6000);
+        let bg_rc = open_read_connection_at(&path, db_key_hex, 2000);
+        let sc = open_read_connection_at(&path, db_key_hex, 4000);
         let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2302,9 +2304,9 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&conn);
         let fts_ready = load_fts_ready_from_conn(&conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&conn);
-        let rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
-        let bg_rc = open_read_connection_at(&path, db_key.as_deref(), 4000);
-        let sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
+        let rc = open_read_connection_at(&path, db_key.as_deref(), 6000);
+        let bg_rc = open_read_connection_at(&path, db_key.as_deref(), 2000);
+        let sc = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let handles = collect_interrupt_handles(&conn, rc.as_ref(), bg_rc.as_ref(), sc.as_ref());
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -2463,9 +2465,9 @@ impl Db {
         let trashed_hidden = load_trashed_or_hidden_from_conn(&new_conn);
         let fts_ready = load_fts_ready_from_conn(&new_conn);
         let partial_idx_ready = load_partial_idx_ready_from_conn(&new_conn);
-        let new_rc = open_read_connection_at(&path, db_key.as_deref(), 12000);
-        let new_bg = open_read_connection_at(&path, db_key.as_deref(), 4000);
-        let new_sc = open_read_connection_at(&path, db_key.as_deref(), 8000);
+        let new_rc = open_read_connection_at(&path, db_key.as_deref(), 6000);
+        let new_bg = open_read_connection_at(&path, db_key.as_deref(), 2000);
+        let new_sc = open_read_connection_at(&path, db_key.as_deref(), 4000);
         let new_handles =
             collect_interrupt_handles(&new_conn, new_rc.as_ref(), new_bg.as_ref(), new_sc.as_ref());
         *guard = new_conn;
@@ -2757,7 +2759,7 @@ impl Db {
     /// đồng thời trả trang trống C-heap (`libsqlite3`) về kernel qua `malloc_trim(0)` trên Linux GNU.
     pub fn shrink_memory(&self) {
         if let Ok(conn) = self.conn.try_lock() {
-            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE); PRAGMA shrink_memory;");
         }
         if let Ok(rg) = self.read_conn.try_lock() {
             if let Some(rc) = rg.as_ref() {
@@ -2774,6 +2776,7 @@ impl Db {
                 let _ = sc.execute_batch("PRAGMA shrink_memory;");
             }
         }
+        // SAFETY: `malloc_trim(0)` là lời gọi glibc an toàn đa luồng chỉ trả vùng nhớ heap rảnh về hệ điều hành.
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         unsafe {
             extern "C" {
@@ -3799,6 +3802,110 @@ fn merge_call_content(old: &str, new: &str) -> String {
         let updated = recall_messages_in_conn(&tx, ids);
         let _ = tx.commit();
         updated
+    }
+
+    /// Hợp nhất một tin nhắn Zalo bị thu hồi kéo về từ Trạm Intel NUC 24/7 vào bảng `messages`
+    /// đúng chuẩn `chat.undo` + `orig_text`/`orig_type`/`orig_content` để hiển thị ngay trong Tab 4.
+    /// Trả `true` nếu có ghi mới hoặc nâng cấp thêm nội dung gốc.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_recalled_from_vault(
+        &self,
+        thread_id: &str,
+        mine: bool,
+        sender: &str,
+        sender_uid: &str,
+        ts: i64,
+        msg_id: &str,
+        cli_msg_id: &str,
+        orig_type: &str,
+        orig_text: &str,
+        orig_content: &str,
+    ) -> bool {
+        let tid = thread_id.trim();
+        let mid = msg_id.trim();
+        let cid = cli_msg_id.trim();
+        if tid.is_empty() || tid == "0" || (mid.is_empty() && cid.is_empty()) {
+            return false;
+        }
+        let Ok(conn) = self.lock() else {
+            return false;
+        };
+        let preserved = build_recalled_content(orig_type, orig_text, orig_content);
+        let existing_ids = find_message_rowids_by_ids(&conn, mid, cid);
+        if !existing_ids.is_empty() {
+            let mut changed = false;
+            for row_id in existing_ids {
+                let cur: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT COALESCE(msg_type,''), COALESCE(content,'') FROM messages WHERE id = ?1",
+                        rusqlite::params![row_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .ok();
+                let Some((cur_type, cur_content)) = cur else {
+                    continue;
+                };
+                let already_has_orig = cur_content.contains("\"orig_text\"")
+                    || cur_content.contains("\"orig_content\"");
+                let already_recalled = cur_type == "chat.undo" || cur_type == "recall";
+                if already_recalled && already_has_orig {
+                    continue;
+                }
+                let final_content = if already_has_orig {
+                    cur_content
+                } else {
+                    preserved.clone()
+                };
+                if conn
+                    .execute(
+                        "UPDATE messages
+                         SET text = 'Tin nhắn đã được thu hồi',
+                             msg_type = 'chat.undo',
+                             content = ?1,
+                             reactions = NULL
+                         WHERE id = ?2",
+                        rusqlite::params![final_content, row_id],
+                    )
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+            return changed;
+        }
+        let dir = if mine { "me" } else { "them" };
+        let clean_mid = if mid.is_empty() || mid == "0" {
+            None
+        } else {
+            Some(mid)
+        };
+        let clean_cid = if cid.is_empty() || cid == "0" {
+            None
+        } else {
+            Some(cid)
+        };
+        let eff_sender = if sender.trim().is_empty() {
+            sender_uid.trim()
+        } else {
+            sender.trim()
+        };
+        conn.execute(
+            "INSERT INTO messages (
+                thread_id, direction, sender, sender_uid, text, ts,
+                msg_id, cli_msg_id, msg_type, content
+             ) VALUES (?1, ?2, ?3, ?4, 'Tin nhắn đã được thu hồi', ?5, ?6, ?7, 'chat.undo', ?8)",
+            rusqlite::params![
+                tid,
+                dir,
+                eff_sender,
+                sender_uid.trim(),
+                ts,
+                clean_mid,
+                clean_cid,
+                preserved,
+            ],
+        )
+        .is_ok()
     }
 
     /// Ghi nhớ tên hiển thị của uid (bỏ qua uid/name rỗng). Ghi đè tên cũ
@@ -8139,7 +8246,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         Some((before_bytes, after_bytes))
     }
 
-    /// Gộp dữ liệu từ một tệp `zalo-lite.db` cũ (DPZalo / DPZalo) vào CSDL hiện tại
+    /// Gộp dữ liệu từ một tệp `zalo-lite.db` cũ (DPChat / DPChat) vào CSDL hiện tại
     /// mà không ghi đè dữ liệu mới và chống trùng lặp tin nhắn/hội thoại/danh bạ/todo.
     pub fn merge_legacy_db_file(
         &self,
@@ -9606,7 +9713,7 @@ mod tests {
         let dir = TempDir::new("remembergroup");
         let db = Db::open(&dir.0).expect("open db");
         // Nguồn 1: getlg/v3 có đủ tên + sĩ số.
-        db.remember_group("2000000000000000001", "Dự án DPZalo", "https://avt/g.jpg", 5);
+        db.remember_group("2000000000000000001", "Dự án DPChat", "https://avt/g.jpg", 5);
         // Nguồn 2: preload `isGroup` chỉ biết loại — không được xoá tên/sĩ số.
         db.remember_group("2000000000000000001", "", "", 0);
         // Nguồn 3: getmg-v2 trả sĩ số cập nhật.
@@ -9616,7 +9723,7 @@ mod tests {
             .into_iter()
             .find(|r| r.id == "2000000000000000001")
             .expect("nhóm phải vào registry hội thoại");
-        assert_eq!(row.name, "Dự án DPZalo");
+        assert_eq!(row.name, "Dự án DPChat");
         assert_eq!(row.avatar, "https://avt/g.jpg");
         assert_eq!(row.member_count, 8, "sĩ số chỉ tăng, không hạ");
         assert_eq!(row.conv_type, "group");
@@ -12111,7 +12218,7 @@ mod tests {
             direction: "in".into(),
             sender: "An".into(),
             sender_uid: "u1".into(),
-            text: "Tài liệu dự án DPZalo tốc độ cao".into(),
+            text: "Tài liệu dự án DPChat tốc độ cao".into(),
             ts: 1_700_000_000_000,
             msg_id: Some("m-fts-1".into()),
             cli_msg_id: Some("c-fts-1".into()),
@@ -12123,7 +12230,7 @@ mod tests {
         assert_eq!(db.save_sync_partition_batch("t1", &batch, None), 1);
         assert!(db.run_fts5_backfill_step(100).expect("backfill step"));
         assert_eq!(db.setting("fts5_ready_v2").as_deref(), Some("1"));
-        let hits = db.search_messages(Some("t1"), "DPZalo", 10).expect("search");
+        let hits = db.search_messages(Some("t1"), "DPChat", 10).expect("search");
         assert_eq!(hits.len(), 1);
     }
 

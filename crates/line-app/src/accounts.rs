@@ -296,7 +296,7 @@ mod tests {
 
     fn tmp_accounts_dir(tag: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
-            "dpzalo_line_acc_{tag}_{}",
+            "dpchat_line_acc_{tag}_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&p);

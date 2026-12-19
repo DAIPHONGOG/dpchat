@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DPZalo — Cổng tải &amp; cập nhật nội bộ</title>
+  <title>DPChat — Cổng tải &amp; cập nhật nội bộ</title>
   <style>
     :root {
       --bg: #0b1220;
@@ -219,6 +219,22 @@
     }
     footer a { color: #8cb8ff; text-decoration: none; }
     footer a:hover { text-decoration: underline; }
+    .pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .pill-free {
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #7dd3fc;
+    }
+    .notice-bar {
+      margin-bottom: 10px;
+      color: #cbd5e1;
+      font-size: 13px;
+    }
   </style>
 </head>
 <body>
@@ -227,11 +243,14 @@
       <div class="brand">
         <div class="logo">DP</div>
         <div>
-          <h1>DPZalo Windows x64</h1>
-          <p>Cổng tải bộ cài &amp; cập nhật tự động nội bộ</p>
+          <h1>DPChat Windows x64</h1>
+          <p>Ứng dụng nhắn tin đa nền tảng (Zalo · LINE · Telegram) &amp; Cổng cập nhật tự động</p>
         </div>
       </div>
-      <span class="pill"><span class="dot"></span>Đã ký Ed25519</span>
+      <div class="pills">
+        <span class="pill pill-free">Dự án cá nhân · Miễn phí 100%</span>
+        <span class="pill"><span class="dot"></span>Đã ký Ed25519</span>
+      </div>
     </header>
 
     <section class="card" id="latest-card">
@@ -252,14 +271,18 @@
     </section>
 
     <footer>
-      API cập nhật: <a href="./latest.json">latest.json</a> ·
-      <a href="./releases.json">releases.json</a> ·
-      <a href="./SHA256SUMS.txt">SHA256SUMS.txt</a>
+      <div class="notice-bar">DPChat là <strong>dự án cá nhân phi thương mại</strong> và chia sẻ <strong>hoàn toàn miễn phí</strong> — không thu phí, không quảng cáo.</div>
+      <div>
+        <a href="/hub">← Kho Dự Án</a> ·
+        API cập nhật: <a href="./latest.json">latest.json</a> ·
+        <a href="./releases.json">releases.json</a> ·
+        <a href="./SHA256SUMS.txt">SHA256SUMS.txt</a>
+      </div>
     </footer>
   </div>
 
   <script>
-    const BASE = location.protocol === "file:" ? "https://khanhhuyen.store/dpzalo/" : "./";
+    const BASE = location.protocol === "file:" ? "https://khanhhuyen.store/dpchat/" : "./";
 
     function fmtSize(bytes) {
       if (!bytes) return "";
@@ -290,10 +313,10 @@
         const ver = latest.version || "";
         const tag = "v" + ver;
         const zipInfo = latest.platforms && latest.platforms["windows-x86_64-zip"];
-        const setupUrl = BASE + tag + "/DPZalo-Setup-x64.exe";
-        const zipUrl = BASE + tag + "/dpzalo-windows-x64.zip";
+        const setupUrl = BASE + tag + "/DPChat-Setup-x64.exe";
+        const zipUrl = BASE + tag + "/dpchat-windows-x64.zip";
 
-        document.getElementById("latest-ver").textContent = "DPZalo " + tag;
+        document.getElementById("latest-ver").textContent = "DPChat " + tag;
         document.getElementById("latest-meta").textContent =
           "Phát hành: " + fmtDate(latest.pub_date) + (zipInfo && zipInfo.size ? " · Gói cập nhật nhanh: " + fmtSize(zipInfo.size) : "");
         document.getElementById("latest-notes").textContent = latest.notes || "Bản cập nhật mới nhất.";
@@ -323,8 +346,8 @@
                 <p class="rel-body">${(r.body || "").replace(/</g, "&lt;")}</p>
               </div>
               <div class="rel-links">
-                <a class="link-sm" href="${BASE}${t}/DPZalo-Setup-x64.exe">Setup.exe</a>
-                <a class="link-sm" href="${BASE}${t}/dpzalo-windows-x64.zip">Portable.zip</a>
+                <a class="link-sm" href="${BASE}${t}/DPChat-Setup-x64.exe">Setup.exe</a>
+                <a class="link-sm" href="${BASE}${t}/dpchat-windows-x64.zip">Portable.zip</a>
               </div>
             </div>
           `;

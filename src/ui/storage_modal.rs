@@ -708,7 +708,7 @@ impl Render for StorageModalView {
                             ),
                     ),
             )
-            // Thanh Progress Bar 1: Cơ cấu dữ liệu DPZalo
+            // Thanh Progress Bar 1: Cơ cấu dữ liệu DPChat
             .child(
                 div()
                     .w_full()

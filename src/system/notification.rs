@@ -408,14 +408,14 @@ fn show(req: &NotificationRequest) {
 
     let open_lbl = crate::i18n::tr("Mở hội thoại", "Open chat");
     let mut n = Notification::new();
-    n.appname("DPZalo")
+    n.appname("DPChat")
         .summary(&req.title)
         .body(&req.body)
         .hint(Hint::Category("im.received".to_string()))
-        .hint(Hint::DesktopEntry("dpzalo".to_string()))
+        .hint(Hint::DesktopEntry("dpchat".to_string()))
         .id(req.dbus_id)
         // Đăng ký cả "default" (click trực tiếp vào body notification) và "open-thread"
-        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi DPZalo lên trước.
+        // (nút hành động) để bấm bất kỳ đâu cũng mở hội thoại và nổi DPChat lên trước.
         .action("default", open_lbl)
         .action("open-thread", open_lbl);
 
@@ -436,13 +436,13 @@ fn show(req: &NotificationRequest) {
     }
 }
 
-/// AppUserModelID cố định của DPZalo trên Windows (dùng chung cho HKCU registry,
+/// AppUserModelID cố định của DPChat trên Windows (dùng chung cho HKCU registry,
 /// shortcut Start Menu Inno Setup và Windows Toast notifications).
 #[cfg(target_os = "windows")]
-pub const WINDOWS_AUMID: &str = "local.dpzalo.desktop";
+pub const WINDOWS_AUMID: &str = "local.dpchat.desktop";
 
-/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.dpzalo.desktop`)
-/// với `DisplayName = "DPZalo"` + `IconUri` trỏ tới `dpzalo.png` và gọi
+/// Đăng ký AppUserModelID trong HKCU (`Software\Classes\AppUserModelId\me.dpchat.desktop`)
+/// với `DisplayName = "DPChat"` + `IconUri` trỏ tới `dpchat.png` và gọi
 /// `SetCurrentProcessExplicitAppUserModelID`. Không cần quyền quản trị, hoạt động cho cả
 /// bản cài đặt Setup lẫn bản Portable `.zip`.
 #[cfg(target_os = "windows")]
@@ -459,15 +459,29 @@ pub fn ensure_windows_aumid_registered() {
 
     let data_dir = super::window_state::shell_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
-    let icon_path = data_dir.join("dpzalo.png");
+    let icon_path = data_dir.join("dpchat.png");
     if !icon_path.is_file() {
-        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/dpzalo.png"));
+        let _ = std::fs::write(&icon_path, include_bytes!("../../assets/dpchat.png"));
+    }
+
+    /// Guard RAII đảm bảo `RegCloseKey` luôn được gọi khi thoát scope.
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` là `HKEY` hợp lệ do `RegCreateKeyExW` mở và chỉ đóng đúng một lần tại đây.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+            }
+        }
     }
 
     let subkey = to_wide(&format!(
         "Software\\Classes\\AppUserModelId\\{WINDOWS_AUMID}"
     ));
     let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `subkey` kết thúc bằng NUL hợp lệ, `&mut hkey` là con trỏ ghi hợp lệ trong suốt lời gọi Win32.
     let rc = unsafe {
         RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -482,12 +496,14 @@ pub fn ensure_windows_aumid_registered() {
         )
     };
     if rc == 0 && !hkey.is_null() {
+        let key_guard = RegKeyGuard(hkey);
         let set_sz = |name: &str, val: &str| {
             let wn = to_wide(name);
             let wv = to_wide(val);
+            // SAFETY: `key_guard.0` đang mở với `KEY_WRITE`; `wn` và `wv` là chuỗi UTF-16 kết thúc bằng NUL, độ dài byte khớp chính xác với `wv`.
             unsafe {
                 let _ = RegSetValueExW(
-                    hkey,
+                    key_guard.0,
                     wn.as_ptr(),
                     0,
                     REG_SZ,
@@ -496,16 +512,14 @@ pub fn ensure_windows_aumid_registered() {
                 );
             }
         };
-        set_sz("DisplayName", "DPZalo");
+        set_sz("DisplayName", "DPChat");
         if let Some(icon_str) = icon_path.to_str() {
             set_sz("IconUri", icon_str);
-        }
-        unsafe {
-            let _ = RegCloseKey(hkey);
         }
     }
 
     let aumid_w = to_wide(WINDOWS_AUMID);
+    // SAFETY: `aumid_w` là chuỗi UTF-16 kết thúc bằng NUL hợp lệ trong suốt lời gọi.
     unsafe {
         let _ = SetCurrentProcessExplicitAppUserModelID(aumid_w.as_ptr());
     }
@@ -521,7 +535,7 @@ fn show(req: &NotificationRequest) {
 
     let mut n = Notification::new();
     n.app_id(WINDOWS_AUMID)
-        .appname("DPZalo")
+        .appname("DPChat")
         .summary(&req.title)
         .body(&req.body);
 
@@ -542,7 +556,7 @@ fn show(req: &NotificationRequest) {
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn show(req: &NotificationRequest) {
     let _ = notify_rust::Notification::new()
-        .appname("DPZalo")
+        .appname("DPChat")
         .summary(&req.title)
         .body(&req.body)
         .show();
@@ -596,14 +610,14 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let accept_lbl = crate::i18n::t(lang, "Nghe máy", "Answer");
             let decline_lbl = crate::i18n::t(lang, "Từ chối", "Decline");
             let mut n = Notification::new();
-            n.appname("DPZalo")
+            n.appname("DPChat")
                 .summary(&title)
                 .body(body)
                 .id(INCOMING_CALL_NOTIF_ID)
                 .timeout(Timeout::Never)
                 .hint(Hint::Urgency(Urgency::Critical))
                 .hint(Hint::Category("call.incoming".to_string()))
-                .hint(Hint::DesktopEntry("dpzalo".to_string()))
+                .hint(Hint::DesktopEntry("dpchat".to_string()))
                 .hint(Hint::Resident(true))
                 .action("accept", accept_lbl)
                 .action("decline", decline_lbl);
@@ -651,7 +665,7 @@ pub fn notify_incoming_call(call_id: String, caller: String, video: bool, is_gro
             let mut n = notify_rust::Notification::new();
             #[cfg(target_os = "windows")]
             n.app_id(WINDOWS_AUMID);
-            n.appname("DPZalo")
+            n.appname("DPChat")
                 .summary(&title)
                 .body(body);
             #[cfg(target_os = "windows")]
@@ -684,7 +698,7 @@ pub fn close_incoming_call_notification() {
             use notify_rust::{Notification, Timeout};
             // Gửi replace nhanh với timeout 1ms để đóng sạch banner Critical trên mọi DE.
             let _ = Notification::new()
-                .appname("DPZalo")
+                .appname("DPChat")
                 .id(INCOMING_CALL_NOTIF_ID)
                 .summary("")
                 .body("")

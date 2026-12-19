@@ -10,6 +10,7 @@ pub mod screenshot;
 pub mod single_instance;
 pub mod sound;
 pub mod voice;
+pub mod voice_recorder;
 pub mod tray;
 pub mod updater;
 pub mod window_state;
@@ -37,6 +38,7 @@ pub fn is_quitting() -> bool {
 pub const STARTUP_GRACE_MS: i64 = 1_500;
 
 static BOOT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 pub(crate) fn unix_ms() -> i64 {
     std::time::SystemTime::now()
@@ -45,7 +47,21 @@ pub(crate) fn unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Đánh dấu thời điểm tiến trình bắt đầu chạy ngay đầu `main()` để đo hiệu năng khởi động `[perf]`.
+pub fn mark_process_start() {
+    let _ = PROCESS_START.get_or_init(std::time::Instant::now);
+}
+
+/// Số mili-giây đã trôi qua kể từ lúc tiến trình khởi chạy (`mark_process_start`).
+pub fn boot_elapsed_ms() -> u64 {
+    PROCESS_START
+        .get()
+        .map(|t0| t0.elapsed().as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub fn note_boot() {
+    let _ = PROCESS_START.get_or_init(std::time::Instant::now);
     BOOT_MS.store(unix_ms(), std::sync::atomic::Ordering::SeqCst);
 }
 
@@ -94,6 +110,8 @@ pub fn ensure_bundled_emoji_assets_in(dir: &std::path::Path) {
 /// Bộ quản lý tích hợp desktop shell thuần Rust.
 pub struct SystemManager;
 
+static WINDOW_FOCUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl SystemManager {
     /// Khởi tạo notification, sounds, emoji assets, desktop entry (appicon) và system tray.
     pub fn install(event_tx: EventTx) {
@@ -120,7 +138,12 @@ impl SystemManager {
     }
 
     pub fn set_window_focused(focused: bool) {
+        WINDOW_FOCUSED.store(focused, std::sync::atomic::Ordering::Relaxed);
         tray::set_window_focused(focused);
+    }
+
+    pub fn is_window_focused() -> bool {
+        WINDOW_FOCUSED.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Lưu hình học cửa sổ GPUI (logical size & maximized state) — tự bỏ qua nếu là cửa sổ login.
@@ -158,7 +181,7 @@ pub fn should_start_hidden(start_minimized: bool, has_session: bool, tray_availa
 
 pub fn startup_window_plan() -> StartupWindowPlan {
     let dir = window_state::shell_data_dir();
-    let has_saved_session = std::fs::read_to_string(dir.join("session.json"))
+    let has_zalo_session = std::fs::read_to_string(dir.join("session.json"))
         .ok()
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
         .map(|v| {
@@ -176,6 +199,48 @@ pub fn startup_window_plan() -> StartupWindowPlan {
             !uid.is_empty() && (!cookies.is_empty() || !enc.is_empty())
         })
         .unwrap_or(false);
+
+    let line_root = dir.join("platforms").join("line");
+    let has_line_session = {
+        let check_line_sess = |p: std::path::PathBuf| -> bool {
+            std::fs::read_to_string(p)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| {
+                    v.get("auth_token")
+                        .and_then(|x| x.as_str())
+                        .map(|s| !s.trim().is_empty())
+                })
+                .unwrap_or(false)
+        };
+        if check_line_sess(line_root.join("session.json")) {
+            true
+        } else {
+            // Kiểm tra phiên đang hoạt động trong đa tài khoản LINE (`accounts.json`)
+            std::fs::read_to_string(line_root.join("accounts.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                .and_then(|v| {
+                    let active_mid = v.get("active_mid")?.as_str()?.trim().to_string();
+                    let accs = v.get("accounts")?.as_array()?;
+                    let dir_rel = accs.iter().find_map(|a| {
+                        if a.get("mid")?.as_str()?.trim() == active_mid {
+                            a.get("dir_rel")?.as_str().map(str::to_string)
+                        } else {
+                            None
+                        }
+                    })?;
+                    let target = if dir_rel == "." || dir_rel.is_empty() {
+                        line_root.join("session.json")
+                    } else {
+                        line_root.join(dir_rel).join("session.json")
+                    };
+                    Some(check_line_sess(target))
+                })
+                .unwrap_or(false)
+        }
+    };
+    let has_saved_session = has_zalo_session || has_line_session;
 
     let settings = window_state::load_shell_settings(&dir);
     let bg_rgba = if settings.theme == "light" {
@@ -274,9 +339,17 @@ mod tests {
     }
 
     #[test]
+    fn process_boot_clock_initializes_and_ticks() {
+        mark_process_start();
+        let a = boot_elapsed_ms();
+        let b = boot_elapsed_ms();
+        assert!(b >= a);
+    }
+
+    #[test]
     fn bundled_emoji_assets_extract_cleanly_to_fresh_dir() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-emoji-extract-test-{}-{}",
+            "dpchat-emoji-extract-test-{}-{}",
             std::process::id(),
             unix_ms()
         ));

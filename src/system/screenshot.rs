@@ -1,7 +1,7 @@
 //! Chụp ảnh màn hình native trên Windows (GDI + Win32 Overlay):
 //! - Hỗ trợ chụp vùng chọn cục bộ (kéo chuột khoanh vùng trên toàn bộ không gian đa màn hình).
 //! - Hỗ trợ chụp 1 màn hình cụ thể hoặc tất cả màn hình.
-//! - Tuỳ chọn ẩn cửa sổ DPZalo trước khi chụp rồi tự động hiện lại (kể cả khi bấm Esc huỷ).
+//! - Tuỳ chọn ẩn cửa sổ DPChat trước khi chụp rồi tự động hiện lại (kể cả khi bấm Esc huỷ).
 //! - Xuất chuẩn `.jpg` (chất lượng 92%) và trả về bộ đệm RGBA để sao chép ngay vào Clipboard.
 
 use std::path::{Path, PathBuf};
@@ -51,9 +51,10 @@ pub enum CaptureOutcome {
     Cancelled,
 }
 
-/// Lấy `HWND` cửa sổ đang hoạt động của DPZalo ngay trên luồng giao diện trước khi đẩy sang worker.
+/// Lấy `HWND` cửa sổ đang hoạt động của DPChat ngay trên luồng giao diện trước khi đẩy sang worker.
 pub fn capture_active_window_hwnd() -> isize {
     #[cfg(target_os = "windows")]
+    // SAFETY: `GetActiveWindow` và `GetForegroundWindow` là API Win32 chỉ đọc HWND hiện tại, không giải tham chiếu con trỏ ngoài.
     unsafe {
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
@@ -172,9 +173,9 @@ pub fn crop_bgra_to_rgb_and_rgba(
     Ok((rgb, rgba))
 }
 
-/// Lưu dữ liệu RGB ra tệp `.jpg` chất lượng 92% trong thư mục tạm của DPZalo và dọn ảnh cũ >24h.
+/// Lưu dữ liệu RGB ra tệp `.jpg` chất lượng 92% trong thư mục tạm của DPChat và dọn ảnh cũ >24h.
 fn save_rgb_as_jpg(rgb: &[u8], width: u32, height: u32) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("dpzalo-screenshots");
+    let dir = std::env::temp_dir().join("dpchat-screenshots");
     std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
     cleanup_old_screenshots(&dir, Duration::from_secs(24 * 3600));
 
@@ -182,7 +183,7 @@ fn save_rgb_as_jpg(rgb: &[u8], width: u32, height: u32) -> Result<PathBuf, Strin
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let path = dir.join(format!("DPZalo_Capture_{stamp}.jpg"));
+    let path = dir.join(format!("DPChat_Capture_{stamp}.jpg"));
 
     let mut file = std::fs::File::create(&path)
         .map_err(|e| format!("Không tạo được tệp ảnh chụp: {e}"))?;
@@ -247,7 +248,7 @@ mod win32_impl {
         WS_POPUP, WS_VISIBLE,
     };
 
-    /// Guard RAII đảm bảo cửa sổ DPZalo luôn được hiện lại khi kết thúc hoặc huỷ chụp.
+    /// Guard RAII đảm bảo cửa sổ DPChat luôn được hiện lại khi kết thúc hoặc huỷ chụp.
     struct WindowHideGuard {
         hwnd: HWND,
         hidden: bool,
@@ -257,6 +258,7 @@ mod win32_impl {
         fn hide_if_needed(hide: bool, raw_hwnd: isize) -> Self {
             let hwnd = raw_hwnd as HWND;
             if hide && !hwnd.is_null() {
+                // SAFETY: Kiểm tra `IsWindow` trước khi gọi `ShowWindow` trên HWND đã chụp từ cửa sổ chính.
                 unsafe {
                     if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 {
                         ShowWindow(hwnd, SW_HIDE);
@@ -279,6 +281,7 @@ mod win32_impl {
     impl Drop for WindowHideGuard {
         fn drop(&mut self) {
             if self.hidden && !self.hwnd.is_null() {
+                // SAFETY: `self.hwnd` đã được xác nhận hợp lệ khi ẩn; Win32 bỏ qua an toàn nếu cửa sổ đã đóng trong lúc chờ.
                 unsafe {
                     ShowWindow(self.hwnd, SW_SHOW);
                     SetForegroundWindow(self.hwnd);
@@ -316,6 +319,7 @@ mod win32_impl {
         }
 
         let mut list: Vec<MonitorInfo> = Vec::new();
+        // SAFETY: `EnumDisplayMonitors` gọi đồng bộ `enum_proc` trong phạm vi hàm này nên `&mut list` luôn hợp lệ và không alias.
         unsafe {
             EnumDisplayMonitors(
                 null_mut(),
@@ -388,6 +392,7 @@ mod win32_impl {
     }
 
     fn virtual_screen_rect() -> Result<(i32, i32, u32, u32), String> {
+        // SAFETY: `GetSystemMetrics` chỉ truy vấn hằng số thông số màn hình Win32, không nhận con trỏ.
         unsafe {
             let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
             let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -405,6 +410,7 @@ mod win32_impl {
         if width == 0 || height == 0 {
             return Err("Kích thước vùng chụp không hợp lệ".to_string());
         }
+        // SAFETY: Mọi handle GDI (`screen_dc`, `mem_dc`, `bmp`, `old`) đều được kiểm tra null và giải phóng đầy đủ trước khi thoát; `buf` cấp phát đủ `width * height * 4` byte cho `GetDIBits` 32bpp.
         unsafe {
             let screen_dc = GetDC(null_mut());
             if screen_dc.is_null() {
@@ -484,6 +490,12 @@ mod win32_impl {
     }
 
     impl DibSurface {
+        /// Tạo memory DC và DIB section 32bpp top-down.
+        ///
+        /// # Safety
+        ///
+        /// - `ref_dc` phải là `HDC` hợp lệ còn sống trong suốt lời gọi.
+        /// - Nếu `src_bgra` là `Some(src)`, độ dài `src` phải đạt tối thiểu `width * height * 4` byte.
         unsafe fn create_from_bgra(
             ref_dc: HDC,
             width: u32,
@@ -512,6 +524,9 @@ mod win32_impl {
             let mut bits: *mut c_void = null_mut();
             let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp as _);
+                }
                 DeleteDC(dc);
                 return Err("CreateDIBSection cho lớp phủ thất bại".to_string());
             }
@@ -536,6 +551,7 @@ mod win32_impl {
 
     impl Drop for DibSurface {
         fn drop(&mut self) {
+            // SAFETY: `self.dc`, `self.bmp`, `self.old` được tạo đồng bộ bởi `create_from_bgra` và giải phóng theo đúng thứ tự GDI (bỏ chọn bitmap trước khi xoá bitmap và DC).
             unsafe {
                 if !self.dc.is_null() {
                     SelectObject(self.dc, self.old);
@@ -583,9 +599,10 @@ mod win32_impl {
         bgra: &[u8],
     ) -> Result<Option<(u32, u32, u32, u32)>, String> {
         static REGISTER_ONCE: Once = Once::new();
-        let class_name = utf16_null("DPZaloScreenshotOverlay");
-        let title = utf16_null("DPZalo Screenshot");
+        let class_name = utf16_null("DPChatScreenshotOverlay");
+        let title = utf16_null("DPChat Screenshot");
 
+        // SAFETY: Đăng ký class cửa sổ Win32 1 lần, tạo và giải phóng `screen_dc` + 3 `DibSurface` RAII, đồng thời giữ `Box<OverlayState>` sống trọn vòng đời message loop trước khi huỷ cửa sổ.
         unsafe {
             let hinst = GetModuleHandleW(null());
             REGISTER_ONCE.call_once(|| {

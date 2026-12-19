@@ -1045,7 +1045,7 @@ impl Render for ProfileModalView {
                                                 });
                                             })
                                             .child(icon(IconKind::Settings, 13.5, pal.muted))
-                                            .child(t(lang, "Thiết lập DPZalo", "DPZalo Settings")),
+                                            .child(t(lang, "Thiết lập DPChat", "DPChat Settings")),
                                     )
                                     .child(
                                         div()

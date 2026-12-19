@@ -1871,7 +1871,7 @@ impl ComposerFmt {
                     if let Some(&lm) = self.line_lists.get(&line_idx) {
                         let (list_mode, depth) = unpack_line_list(lm);
                         // Tương thích Zalo: `lst_N` + `ind_{depth+1}` (mỗi cấp 16px,
-                        // ind_1..ind_5) — parser nhận tin của chính DPZalo hiểu sẵn (rtf.rs).
+                        // ind_1..ind_5) — parser nhận tin của chính DPChat hiểu sẵn (rtf.rs).
                         let st = if depth > 0 {
                             format!("lst_{list_mode},ind_{}", depth + 1)
                         } else {

@@ -1,0 +1,25 @@
+[package]
+name = "telegram-app"
+version = "0.1.0"
+edition = "2021"
+description = "DPChat Pure Rust Telegram MTProto 2.0 engine (grammers 0.12 + SQLite)"
+license = "GPL-3.0-only"
+
+[features]
+default = ["vendored-openssl"]
+vendored-openssl = ["rusqlite/bundled-sqlcipher-vendored-openssl"]
+pure-rust = ["rusqlite/bundled"]
+
+[dependencies]
+base64 = "0.22"
+grammers-client = { version = "0.12", default-features = false, features = ["fs"] }
+grammers-mtsender = "0.12"
+grammers-session = { version = "0.12", default-features = false, features = ["serde"] }
+grammers-tl-types = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+qrcodegen = "1.8"
+ring = "0.17"
+rusqlite = { version = "0.32" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs"] }

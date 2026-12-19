@@ -24,9 +24,12 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 #[cfg(not(test))]
-const KEYRING_SERVICE: &str = "local.dpzalo.vault";
+const KEYRING_SERVICE: &str = "local.dpchat.vault";
+#[cfg(not(test))]
+const LEGACY_KEYRING_SERVICE: &str = "local.dpzalo.vault";
 #[cfg(not(test))]
 const MASTER_KEY_USER: &str = "master_key_v1";
+// Giữ cố định salt định dạng kho v1 để giải mã liền mạch 100% DB SQLCipher & session.json nâng cấp từ DPZalo.
 const HKDF_SALT: &[u8] = b"dpzalo-vault-v1";
 const ARGON2_PREFIX: &str = "argon2id$";
 
@@ -55,7 +58,8 @@ pub fn allow_unencrypted_storage() -> bool {
         return true;
     }
     #[cfg(not(test))]
-    if std::env::var("DPZALO_ALLOW_UNENCRYPTED_STORAGE")
+    if std::env::var("DPCHAT_ALLOW_UNENCRYPTED_STORAGE")
+        .or_else(|_| std::env::var("DPZALO_ALLOW_UNENCRYPTED_STORAGE"))
         .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
         .unwrap_or(false)
     {
@@ -142,6 +146,7 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
+        // SAFETY: `b` là tham chiếu khả biến hợp lệ trỏ tới phần tử `u8` căn chỉnh thuộc `buf`, ghi volatile để compiler không tối ưu bỏ thao tác xoá khoá bí mật.
         unsafe {
             std::ptr::write_volatile(b, 0);
         }
@@ -193,7 +198,21 @@ pub fn try_load_or_create_master_key() -> Result<[u8; 32], String> {
         let key = load_or_create_master_key_with(
             || match entry.get_password() {
                 Ok(hex) => Ok(Some(hex)),
-                Err(keyring::Error::NoEntry) => Ok(None),
+                Err(keyring::Error::NoEntry) => {
+                    // Nếu máy nâng cấp từ DPZalo sang DPChat: tự kế thừa nguyên vẹn `master_key_v1`
+                    // từ `local.dpzalo.vault` sang `local.dpchat.vault` để giữ 100% phiên & DB Zalo.
+                    if let Ok(legacy_entry) =
+                        keyring::Entry::new(LEGACY_KEYRING_SERVICE, MASTER_KEY_USER)
+                    {
+                        if let Ok(legacy_hex) = legacy_entry.get_password() {
+                            if decode_hex(&legacy_hex).map(|v| v.len() == 32).unwrap_or(false) {
+                                let _ = entry.set_password(&legacy_hex);
+                                return Ok(Some(legacy_hex));
+                            }
+                        }
+                    }
+                    Ok(None)
+                }
                 Err(e) => Err(e.to_string()),
             },
             |hex_fresh| entry.set_password(hex_fresh).map_err(|e| e.to_string()),

@@ -12,6 +12,7 @@ impl SystemAuth {
     /// Chụp HWND ngay trên luồng giao diện trước khi chuyển tác vụ sang worker.
     pub fn capture() -> Self {
         Self {
+            // SAFETY: `GetActiveWindow` là lời gọi Win32 không nhận con trỏ và chỉ trả về HWND của luồng hiện tại (hoặc null).
             #[cfg(target_os = "windows")]
             hwnd: unsafe {
                 windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow().0 as isize
@@ -33,18 +34,35 @@ impl NativeAuth for SystemAuth {
         };
         use windows_future::IAsyncOperation;
 
-        if self.hwnd == 0 || unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        /// Guard RAII đảm bảo `RoUninitialize` luôn chạy cân bằng với `RoInitialize` trên cùng worker thread.
+        struct WinRtGuard;
+        impl Drop for WinRtGuard {
+            fn drop(&mut self) {
+                // SAFETY: `WinRtGuard` chỉ được tạo ngay sau khi `RoInitialize` trả về `Ok(())` trên chính luồng này.
+                unsafe { RoUninitialize() };
+            }
+        }
+
+        if self.hwnd == 0 {
             return false;
         }
+        // SAFETY: Khởi tạo WinRT MTA trên luồng worker nền; `WinRtGuard` đảm bảo gọi `RoUninitialize` khi thoát hàm.
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+            return false;
+        }
+        let _winrt = WinRtGuard;
+
         // Dùng API desktop có cửa sổ cha. Chờ kết quả trên cùng worker đã khởi tạo WinRT.
         let result = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()
-            .and_then(|verifier| unsafe {
-                verifier.RequestVerificationForWindowAsync::<IAsyncOperation<UserConsentVerificationResult>>(
-                    HWND(self.hwnd as *mut _), &HSTRING::from("DPZalo"),
-                )
+            .and_then(|verifier| {
+                // SAFETY: WinRT đã khởi tạo trên luồng hiện tại, `self.hwnd` khác 0 và `HSTRING` hợp lệ trong suốt lời gọi.
+                unsafe {
+                    verifier.RequestVerificationForWindowAsync::<IAsyncOperation<UserConsentVerificationResult>>(
+                        HWND(self.hwnd as *mut _), &HSTRING::from("DPChat"),
+                    )
+                }
             })
             .and_then(|operation| operation.join());
-        unsafe { RoUninitialize() };
         matches!(result, Ok(UserConsentVerificationResult::Verified))
     }
 }
@@ -58,8 +76,10 @@ impl NativeAuth for SystemAuth {
         use objc2_local_authentication::{LAContext, LAPolicy};
 
         // Mỗi lần mở khoá dùng một LAContext mới, chỉ nhận kết quả từ callback này.
+        // SAFETY: `LAContext::new` tạo instance Objective-C hợp lệ thuộc quyền sở hữu của hàm này.
         let context = unsafe { LAContext::new() };
         let policy = LAPolicy::DeviceOwnerAuthentication;
+        // SAFETY: `context` hợp lệ và chưa bị invalidate; `policy` là hằng số hợp lệ của LocalAuthentication.
         if unsafe { context.canEvaluatePolicy_error(policy) }.is_err() {
             return false;
         }
@@ -67,16 +87,18 @@ impl NativeAuth for SystemAuth {
         let reply = RcBlock::new(move |ok: Bool, _: *mut NSError| {
             let _ = tx.send(ok.as_bool());
         });
+        // SAFETY: `context`, `NSString` và `RcBlock` đều hợp lệ; `RcBlock` được giữ sống qua retain count của ObjC runtime.
         unsafe {
             context.evaluatePolicy_localizedReason_reply(
                 policy,
-                &NSString::from_str("Unlock DPZalo"),
+                &NSString::from_str("Unlock DPChat"),
                 &reply,
             );
         }
         let ok = rx
             .recv_timeout(std::time::Duration::from_secs(90))
             .unwrap_or(false);
+        // SAFETY: Kết thúc phiên xác thực cục bộ và huỷ yêu cầu còn treo trên `context` trước khi drop.
         unsafe { context.invalidate() };
         ok
     }
@@ -114,7 +136,7 @@ async fn polkit() -> zbus::Result<bool> {
         proxy
             .call(
                 "CheckAuthorization",
-                &(&subject, "local.dpzalo.app.unlock", &details, flags, ""),
+                &(&subject, "local.dpchat.app.unlock", &details, flags, ""),
             )
             .await
     };

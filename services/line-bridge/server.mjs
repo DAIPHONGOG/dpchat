@@ -50,7 +50,7 @@ async function readJsonBody(req) {
 
 function checkAuth(req, res) {
   if (!BRIDGE_TOKEN) return true;
-  const tok = String(req.headers["x-dpzalo-bridge-token"] || "").trim();
+  const tok = String(req.headers["x-dpchat-bridge-token"] || "").trim();
   if (tok !== BRIDGE_TOKEN) {
     sendJson(res, 401, { ok: false, error: "Invalid bridge token" });
     return false;
@@ -457,6 +457,6 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`[line-bridge] DPZalo LINE Bridge listening on http://${HOST}:${PORT}`);
+  console.log(`[line-bridge] DPChat LINE Bridge listening on http://${HOST}:${PORT}`);
   tryRestoreOnBoot();
 });

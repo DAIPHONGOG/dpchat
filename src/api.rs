@@ -29,7 +29,7 @@ static SHARED: OnceLock<Shared> = OnceLock::new();
 fn shared() -> &'static Shared {
     SHARED.get_or_init(|| {
         let dir =
-            zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("dpzalo"));
+            zalo_app::default_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("dpchat"));
         let (tx, rx) = unbounded_channel();
         let shell_tx = tx.clone();
         let core = AppCore::new(dir, tx).expect("khoi tao AppCore that bai");
@@ -635,6 +635,19 @@ pub async fn restore() -> Value {
     tokio::spawn(async move { core().session_status().await })
         .await
         .unwrap_or_else(|_| serde_json::json!({"logged_in": false}))
+}
+
+/// Khôi phục phiên + mở SQLite cục bộ ngay lập tức mà chưa bật WebSocket realtime,
+/// để UI hiện danh sách hội thoại trong vài mili-giây trong khi NUC handover chạy song song.
+pub async fn restore_local_only() -> Value {
+    tokio::spawn(async move { core().session_status_with_live(false).await })
+        .await
+        .unwrap_or_else(|_| serde_json::json!({"logged_in": false}))
+}
+
+/// Bật WebSocket realtime + silent sync + validate phiên sau khi handover NUC đã hoàn tất.
+pub fn start_live_after_restore(uid: String) {
+    core().start_live_after_restore(uid);
 }
 
 pub async fn qr_start() -> Result<String, String> {
@@ -1804,7 +1817,7 @@ pub fn message_from_row(v: &Value) -> Message {
                 ..Default::default()
             });
         }
-        // `share.file` (nhận từ Zalo khác) và `chat.file` (DPZalo tự gửi qua
+        // `share.file` (nhận từ Zalo khác) và `chat.file` (DPChat tự gửi qua
         // upload) cùng shape content `{href, title, params}` — trước đây thiếu
         // `chat.file` → rơi text thô "[Tệp]". `chat.video` đi nhánh media trên.
         "share.file" | "chat.file" => {
@@ -2659,7 +2672,7 @@ pub fn update_thread_msg_cache(tid: &str, msgs: &[Message]) {
     let start = msgs.len().saturating_sub(THREAD_MSG_CACHE_MAX_LEN);
     let tail = &msgs[start..];
     if let Ok(mut map) = thread_msg_cache().lock() {
-        if map.len() >= 16 && !map.contains_key(tid) {
+        if map.len() >= 8 && !map.contains_key(tid) {
             map.clear();
         }
         map.insert(tid.to_string(), tail.to_vec());
@@ -2717,7 +2730,7 @@ pub fn prewarm_older(tid: String, before_ts: i64) {
         let mut out: Vec<Message> = vals.iter().map(message_from_row).collect();
         out.sort_by_key(|m| m.ts);
         if let Ok(mut map) = older_page_cache().lock() {
-            if map.len() >= 16 {
+            if map.len() >= 4 {
                 map.clear();
             }
             map.insert((tid, before_ts), out);
@@ -2754,6 +2767,35 @@ pub fn prewarm_top_threads(tids: Vec<String>) {
 /// Xoá toàn bộ cache trong RAM của tầng UI/API khi đăng xuất hoặc đổi tài khoản.
 pub fn shrink_db_memory() {
     core().db.shrink_memory();
+}
+
+/// Thu gọn các cache phụ theo hội thoại khi app nhàn rỗi hoặc dọn RAM:
+/// giữ lại đúng hội thoại đang mở (`keep_tid`), xả các phòng khác và `older_page_cache`.
+pub fn trim_aux_caches(keep_tid: Option<&str>) {
+    if let Ok(mut map) = older_page_cache().lock() {
+        map.clear();
+    }
+    if let Ok(mut map) = thread_media_cache().lock() {
+        if let Some(kt) = keep_tid.filter(|s| !s.is_empty()) {
+            map.retain(|k, _| k == kt);
+        } else {
+            map.clear();
+        }
+    }
+    if let Ok(mut map) = thread_msg_cache().lock() {
+        if map.len() > 3 {
+            if let Some(kt) = keep_tid.filter(|s| !s.is_empty()) {
+                map.retain(|k, _| k == kt);
+            } else {
+                map.clear();
+            }
+        }
+    }
+    if let Ok(mut map) = image_cache().lock() {
+        if map.len() > 128 {
+            map.clear();
+        }
+    }
 }
 
 pub fn clear_all_caches() {
@@ -4328,6 +4370,44 @@ pub fn recalled_messages_page(before_ts: Option<i64>, limit: usize) -> (Vec<Hidd
     (items, total)
 }
 
+/// Dừng kết nối WebSocket Zalo trên PC ngay lập tức (dùng trước khi bàn giao ca gác sang Intel NUC).
+pub fn stop_live_now() {
+    core().stop_live_public();
+}
+
+/// Xuất bản chụp phiên Zalo đang sống trong RAM (`uid`, `cookies`, `zpw_ws`) để mã hoá gửi sang NUC LAN.
+pub fn export_zalo_vault_session() -> Option<(String, String, Vec<String>)> {
+    core().export_vault_session_snapshot()
+}
+
+/// Hợp nhất tin nhắn Zalo thu hồi kéo về từ Trạm Intel NUC 24/7 vào SQLite Zalo trên PC.
+#[allow(clippy::too_many_arguments)]
+pub fn upsert_zalo_recalled_from_vault(
+    thread_id: &str,
+    mine: bool,
+    sender: &str,
+    sender_uid: &str,
+    ts: i64,
+    msg_id: &str,
+    cli_msg_id: &str,
+    orig_type: &str,
+    orig_text: &str,
+    orig_content: &str,
+) -> bool {
+    core().db.upsert_recalled_from_vault(
+        thread_id,
+        mine,
+        sender,
+        sender_uid,
+        ts,
+        msg_id,
+        cli_msg_id,
+        orig_type,
+        orig_text,
+        orig_content,
+    )
+}
+
 pub fn thread_interaction_stats() -> HashMap<String, ThreadInteractionStat> {
     core()
         .thread_interaction_stats()
@@ -4642,6 +4722,17 @@ pub async fn send_file_with_caption(tid: &str, path: &str, caption: &str) -> Res
     res
 }
 
+pub async fn send_voice_m4a(tid: &str, path: &str, duration_ms: u64) -> Result<(), String> {
+    let res = core()
+        .send_voice_m4a(tid, path, duration_ms)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        invalidate_thread_msg_cache(tid);
+    }
+    res
+}
+
 pub async fn send_file_with_options(
     tid: &str,
     path: &str,
@@ -4825,6 +4916,14 @@ pub fn last_auto_sync_ts() -> i64 {
         .setting("last_auto_sync_ts")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0)
+}
+
+/// Kích hoạt đồng bộ bù im lặng cho tài khoản Zalo đang đăng nhập (nếu được bật và hết cooldown).
+pub fn trigger_silent_startup_sync(reason: &'static str) {
+    let c = shared().core.clone();
+    if let Some(uid) = c.current_uid() {
+        zalo_app::sync::spawn_silent_startup_sync(c, uid, reason);
+    }
 }
 
 pub async fn sync_cancel() -> Result<Value, String> {
@@ -5680,7 +5779,7 @@ pub async fn media(tid: &str) -> Media {
         .collect();
     let media = Media { photos, files, links };
     if let Ok(mut map) = thread_media_cache().lock() {
-        if map.len() >= 12 && !map.contains_key(tid) {
+        if map.len() >= 3 && !map.contains_key(tid) {
             map.clear();
         }
         map.insert(tid.to_string(), media.clone());
@@ -6155,7 +6254,7 @@ pub struct RecentSticker {
     pub kind: i64,
 }
 
-/// File `dpzalo-packs.json` v2: bộ đã lưu + sticker gần đây.
+/// File `dpchat-packs.json` v2: bộ đã lưu + sticker gần đây.
 /// Bản cũ là mảng `Vec<StickerPack>` — `packs_file_from_json` đọc được cả hai.
 #[derive(Clone, PartialEq, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct PacksFile {
@@ -6165,7 +6264,7 @@ pub struct PacksFile {
     pub recent: Vec<RecentSticker>,
 }
 
-/// Parse nội dung `dpzalo-packs.json`: chấp nhận mảng cũ (chỉ packs) hoặc
+/// Parse nội dung `dpchat-packs.json`: chấp nhận mảng cũ (chỉ packs) hoặc
 /// object v2 (`{packs, recent}`). Trả `None` khi file rỗng/hỏng hoàn toàn.
 pub fn packs_file_from_json(txt: &str) -> Option<PacksFile> {
     let v = serde_json::from_str::<Value>(txt).ok()?;
@@ -6203,11 +6302,11 @@ fn valid_packs(packs: Vec<StickerPack>) -> Vec<StickerPack> {
 fn packs_file() -> Option<std::path::PathBuf> {
     if let Some(st) = SHARED.get() {
         let dir = st.core.account_data_dir();
-        return Some(dir.join("dpzalo-packs.json"));
+        return Some(dir.join("dpchat-packs.json"));
     }
     zalo_app::default_data_dir()
         .ok()
-        .map(|d| d.join("dpzalo-packs.json"))
+        .map(|d| d.join("dpchat-packs.json"))
 }
 
 fn read_packs_file() -> PacksFile {
@@ -7357,7 +7456,7 @@ fn map_candidates() -> Vec<std::path::PathBuf> {
         if let Some(d) = exe.parent() {
             out.push(d.join("ui/assets/emoji-map.json"));
             if let Some(p) = d.parent() {
-                out.push(p.join("share/dpzalo/ui/assets/emoji-map.json"));
+                out.push(p.join("share/dpchat/ui/assets/emoji-map.json"));
                 out.push(p.join("ui/assets/emoji-map.json"));
             }
         }
@@ -8531,14 +8630,14 @@ mod tests {
     #[test]
     fn thread_parse_member_count_and_group_flags() {
         let v = json!({
-            "id": "2000000000000000001", "name": "Dự án DPZalo", "last": "họp lúc 9h",
+            "id": "2000000000000000001", "name": "Dự án DPChat", "last": "họp lúc 9h",
             "group": true, "member": 7, "unread": 2, "lastTs": 1,
             "pinned": false, "muted": false, "hidden": false,
         });
         let t = thread_from_value(&v, &[], &[]);
         assert!(t.group);
         assert_eq!(t.member, 7, "sĩ số persist phải đi tới header nhóm");
-        assert_eq!(t.name, "Dự án DPZalo");
+        assert_eq!(t.name, "Dự án DPChat");
         assert!(!t.oa && !t.cloud && !t.derived);
         // Ghim theo prefix `g` cho nhóm (server pin list dùng `g<gid>`).
         let t = thread_from_value(&v, &["g2000000000000000001".to_string()], &[]);

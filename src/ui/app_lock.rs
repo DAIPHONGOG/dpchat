@@ -164,7 +164,7 @@ fn native_unlock(store: &Entity<AppStore>, cx: &mut App) {
             // không bao giờ đụng `RPC_E_CHANGED_MODE` với các thread COM STA trong Tokio blocking pool.
             let (tx, rx) = tokio::sync::oneshot::channel();
             if std::thread::Builder::new()
-                .name("dpzalo-native-auth".into())
+                .name("dpchat-native-auth".into())
                 .spawn(move || {
                     let _ = tx.send(auth.verify());
                 })
@@ -321,8 +321,8 @@ pub fn render(
             "Unable to load PIN settings",
         ),
         Mode::ConfirmLogout => t(lang, "Đăng xuất và xoá PIN?", "Log out and remove PIN?"),
-        Mode::Loading => "DPZalo",
-        _ => t(lang, "DPZalo đã khoá", "DPZalo is locked"),
+        Mode::Loading => "DPChat",
+        _ => t(lang, "DPChat đã khoá", "DPChat is locked"),
     };
     let mut card = div()
         .flex()

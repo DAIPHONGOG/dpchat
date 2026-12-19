@@ -586,12 +586,12 @@ impl MediaTransport {
 
     /// Bật extension RTP video 5 word (ID 3/5/12/13) khớp client iPhone thật.
     pub fn enable_group_video_ext(&self) {
-        self.packetizer.lock().unwrap().enable_group_video_ext();
+        self.packetizer.lock().unwrap_or_else(|e| e.into_inner()).enable_group_video_ext();
     }
 
     /// Địa chỉ RTCP riêng (`callSetting.servers[*].rtcpaddr`).
     pub fn set_rtcp_addr(&self, addr: SocketAddr) {
-        *self.rtcp_addr.lock().unwrap() = Some(addr);
+        *self.rtcp_addr.lock().unwrap_or_else(|e| e.into_inner()) = Some(addr);
     }
 
     fn rtcp_target(&self) -> SocketAddr {
@@ -608,7 +608,7 @@ impl MediaTransport {
     }
 
     fn protect(&self, rtp: &[u8], roc: u32) -> Result<Vec<u8>> {
-        let local = self.local.lock().unwrap().clone();
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if self.null_auth.load(Ordering::Relaxed) {
             local.protect_unauth(rtp, roc)
         } else if self.active_tag4.load(Ordering::Relaxed) {
@@ -643,7 +643,7 @@ impl MediaTransport {
     /// Đăng ký các ứng viên khóa SRTP hợp lệ từ `session` và `srtpKey` (nếu có) để tự dò khi đối phương
     /// dùng `srtpKey` riêng, giải mã base64, offset khác trong chuỗi 152 ký tự hoặc tag 4-byte HMAC-SHA1-32.
     pub fn register_session_candidates(&self, session: &str, extra_key: Option<&str>) {
-        let mut cands = self.rx_candidates.lock().unwrap();
+        let mut cands = self.rx_candidates.lock().unwrap_or_else(|e| e.into_inner());
         let mut push_blob = |label: &str, blob: &str| {
             if let Ok(k) = SrtpKey::from_session_blob(blob) {
                 cands.push((label.to_string(), k));
@@ -679,9 +679,9 @@ impl MediaTransport {
     /// Đặt key/SSRC nhận từ đối phương (1-1).
     pub fn set_remote(&self, remote_session: &str, ssrc_in: u32) -> Result<()> {
         let key = SrtpKey::from_session_blob(remote_session)?;
-        *self.remote.lock().unwrap() = Some(key);
-        *self.remote_alt.lock().unwrap() = None;
-        *self.ssrc_in.lock().unwrap() = Some(ssrc_in);
+        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+        *self.remote_alt.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.ssrc_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(ssrc_in);
         self.multi_ssrc.store(false, Ordering::Relaxed);
         if ssrc_in != 0 {
             self.peer_ssrc.store(ssrc_in, Ordering::Relaxed);
@@ -693,7 +693,7 @@ impl MediaTransport {
     pub fn set_remote_alt(&self, alt_session: &str) {
         if alt_session.len() >= super::srtp::SESSION_KEY_LEN {
             if let Ok(key) = SrtpKey::from_session_blob(alt_session) {
-                *self.remote_alt.lock().unwrap() = Some(key);
+                *self.remote_alt.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
             }
         }
     }
@@ -736,9 +736,9 @@ impl MediaTransport {
         let alt = fallback_session_or_key
             .filter(|s| s.len() >= super::srtp::SESSION_KEY_LEN && *s != primary_session_or_key)
             .and_then(|s| SrtpKey::from_session_blob(s).ok());
-        *self.remote.lock().unwrap() = Some(key);
-        *self.remote_alt.lock().unwrap() = alt;
-        *self.ssrc_in.lock().unwrap() = None;
+        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+        *self.remote_alt.lock().unwrap_or_else(|e| e.into_inner()) = alt;
+        *self.ssrc_in.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.multi_ssrc.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -782,12 +782,12 @@ impl MediaTransport {
 
     /// Mã hoá theo mode video nhóm (`srtpNoSeq`: IV bỏ `seq`, không tag).
     fn protect_noseq(&self, rtp: &[u8], roc: u32) -> Result<Vec<u8>> {
-        let local = self.local.lock().unwrap().clone();
+        let local = self.local.lock().unwrap_or_else(|e| e.into_inner()).clone();
         local.protect_noseq(rtp, roc)
     }
 
     pub fn send_audio(&self, opus: &[u8]) -> Result<()> {
-        let (rtp, roc) = self.packetizer.lock().unwrap().audio_with_roc(opus);
+        let (rtp, roc) = self.packetizer.lock().unwrap_or_else(|e| e.into_inner()).audio_with_roc(opus);
         let ty = if self.group_stream_types.load(Ordering::Relaxed) {
             0x04
         } else {
@@ -942,7 +942,7 @@ impl MediaTransport {
         if peer_ssrc == 0 {
             return;
         }
-        let pkts = self.twcc.lock().unwrap().build(self.ssrc_p2p, peer_ssrc);
+        let pkts = self.twcc.lock().unwrap_or_else(|e| e.into_inner()).build(self.ssrc_p2p, peer_ssrc);
         for pkt in pkts {
             let _ = self.relay.send_rtcp(false, &pkt, self.rtcp_target());
         }
@@ -952,8 +952,8 @@ impl MediaTransport {
     /// `0x0f` (video) cần dày hơn `0x05` (audio): ~6 gói/s so với ~0.7 gói/s;
     /// engine cũ gửi ngược lại (audio 10/s, video 1/s).
     pub fn send_video_rtcp(&self) {
-        let vid_tx = self.packetizer.lock().unwrap().video_sender_stats();
-        let video_blk = self.video_rx_stats.lock().unwrap().block(0, 0);
+        let vid_tx = self.packetizer.lock().unwrap_or_else(|e| e.into_inner()).video_sender_stats();
+        let video_blk = self.video_rx_stats.lock().unwrap_or_else(|e| e.into_inner()).block(0, 0);
         if let Some((v_ts, v_pkts, v_oct)) = vid_tx {
             let video_compound = build_sr_compound(self.ssrc_p2p, v_ts, v_pkts, v_oct, video_blk);
             let _ = self.relay.send_rtcp(true, &video_compound, self.rtcp_target());
@@ -965,9 +965,9 @@ impl MediaTransport {
 
     /// Gửi báo cáo RTCP định kỳ (~1 s/lần): Audio SR + SDES và Video SR/RR + SDES.
     pub fn send_rtcp_reports(&self) {
-        let (rtp_ts, tx_pkts, tx_octets) = self.packetizer.lock().unwrap().audio_sender_stats();
+        let (rtp_ts, tx_pkts, tx_octets) = self.packetizer.lock().unwrap_or_else(|e| e.into_inner()).audio_sender_stats();
         let (lsr, dlsr) = self.relay.peer_audio_lsr();
-        let audio_blk = self.audio_rx_stats.lock().unwrap().block(lsr, dlsr);
+        let audio_blk = self.audio_rx_stats.lock().unwrap_or_else(|e| e.into_inner()).block(lsr, dlsr);
         let audio_compound =
             build_sr_compound(self.ssrc_p2p, rtp_ts, tx_pkts, tx_octets, audio_blk);
         let _ = self
@@ -988,7 +988,7 @@ impl MediaTransport {
             return;
         }
         {
-            let mut last = self.last_pli_at.lock().unwrap();
+            let mut last = self.last_pli_at.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(t) = *last {
                 if t.elapsed() < Duration::from_millis(600) {
                     return;
@@ -1057,7 +1057,7 @@ impl MediaTransport {
         let header_ssrc = u32::from_be_bytes([srtp[8], srtp[9], srtp[10], srtp[11]]);
 
         let is_multi = self.multi_ssrc.load(Ordering::Relaxed);
-        let expected_ssrc = *self.ssrc_in.lock().unwrap();
+        let expected_ssrc = *self.ssrc_in.lock().unwrap_or_else(|e| e.into_inner());
         // Lọc gói tự dội của chính mình trước khi ghi TWCC / giải mã; KHÔNG loại gói âm thanh đối phương
         // chỉ vì lệch `expected_ssrc` trước khi xác thực HMAC-SHA1-80 SRTP (vì relay/mobile đôi khi
         // đổi SSRC động — chỉ học lại SSRC sau khi HMAC giải mã thành công).
@@ -1089,18 +1089,18 @@ impl MediaTransport {
                 if self.peer_ssrc.load(Ordering::Relaxed) == 0 {
                     self.peer_ssrc.store(header_ssrc, Ordering::Relaxed);
                 }
-                self.twcc.lock().unwrap().add(tw_seq, elapsed_ms);
+                self.twcc.lock().unwrap_or_else(|e| e.into_inner()).add(tw_seq, elapsed_ms);
                 recorded_twcc = true;
             }
             // Nếu `PT 100` dùng chung SSRC & cửa sổ `video_seq` với luồng video đang chạy,
             // ghi nhận vào `video_rx_stats` (tránh báo giả `fraction_lost` trong RTCP RR)
             // và báo `H264Assembler` bỏ qua lỗ 1-seq này khi ghép khung hình lớn.
             if header_pt == PT_VIDEO_STATS {
-                let mut vstats = self.video_rx_stats.lock().unwrap();
+                let mut vstats = self.video_rx_stats.lock().unwrap_or_else(|e| e.into_inner());
                 if vstats.matches_seq_window(header_ssrc, header_seq, 64) {
                     vstats.on_packet(header_ssrc, header_seq, header_ts, elapsed_ms);
                     drop(vstats);
-                    let vroc = self.video_rx_roc.lock().unwrap().estimate(header_seq);
+                    let vroc = self.video_rx_roc.lock().unwrap_or_else(|e| e.into_inner()).estimate(header_seq);
                     let idx = ((vroc as u64) << 16) | (header_seq as u64);
                     if let Ok(mut q) = self.skipped_video_seqs.lock() {
                         if q.len() >= 128 {
@@ -1126,7 +1126,7 @@ impl MediaTransport {
         );
 
         let roc = if is_video {
-            self.video_rx_roc.lock().unwrap().estimate(header_seq)
+            self.video_rx_roc.lock().unwrap_or_else(|e| e.into_inner()).estimate(header_seq)
         } else if is_multi {
             self.peer_audio_roc
                 .lock()
@@ -1135,10 +1135,10 @@ impl MediaTransport {
                 .map(|(r, _)| r.estimate(header_seq))
                 .unwrap_or(0)
         } else {
-            self.audio_rx_roc.lock().unwrap().estimate(header_seq)
+            self.audio_rx_roc.lock().unwrap_or_else(|e| e.into_inner()).estimate(header_seq)
         };
 
-        let primary_key = self.remote.lock().unwrap().clone();
+        let primary_key = self.remote.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(key) = primary_key else {
             return Ok(None);
         };
@@ -1175,7 +1175,7 @@ impl MediaTransport {
             match self.unprotect_key(&key, srtp, roc) {
                 Ok(r) => r,
                 Err(e) => {
-                    let alt_key = self.remote_alt.lock().unwrap().clone();
+                    let alt_key = self.remote_alt.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if let Some((ak, tag4, r)) = alt_key.and_then(|ak| {
                         self.unprotect_key(&ak, srtp, roc)
                             .ok()
@@ -1192,8 +1192,8 @@ impl MediaTransport {
                         // PHẢI đồng bộ lên cả `remote` (RX) lẫn `local` (TX) để chiều gửi của mình mã hóa đúng khóa,
                         // tránh tình trạng nghe được nhưng đối phương không giải mã được → tự ngắt sau ~15s!
                         if !is_multi {
-                            *self.remote.lock().unwrap() = Some(ak.clone());
-                            *self.local.lock().unwrap() = ak;
+                            *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = Some(ak.clone());
+                            *self.local.lock().unwrap_or_else(|e| e.into_inner()) = ak;
                             self.active_tag4.store(tag4, Ordering::Relaxed);
                             let tag_n = if tag4 { 4 } else { 10 };
                             if let Ok(mut g) = self.last_rx_diag.lock() {
@@ -1212,7 +1212,7 @@ impl MediaTransport {
                             }
                         }
                         if matched.is_none() {
-                            let cands = self.rx_candidates.lock().unwrap().clone();
+                            let cands = self.rx_candidates.lock().unwrap_or_else(|e| e.into_inner()).clone();
                             for (label, ck) in cands {
                                 if let Ok(r) = ck.unprotect(srtp, roc) {
                                     matched = Some((label, ck, false, r));
@@ -1225,8 +1225,8 @@ impl MediaTransport {
                             }
                         }
                         if let Some((label, ck, tag4, r)) = matched {
-                            *self.remote.lock().unwrap() = Some(ck.clone());
-                            *self.local.lock().unwrap() = ck;
+                            *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = Some(ck.clone());
+                            *self.local.lock().unwrap_or_else(|e| e.into_inner()) = ck;
                             self.active_tag4.store(tag4, Ordering::Relaxed);
                             let tag_n = if tag4 { 4 } else { 10 };
                             if let Ok(mut g) = self.last_rx_diag.lock() {
@@ -1264,7 +1264,7 @@ impl MediaTransport {
 
         // Gói đã xác thực SRTP thành công: học SSRC thật của đối phương nếu khác dự kiến (1-1).
         if !is_multi && !is_video && header_ssrc != 0 && expected_ssrc != Some(header_ssrc) {
-            *self.ssrc_in.lock().unwrap() = Some(header_ssrc);
+            *self.ssrc_in.lock().unwrap_or_else(|e| e.into_inner()) = Some(header_ssrc);
             self.peer_ssrc.store(header_ssrc, Ordering::Relaxed);
             if let Ok(mut g) = self.last_rx_diag.lock() {
                 *g = format!("learned_ssrc={header_ssrc}(exp={expected_ssrc:?})");
@@ -1272,9 +1272,9 @@ impl MediaTransport {
         }
 
         if is_video {
-            self.video_rx_roc.lock().unwrap().commit(header_seq, roc);
+            self.video_rx_roc.lock().unwrap_or_else(|e| e.into_inner()).commit(header_seq, roc);
         } else if is_multi {
-            let mut map = self.peer_audio_roc.lock().unwrap();
+            let mut map = self.peer_audio_roc.lock().unwrap_or_else(|e| e.into_inner());
             if map.contains_key(&header_ssrc) || map.len() < 64 {
                 map.entry(header_ssrc)
                     .or_insert_with(|| (RocTracker::default(), RxStats::new(AUDIO_CLOCK)))
@@ -1282,7 +1282,7 @@ impl MediaTransport {
                     .commit(header_seq, roc);
             }
         } else {
-            self.audio_rx_roc.lock().unwrap().commit(header_seq, roc);
+            self.audio_rx_roc.lock().unwrap_or_else(|e| e.into_inner()).commit(header_seq, roc);
         }
 
         let has_ext = (rtp[0] & 0x10) != 0;
@@ -1300,7 +1300,7 @@ impl MediaTransport {
         }
 
         {
-            let mut ring = self.seen_seq.lock().unwrap();
+            let mut ring = self.seen_seq.lock().unwrap_or_else(|e| e.into_inner());
             let key_seq = (is_video, p.ssrc, roc, p.seq);
             if ring.contains(&key_seq) {
                 return Ok(None);
@@ -1316,7 +1316,7 @@ impl MediaTransport {
             self.peer_ssrc.store(p.ssrc, Ordering::Relaxed);
         }
         if has_ext {
-            self.twcc.lock().unwrap().add(p.ext_counter, elapsed_ms);
+            self.twcc.lock().unwrap_or_else(|e| e.into_inner()).add(p.ext_counter, elapsed_ms);
         }
         if is_video {
             self.peer_video_ssrc.store(p.ssrc, Ordering::Relaxed);
@@ -1331,7 +1331,7 @@ impl MediaTransport {
         } else {
             self.rx_audio_second.fetch_add(1, Ordering::Relaxed);
             if is_multi {
-                let mut map = self.peer_audio_roc.lock().unwrap();
+                let mut map = self.peer_audio_roc.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some((_, stats)) = map.get_mut(&p.ssrc) {
                     stats.on_packet(p.ssrc, p.seq, p.timestamp, elapsed_ms);
                 }

@@ -517,7 +517,7 @@ mod tests {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-accounts-test-{tag}-{}-{n}",
+            "dpchat-accounts-test-{tag}-{}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

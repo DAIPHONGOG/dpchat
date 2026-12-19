@@ -160,14 +160,14 @@ fn rebuild(m: &mut Message) {
         if code.is_empty() {
             continue;
         }
-        let entry = groups.iter_mut().find(|(c, _)| *c == code);
-        let bucket = match entry {
-            Some((_, u)) => u,
+        let idx = match groups.iter().position(|(c, _)| *c == code) {
+            Some(i) => i,
             None => {
                 groups.push((code.clone(), Vec::new()));
-                &mut groups.last_mut().unwrap().1
+                groups.len() - 1
             }
         };
+        let bucket = &mut groups[idx].1;
         for u in &r.uids {
             if !u.is_empty() {
                 bucket.push(u.clone());
@@ -383,13 +383,14 @@ pub fn reaction_people(
     let mut order: Vec<(String, Vec<(String, usize)>)> = Vec::new();
     for g in reaction_groups(msg) {
         for uid in &g.uids {
-            let entry = match order.iter_mut().find(|(u, _)| u == uid) {
-                Some(e) => e,
+            let idx = match order.iter().position(|(u, _)| u == uid) {
+                Some(i) => i,
                 None => {
                     order.push((uid.clone(), Vec::new()));
-                    order.last_mut().unwrap()
+                    order.len() - 1
                 }
             };
+            let entry = &mut order[idx];
             if let Some((_, c)) = entry.1.iter_mut().find(|(ic, _)| ic == &g.icon) {
                 *c += 1;
             } else {

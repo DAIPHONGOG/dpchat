@@ -1,13 +1,13 @@
-//! Bộ tự cập nhật thuần Rust (Phương án 1) cho DPZalo đa nền tảng (Linux / Windows / macOS).
+//! Bộ tự cập nhật thuần Rust (Phương án 1) cho DPChat đa nền tảng (Linux / Windows / macOS).
 //!
 //! Quy trình an toàn:
-//! 1. Đọc `latest.json` từ GitHub Releases (`todo-laterx/dpzalo`), có fallback nhẹ sang
+//! 1. Đọc `latest.json` từ GitHub Releases (`todo-laterx/dpchat`), có fallback nhẹ sang
 //!    GitHub Releases API nếu bản phát hành chưa kèm `latest.json`.
 //! 2. So sánh phiên bản theo chuẩn SemVer (`semver::Version`).
 //! 3. Tải bản đầy đủ cho đúng OS/kiến trúc vào thư mục tạm (`<data_dir>/updates/`) với tiến
 //!    trình streaming và chỉ chấp nhận URL HTTPS thuộc GitHub Releases.
 //! 4. Xác thực `SHA-256` (bắt buộc khi manifest có `sha256`) và chữ ký số `Ed25519` qua `ring`
-//!    (bắt buộc khi binary có nhúng `DPZALO_UPDATER_PUBKEY`).
+//!    (bắt buộc khi binary có nhúng `DPCHAT_UPDATER_PUBKEY`).
 //! 5. Thay thế nguyên khối (atomic swap) theo đúng cơ chế từng hệ điều hành rồi khởi động lại:
 //!    - Linux AppImage / Portable: `chmod +x` → POSIX `rename()` → spawn tiến trình mới.
 //!    - Linux cài gói hệ thống (`/usr/bin` từ `.deb`/`.rpm`): tự phát hiện không ghi đè trực tiếp
@@ -29,21 +29,21 @@ use sha2::{Digest, Sha256};
 use crate::system::window_state;
 
 pub const UPDATE_HOST: &str = "khanhhuyen.store";
-pub const UPDATE_BASE_PATH: &str = "/dpzalo/";
-pub const UPDATE_BASE_URL: &str = "https://khanhhuyen.store/dpzalo";
-pub const GITHUB_REPO: &str = "khanhhuyen.store/dpzalo";
-pub const GITHUB_URL: &str = "https://khanhhuyen.store/dpzalo";
-pub const RELEASES_URL: &str = "https://khanhhuyen.store/dpzalo";
-pub const ISSUES_URL: &str = "https://khanhhuyen.store/dpzalo";
-pub const LATEST_MANIFEST_URL: &str = "https://khanhhuyen.store/dpzalo/latest.json";
-pub const LATEST_API_URL: &str = "https://khanhhuyen.store/dpzalo/releases.json";
-pub const RELEASES_API_URL: &str = "https://khanhhuyen.store/dpzalo/releases.json";
+pub const UPDATE_BASE_PATH: &str = "/dpchat/";
+pub const UPDATE_BASE_URL: &str = "https://khanhhuyen.store/dpchat";
+pub const GITHUB_REPO: &str = "khanhhuyen.store/dpchat";
+pub const GITHUB_URL: &str = "https://khanhhuyen.store/dpchat";
+pub const RELEASES_URL: &str = "https://khanhhuyen.store/dpchat";
+pub const ISSUES_URL: &str = "https://khanhhuyen.store/dpchat";
+pub const LATEST_MANIFEST_URL: &str = "https://khanhhuyen.store/dpchat/latest.json";
+pub const LATEST_API_URL: &str = "https://khanhhuyen.store/dpchat/releases.json";
+pub const RELEASES_API_URL: &str = "https://khanhhuyen.store/dpchat/releases.json";
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Khoá công khai Ed25519 (32 byte, mã hoá Base64 chuẩn) được nhúng lúc CI build release
-/// thông qua biến môi trường biên dịch `DPZALO_UPDATER_PUBKEY`.
-pub const EMBEDDED_PUBKEY_B64: Option<&str> = option_env!("DPZALO_UPDATER_PUBKEY");
+/// thông qua biến môi trường biên dịch `DPCHAT_UPDATER_PUBKEY`.
+pub const EMBEDDED_PUBKEY_B64: Option<&str> = option_env!("DPCHAT_UPDATER_PUBKEY");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstallKind {
@@ -51,9 +51,9 @@ pub enum InstallKind {
     LinuxAppImage(PathBuf),
     /// Binary chạy độc lập nằm trong thư mục user có quyền ghi (Linux portable hoặc Windows `.exe`).
     PortableBinary(PathBuf),
-    /// Cài đặt cấp hệ thống (vd `/usr/bin/dpzalo` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
+    /// Cài đặt cấp hệ thống (vd `/usr/bin/dpchat` từ `.deb`/`.rpm`/AUR) — không tự ghi đè.
     SystemPackage,
-    /// macOS chạy bên trong bundle `DPZalo.app`.
+    /// macOS chạy bên trong bundle `DPChat.app`.
     MacAppBundle(PathBuf),
 }
 
@@ -292,7 +292,7 @@ pub fn detect_install_kind() -> InstallKind {
 
 #[cfg(target_os = "macos")]
 fn find_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
-    // .../DPZalo.app/Contents/MacOS/dpzalo -> .../DPZalo.app
+    // .../DPChat.app/Contents/MacOS/dpchat -> .../DPChat.app
     let macos_dir = exe.parent()?;
     if macos_dir.file_name()?.to_str()? != "MacOS" {
         return None;
@@ -313,7 +313,7 @@ fn is_parent_writable(target: &Path) -> bool {
     let Some(parent) = target.parent() else {
         return false;
     };
-    let probe = parent.join(format!(".dpzalo-write-probe-{}", std::process::id()));
+    let probe = parent.join(format!(".dpchat-write-probe-{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -334,7 +334,7 @@ pub fn cleanup_stale_update_files() {
         if old.exists() {
             let _ = fs::remove_file(&old);
         }
-        let tmp = append_suffix(&exe, ".dpzalo-update.tmp");
+        let tmp = append_suffix(&exe, ".dpchat-update.tmp");
         if tmp.exists() {
             let _ = fs::remove_file(&tmp);
         }
@@ -386,7 +386,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     cand > cur
 }
 
-/// Chỉ cho phép tải gói cập nhật qua HTTPS từ máy chủ nội bộ `https://khanhhuyen.store/dpzalo/...`.
+/// Chỉ cho phép tải gói cập nhật qua HTTPS từ máy chủ nội bộ `https://khanhhuyen.store/dpchat/...`.
 pub fn is_allowed_download_url(raw: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(raw.trim()) else {
         return false;
@@ -523,7 +523,7 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
         }
     });
     reqwest::Client::builder()
-        .user_agent(format!("dpzalo/{CURRENT_VERSION}"))
+        .user_agent(format!("dpchat/{CURRENT_VERSION}"))
         .timeout(timeout)
         .connect_timeout(Duration::from_secs(10))
         .redirect(redirect_policy)
@@ -621,10 +621,10 @@ pub fn format_release_date(iso: &str) -> String {
     }
 }
 
-/// Chỉ cho phép ghi đè URL manifest bằng `DPZALO_UPDATE_MANIFEST_URL` ở bản debug khi test nội bộ.
+/// Chỉ cho phép ghi đè URL manifest bằng `DPCHAT_UPDATE_MANIFEST_URL` ở bản debug khi test nội bộ.
 fn effective_manifest_url() -> String {
     #[cfg(debug_assertions)]
-    if let Ok(custom) = std::env::var("DPZALO_UPDATE_MANIFEST_URL") {
+    if let Ok(custom) = std::env::var("DPCHAT_UPDATE_MANIFEST_URL") {
         let u = custom.trim();
         if u.starts_with("https://")
             || u.starts_with("http://127.0.0.1")
@@ -636,7 +636,7 @@ fn effective_manifest_url() -> String {
     LATEST_MANIFEST_URL.to_string()
 }
 
-/// Kiểm tra phiên bản mới từ `latest.json` trên máy chủ cập nhật nội bộ (`khanhhuyen.store/dpzalo`).
+/// Kiểm tra phiên bản mới từ `latest.json` trên máy chủ cập nhật nội bộ (`khanhhuyen.store/dpchat`).
 pub async fn check_for_updates() -> Result<CheckOutcome, String> {
     let client = build_http_client(Duration::from_secs(15))?;
     let plat_key = current_platform_key();
@@ -711,8 +711,8 @@ where
     fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
 
     let ext = url_asset_extension(url);
-    let tmp_path = dir.join(format!("dpzalo-{}.part", release.version));
-    let final_path = dir.join(format!("dpzalo-{}{}", release.version, ext));
+    let tmp_path = dir.join(format!("dpchat-{}.part", release.version));
+    let final_path = dir.join(format!("dpchat-{}{}", release.version, ext));
     let _ = fs::remove_file(&tmp_path);
 
     let mut file =
@@ -775,7 +775,7 @@ where
         {
             let _ = fs::remove_file(&tmp_path);
             return Err(
-                "Bản dựng này chưa nhúng khoá công khai Ed25519 (DPZALO_UPDATER_PUBKEY) — từ chối tự cài đặt để đảm bảo an toàn"
+                "Bản dựng này chưa nhúng khoá công khai Ed25519 (DPCHAT_UPDATER_PUBKEY) — từ chối tự cài đặt để đảm bảo an toàn"
                     .into(),
             );
         }
@@ -803,7 +803,7 @@ fn url_asset_extension(url: &str) -> &'static str {
     }
 }
 
-/// Áp dụng gói cập nhật đã xác thực và khởi động lại DPZalo (atomic swap theo OS).
+/// Áp dụng gói cập nhật đã xác thực và khởi động lại DPChat (atomic swap theo OS).
 pub fn apply_and_relaunch(kind: &InstallKind, staged_path: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Err("Không tìm thấy tệp cập nhật đã tải".into());
@@ -840,10 +840,10 @@ fn apply_binary_swap_and_relaunch(target: &Path, staged_path: &Path) -> Result<(
     let parent = target
         .parent()
         .ok_or_else(|| "Không xác định được thư mục cài đặt hiện tại".to_string())?;
-    let incoming = append_suffix(target, ".dpzalo-update.tmp");
+    let incoming = append_suffix(target, ".dpchat-update.tmp");
     let _ = fs::remove_file(&incoming);
 
-    // Nếu trên Windows tải về dạng .zip thì giải nén dpzalo.exe ra `incoming`.
+    // Nếu trên Windows tải về dạng .zip thì giải nén dpchat.exe ra `incoming`.
     #[cfg(target_os = "windows")]
     if staged_path
         .extension()
@@ -962,7 +962,7 @@ fn extract_zip_safely(zip_path: &Path, extract_dir: &Path) -> Result<(), String>
 }
 
 /// Đồng bộ các tài nguyên đi kèm gói Windows (`bin/ffmpeg.exe`, `bin/ffprobe.exe`,
-/// `bin/FFMPEG-LICENSE.txt`, `dpzalo.png`, `dpzalo.ico`) từ thư mục giải nén sang thư mục cài đặt.
+/// `bin/FFMPEG-LICENSE.txt`, `dpchat.png`, `dpchat.ico`) từ thư mục giải nén sang thư mục cài đặt.
 ///
 /// Cho phép người dùng đang ở bản cũ (vd `v1.0.1`) tự cập nhật bằng `.zip` nhận luôn bộ giải mã
 /// video `bin/ffmpeg.exe` + `bin/ffprobe.exe` mà không cần cài lại `Setup.exe`.
@@ -979,7 +979,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
                 continue;
             }
             let dst = dst_bin.join(name);
-            let tmp = append_suffix(&dst, ".dpzalo-update.tmp");
+            let tmp = append_suffix(&dst, ".dpchat-update.tmp");
             let _ = fs::remove_file(&tmp);
             if let Err(e) = fs::copy(&src, &tmp) {
                 let _ = fs::remove_file(&tmp);
@@ -991,7 +991,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
             if let Err(e) = fs::rename(&tmp, &dst) {
                 let _ = fs::remove_file(&tmp);
                 // Nếu `ffmpeg.exe` cũ đang bận chạy nhưng đã tồn tại trên đĩa, giữ nguyên bản cũ
-                // thay vì làm hỏng lượt cập nhật chính `dpzalo.exe`.
+                // thay vì làm hỏng lượt cập nhật chính `dpchat.exe`.
                 if dst.is_file() {
                     continue;
                 }
@@ -999,7 +999,7 @@ fn sync_windows_bundle_dir(extract_dir: &Path, install_dir: &Path) -> Result<(),
             }
         }
     }
-    for asset in ["dpzalo.png", "dpzalo.ico"] {
+    for asset in ["dpchat.png", "dpchat.ico"] {
         let src = extract_dir.join(asset);
         let dst = install_dir.join(asset);
         if src.is_file() && !dst.is_file() {
@@ -1024,7 +1024,7 @@ fn extract_windows_exe_from_zip(
         return Err(err);
     }
 
-    let candidate = extract_dir.join("dpzalo.exe");
+    let candidate = extract_dir.join("dpchat.exe");
     let found = if candidate.exists() {
         Some(candidate)
     } else {
@@ -1036,7 +1036,7 @@ fn extract_windows_exe_from_zip(
     };
     let Some(exe) = found else {
         let _ = fs::remove_dir_all(&extract_dir);
-        return Err("Không tìm thấy dpzalo.exe trong gói cập nhật".into());
+        return Err("Không tìm thấy dpchat.exe trong gói cập nhật".into());
     };
     fs::copy(&exe, out_exe).map_err(|e| format!("Không thể chép tệp thực thi mới: {e}"))?;
     if let Err(err) = sync_windows_bundle_dir(&extract_dir, parent) {
@@ -1072,15 +1072,15 @@ fn apply_macos_bundle_swap_and_relaunch(
                 .map(|e| e.path())
                 .find(|p| p.extension().and_then(|x| x.to_str()) == Some("app"))
         })
-        .ok_or_else(|| "Không tìm thấy DPZalo.app trong gói cập nhật".to_string())?;
+        .ok_or_else(|| "Không tìm thấy DPChat.app trong gói cập nhật".to_string())?;
 
     let backup = append_suffix(bundle_path, ".old");
     let _ = fs::remove_dir_all(&backup);
     fs::rename(bundle_path, &backup)
-        .map_err(|e| format!("Không thể dự phòng DPZalo.app cũ: {e}"))?;
+        .map_err(|e| format!("Không thể dự phòng DPChat.app cũ: {e}"))?;
     if let Err(err) = fs::rename(&new_bundle, bundle_path) {
         let _ = fs::rename(&backup, bundle_path);
-        return Err(format!("Không thể thay thế DPZalo.app mới: {err}"));
+        return Err(format!("Không thể thay thế DPChat.app mới: {err}"));
     }
     let _ = fs::remove_dir_all(&backup);
     let _ = fs::remove_dir_all(&extract_dir);
@@ -1128,29 +1128,29 @@ mod tests {
     #[test]
     fn download_url_allowlist_blocks_http_and_untrusted_hosts() {
         assert!(is_allowed_download_url(
-            "https://khanhhuyen.store/dpzalo/v1.0.1/dpzalo-windows-x64.zip"
+            "https://khanhhuyen.store/dpchat/v1.0.1/dpchat-windows-x64.zip"
         ));
         assert!(is_allowed_download_url(
-            "https://khanhhuyen.store/dpzalo/latest.json"
+            "https://khanhhuyen.store/dpchat/latest.json"
         ));
         assert!(!is_allowed_download_url(
-            "http://khanhhuyen.store/dpzalo/v1.0.1/dpzalo-windows-x64.zip"
+            "http://khanhhuyen.store/dpchat/v1.0.1/dpchat-windows-x64.zip"
         ));
         assert!(!is_allowed_download_url(
-            "https://khanhhuyen.store/other/dpzalo-windows-x64.zip"
+            "https://khanhhuyen.store/other/dpchat-windows-x64.zip"
         ));
         assert!(!is_allowed_download_url(
-            "https://github.com/todo-laterx/dpzalo/releases/download/v2.0.0/dpzalo.AppImage"
+            "https://github.com/todo-laterx/dpchat/releases/download/v2.0.0/dpchat.AppImage"
         ));
         assert!(!is_allowed_download_url(
             "https://objects.githubusercontent.com/github-production-release-asset/foo"
         ));
-        assert!(!is_allowed_download_url("https://example.com/dpzalo.zip"));
+        assert!(!is_allowed_download_url("https://example.com/dpchat.zip"));
     }
 
     #[test]
     fn sha256_and_ed25519_verification_roundtrip() {
-        let payload = b"dpzaloelease-binary-bytes";
+        let payload = b"dpchatelease-binary-bytes";
         let digest = sha256_hex(payload);
         assert!(verify_sha256_hex(&digest, &digest).is_ok());
         assert!(verify_sha256_hex(&digest, &"0".repeat(64)).is_err());
@@ -1174,7 +1174,7 @@ mod tests {
             "pub_date": "2026-12-09T12:00:00Z",
             "platforms": {
                 "windows-x86_64-zip": {
-                    "url": "https://khanhhuyen.store/dpzalo/v1.1.0/dpzalo-windows-x64.zip",
+                    "url": "https://khanhhuyen.store/dpchat/v1.1.0/dpchat-windows-x64.zip",
                     "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
                     "sig": "AAAA",
                     "size": 25000000
@@ -1191,14 +1191,14 @@ mod tests {
         assert!(missing_plat.asset_url.is_none());
         assert_eq!(
             missing_plat.release_url,
-            "https://khanhhuyen.store/dpzalo/v1.1.0/"
+            "https://khanhhuyen.store/dpchat/v1.1.0/"
         );
 
         let bad_json = r#"{
             "version": "1.1.0",
             "platforms": {
                 "windows-x86_64-zip": {
-                    "url": "https://evil.example/dpzalo.zip"
+                    "url": "https://evil.example/dpchat.zip"
                 }
             }
         }"#;
@@ -1208,7 +1208,7 @@ mod tests {
     #[test]
     fn extract_zip_safely_extracts_valid_and_rejects_zip_slip() {
         let base = std::env::temp_dir().join(format!(
-            "dpzalo-updater-zip-test-{}",
+            "dpchat-updater-zip-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1219,7 +1219,7 @@ mod tests {
             let f = fs::File::create(&good_zip).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("dpzalo.exe", opts).unwrap();
+            zw.start_file("dpchat.exe", opts).unwrap();
             zw.write_all(b"exe-bytes").unwrap();
             zw.start_file("bin/ffmpeg.exe", opts).unwrap();
             zw.write_all(b"ff-bytes").unwrap();
@@ -1228,7 +1228,7 @@ mod tests {
         let out_good = base.join("out-good");
         fs::create_dir_all(&out_good).unwrap();
         extract_zip_safely(&good_zip, &out_good).unwrap();
-        assert_eq!(fs::read(out_good.join("dpzalo.exe")).unwrap(), b"exe-bytes");
+        assert_eq!(fs::read(out_good.join("dpchat.exe")).unwrap(), b"exe-bytes");
         assert_eq!(
             fs::read(out_good.join("bin/ffmpeg.exe")).unwrap(),
             b"ff-bytes"
@@ -1291,7 +1291,7 @@ mod tests {
     #[test]
     fn sync_windows_bundle_dir_copies_ffmpeg_tools_and_missing_assets() {
         let base = std::env::temp_dir().join(format!(
-            "dpzalo-updater-bundle-test-{}",
+            "dpchat-updater-bundle-test-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&base);
@@ -1303,7 +1303,7 @@ mod tests {
         fs::write(extract.join("bin/ffmpeg.exe"), b"fake-ffmpeg").unwrap();
         fs::write(extract.join("bin/ffprobe.exe"), b"fake-ffprobe").unwrap();
         fs::write(extract.join("bin/FFMPEG-LICENSE.txt"), b"GPL-3.0").unwrap();
-        fs::write(extract.join("dpzalo.png"), b"png-bytes").unwrap();
+        fs::write(extract.join("dpchat.png"), b"png-bytes").unwrap();
 
         sync_windows_bundle_dir(&extract, &install).unwrap();
 
@@ -1319,7 +1319,7 @@ mod tests {
             fs::read(install.join("bin/FFMPEG-LICENSE.txt")).unwrap(),
             b"GPL-3.0"
         );
-        assert_eq!(fs::read(install.join("dpzalo.png")).unwrap(), b"png-bytes");
+        assert_eq!(fs::read(install.join("dpchat.png")).unwrap(), b"png-bytes");
 
         let _ = fs::remove_dir_all(&base);
     }

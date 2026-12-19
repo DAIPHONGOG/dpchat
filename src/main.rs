@@ -1,4 +1,4 @@
-//! DPZalo — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
+//! DPChat — Native 120Hz GPU-accelerated Zalo desktop client (GPUI + zalo-core/zalo-app).
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
@@ -31,7 +31,7 @@ use gpui::{
 use gpui_component::Root;
 
 #[cfg(target_os = "macos")]
-gpui::actions!(dpzalo, [AppQuit, OpenSettings, CloseActiveWindow]);
+gpui::actions!(dpchat, [AppQuit, OpenSettings, CloseActiveWindow]);
 
 fn detect_display_hz(cx: &App) -> u32 {
     cx.primary_display()
@@ -75,9 +75,9 @@ fn open_main_window(
         WindowBounds::Windowed(bounds)
     };
     let initial_title = if logged_in && !me_name.is_empty() {
-        format!("DPZalo - {me_name}")
+        format!("DPChat - {me_name}")
     } else {
-        "DPZalo".to_string()
+        "DPChat".to_string()
     };
 
     let opts = WindowOptions {
@@ -90,7 +90,7 @@ fn open_main_window(
         show: !selftest::is_headless_self_test(),
         is_resizable: true,
         is_minimizable: true,
-        app_id: Some("dpzalo".to_string()),
+        app_id: Some("dpchat".to_string()),
         window_min_size: Some(size(px(boot_win.min_w as f32), px(boot_win.min_h as f32))),
         window_decorations: Some(WindowDecorations::Server),
         icon,
@@ -129,6 +129,7 @@ fn open_main_window(
         Ok(handle) => {
             *main_win.borrow_mut() = Some(handle);
             *reopening_main.borrow_mut() = false;
+            tracing::info!("[perf] boot: window_open={}ms", system::boot_elapsed_ms());
             cx.update(|cx| {
                 cx.activate(true);
             });
@@ -137,6 +138,62 @@ fn open_main_window(
             *reopening_main.borrow_mut() = false;
             tracing::error!("Không thể mở cửa sổ chính GPUI: {err:?}");
         }
+    })
+    .detach();
+}
+
+/// Nạp trì hoãn font màu `Zalo Emoji (sbix)` (và bộ font OFL bổ sung nếu người dùng đang dùng font hệ thống)
+/// ngay sau khi cửa sổ đầu tiên được xếp lịch mở, tránh chặn cold start trên luồng UI chính.
+fn spawn_deferred_font_loading(load_bundled_ui_fonts: bool, cx: &mut App) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let emoji_task = app::spawn_bg(async move {
+            tokio::task::spawn_blocking(system::zalo_emoji_font::ensure_zalo_emoji_font_bytes)
+                .await
+                .ok()
+                .flatten()
+        });
+        // Nhường 1 khung hình để cửa sổ chính kịp hiển thị trước khi nạp font vào text_system.
+        cx.background_executor()
+            .timer(std::time::Duration::from_millis(16))
+            .await;
+        let emoji_bytes = emoji_task.await.ok().flatten();
+        cx.update(|cx| {
+            let mut added_any = false;
+            if load_bundled_ui_fonts {
+                if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
+                    tracing::warn!("[ui-font] không thể nạp font bổ sung: {err:?}");
+                } else {
+                    added_any = true;
+                    tracing::info!(
+                        "[ui-font] đã nạp bộ font OFL (Inter + Be Vietnam Pro, 8 faces)"
+                    );
+                }
+            }
+            if let Some(font_bytes) = emoji_bytes {
+                if let Err(err) = cx
+                    .text_system()
+                    .add_fonts(vec![std::borrow::Cow::Owned(font_bytes)])
+                {
+                    tracing::warn!("[emoji-font] không thể nạp font Zalo Emoji (sbix): {err:?}");
+                } else {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = system::zalo_emoji_font::register_macos_process_font();
+                    }
+                    added_any = true;
+                    tracing::info!("[emoji-font] đã nạp bộ font Zalo Emoji (sbix) thành công");
+                }
+            }
+            if added_any {
+                for win in cx.windows() {
+                    let _ = win.update(cx, |_, window, _| window.refresh());
+                }
+            }
+            tracing::info!(
+                "[perf] boot: fonts_ready={}ms (deferred_ui={load_bundled_ui_fonts})",
+                system::boot_elapsed_ms()
+            );
+        });
     })
     .detach();
 }
@@ -173,12 +230,12 @@ fn configure_vulkan_icd() {
     if std::env::args_os().any(|arg| arg == "--lavapipe") {
         let Some(path) = lavapipe_icd(&VULKAN_ICD_DIRS) else {
             eprintln!(
-                "DPZalo: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
+                "DPChat: không tìm thấy Mesa Lavapipe (lvp_icd*.json). \
                  Hãy cài driver Vulkan của Mesa hoặc chạy lại không kèm --lavapipe."
             );
             std::process::exit(1);
         };
-        // Chạy đơn luồng trước khi khởi tạo Tokio/GPUI/Vulkan.
+        // SAFETY: Chạy đơn luồng ngay đầu `main()` trước khi khởi tạo Tokio/GPUI/Vulkan nên không có truy cập đồng thời tới biến môi trường.
         unsafe { std::env::set_var("VK_DRIVER_FILES", path) };
         return;
     }
@@ -223,7 +280,7 @@ fn configure_vulkan_icd() {
     let chosen = if !matched.is_empty() { matched } else { non_lvp };
     if !chosen.is_empty() {
         let joined = chosen.join(":");
-        // Chạy đơn luồng ngay đầu `main()` trước khi khởi tạo Tokio/GPUI/Vulkan.
+        // SAFETY: Chạy đơn luồng ngay đầu `main()` trước khi khởi tạo Tokio/GPUI/Vulkan nên không có truy cập đồng thời tới biến môi trường.
         unsafe {
             std::env::set_var("VK_DRIVER_FILES", joined);
         }
@@ -242,7 +299,7 @@ fn rotate_log_if_oversized(log_path: &std::path::Path, max_bytes: u64) {
 /// Bỏ qua `SIGPIPE` và chuyển hướng `stdout`/`stderr` sang tệp log quay vòng an toàn
 /// (`~/.local/share/me.zalo.lite.unofficial/app.log`, xoay khi >= 2 MB, fallback `/dev/null`).
 /// Tránh tuyệt đối lỗi `EIO` / `EPIPE` làm `eprintln!` panic chết task WS/sync khi
-/// terminal hoặc PTY mẹ bị đóng. Đặt `DPZALO_STDERR=1` để giữ nguyên đầu ra terminal.
+/// terminal hoặc PTY mẹ bị đóng. Đặt `DPCHAT_STDERR=1` để giữ nguyên đầu ra terminal.
 #[cfg(unix)]
 fn configure_safe_stdio_log() {
     use std::io::Write as _;
@@ -255,11 +312,12 @@ fn configure_safe_stdio_log() {
 
     const SIGPIPE: std::ffi::c_int = 13;
     const SIG_IGN: usize = 1;
+    // SAFETY: Bỏ qua `SIGPIPE` (`SIG_IGN`) là cấu hình tín hiệu POSIX an toàn ngay đầu `main()` trước khi spawn luồng.
     unsafe {
         let _ = signal(SIGPIPE, SIG_IGN);
     }
 
-    if std::env::var("DPZALO_STDERR").ok().as_deref() == Some("1")
+    if std::env::var("DPCHAT_STDERR").ok().as_deref() == Some("1")
         || selftest::is_headless_self_test()
     {
         return;
@@ -290,8 +348,9 @@ fn configure_safe_stdio_log() {
         });
 
     if let Some(mut file) = target_file {
-        let _ = writeln!(file, "\n--- dpzalo start pid={} ---", std::process::id());
+        let _ = writeln!(file, "\n--- dpchat start pid={} ---", std::process::id());
         let fd = file.as_raw_fd();
+        // SAFETY: `fd` là file descriptor hợp lệ còn mở trong scope này; `dup2` chỉ nhân bản fd sang stdout(1)/stderr(2) ở đầu tiến trình.
         unsafe {
             let _ = dup2(fd, 1);
             let _ = dup2(fd, 2);
@@ -302,12 +361,12 @@ fn configure_safe_stdio_log() {
 /// Parity Windows với `configure_safe_stdio_log` (#79): với `windows_subsystem = "windows"`
 /// stderr/stdout không gắn đâu cả, mọi `eprintln!` chẩn đoán (luồng QR, sync, call) đều
 /// mất trắng. Chuyển hướng cả hai handle sang `<data_dir>/app.log` (quay vòng 2 MB),
-/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `DPZALO_STDERR=1` để giữ terminal.
+/// giúp chẩn đoán sự cố mà người dùng không cần mở console. `DPCHAT_STDERR=1` để giữ terminal.
 #[cfg(target_os = "windows")]
 fn configure_safe_stdio_log_windows() {
     use std::os::windows::io::AsRawHandle;
 
-    if std::env::var("DPZALO_STDERR").ok().as_deref() == Some("1")
+    if std::env::var("DPCHAT_STDERR").ok().as_deref() == Some("1")
         || selftest::is_headless_self_test()
     {
         return;
@@ -330,6 +389,7 @@ fn configure_safe_stdio_log_windows() {
     let handle = file.as_raw_handle();
     // Giữ handle sống suốt tiến trình (không đóng khi `file` bị drop).
     std::mem::forget(file);
+    // SAFETY: `handle` là Win32 file handle hợp lệ được giữ sống suốt vòng đời tiến trình nhờ `mem::forget(file)`.
     unsafe {
         use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
         let _ = SetStdHandle(STD_OUTPUT_HANDLE, handle);
@@ -338,8 +398,9 @@ fn configure_safe_stdio_log_windows() {
 }
 
 fn main() {
+    system::mark_process_start();
     // Chế độ kiểm tra API liên tục không cần mở GUI (`--api-check` / `--api-watch [giây]`
-    // hoặc `DPZALO_API_CHECK=1` / `DPZALO_API_WATCH=60`).
+    // hoặc `DPCHAT_API_CHECK=1` / `DPCHAT_API_WATCH=60`).
     if let Some(watch_secs) = selftest::cli_api_check_mode() {
         let code = selftest::run_headless_api_check(watch_secs);
         std::process::exit(code);
@@ -353,9 +414,12 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     configure_safe_stdio_log_windows();
+    // Cấu hình mimalloc trả trang RAM trống về OS sau 1–2s ngay trước khi khởi tạo Tokio/GPUI.
+    app::media_cache::configure_mimalloc_low_ram();
 
     // Khống chế glibc C arenas cho các thư viện C (`libsqlite3`, `Mesa`, `Vulkan`)
     // vốn không đi qua `#[global_allocator]` của Rust. Phải gọi sớm trước khi spawn thread.
+    // SAFETY: Gọi `mallopt` của glibc một lần ở đầu `main()` trước khi spawn luồng khác; các tham số đều là hằng số chuẩn của glibc.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     unsafe {
         extern "C" {
@@ -367,12 +431,12 @@ fn main() {
 
     // Khởi tạo hệ thống ghi log (`tracing-subscriber`).
     // Trên Windows GUI (`windows_subsystem = "windows"`), ghi trực tiếp vào `<data_dir>/app.log`
-    // quay vòng 2 MB (trừ khi đặt `DPZALO_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
+    // quay vòng 2 MB (trừ khi đặt `DPCHAT_STDERR=1`) để dễ chẩn đoán sự cố mà không cần cửa sổ console.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,zbus=warn,ksni=warn"));
     #[cfg(target_os = "windows")]
     {
-        let use_file = std::env::var("DPZALO_STDERR").ok().as_deref() != Some("1")
+        let use_file = std::env::var("DPCHAT_STDERR").ok().as_deref() != Some("1")
             && !selftest::is_headless_self_test();
         let file_writer = if use_file {
             zalo_app::default_data_dir().ok().and_then(|dir| {
@@ -416,7 +480,7 @@ fn main() {
     system::note_boot();
 
     // Chống mở trùng nhiều instance (Linux / Windows / macOS):
-    // nếu đã có DPZalo đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
+    // nếu đã có DPChat đang chạy, kích hoạt cửa sổ cũ nổi lên rồi thoát gọn tiến trình mới.
     let Some(instance_guard) = system::single_instance::acquire_or_activate() else {
         return;
     };
@@ -427,45 +491,21 @@ fn main() {
     let _tokio_guard = app::tokio_rt().enter();
     // Tránh thư viện notification hỏi macOS tìm ứng dụng không tồn tại "use_default".
     #[cfg(target_os = "macos")]
-    let _ = notify_rust::set_application("local.dpzalo.app");
+    let _ = notify_rust::set_application("local.dpchat.app");
     system::SystemManager::install(api::events_tx());
 
     let boot_win = system::startup_window_plan();
-    let app_icon = image::load_from_memory(include_bytes!("../assets/dpzalo.png"))
+    let app_icon = image::load_from_memory(include_bytes!("../assets/dpchat.png"))
         .ok()
         .map(|im| Arc::new(im.to_rgba8()));
 
     // `QuitMode::Explicit`: bắt buộc trên Linux để GPUI KHÔNG tự gọi `cx.quit()` khi bấm X đóng
-    // cửa sổ cuối cùng — DPZalo mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
+    // cửa sổ cuối cùng — DPChat mặc định thu gọn xuống khay hệ thống và chỉ thoát hẳn từ menu tray.
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
-        .with_assets(ui::icons::DPZaloAssets)
+        .with_assets(ui::icons::DPChatAssets)
         .run(move |cx: &mut App| {
         gpui_component::init(cx);
-
-        // Nạp sẵn bộ font OFL (Inter + Be Vietnam Pro) cho tuỳ chọn đổi font tức thì trong Cài đặt.
-        if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
-            tracing::warn!("[ui-font] không thể nạp font bổ sung: {err:?}");
-        } else {
-            tracing::info!("[ui-font] đã nạp bộ font OFL (Inter + Be Vietnam Pro, 8 faces)");
-        }
-
-        // Nạp bộ font màu `sbix` "Zalo Emoji" tổng hợp trực tiếp từ sprite Zalo để mọi ô nhập
-        // (`composer` gõ `:D`, `:)`, `:))`…) và text thuần hiển thị 100% đúng bộ emoji Zalo.
-        if let Some(font_bytes) = system::zalo_emoji_font::ensure_zalo_emoji_font_bytes() {
-            if let Err(err) = cx
-                .text_system()
-                .add_fonts(vec![std::borrow::Cow::Owned(font_bytes)])
-            {
-                tracing::warn!("[emoji-font] không thể nạp font Zalo Emoji (sbix): {err:?}");
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = system::zalo_emoji_font::register_macos_process_font();
-                }
-                tracing::info!("[emoji-font] đã nạp bộ font Zalo Emoji (sbix) thành công");
-            }
-        }
 
         // Khởi tạo thông số màn hình ban đầu từ màn hình chính (sẽ cập nhật scale thực khi mở window).
         app::set_display_info(app::DisplayInfo {
@@ -476,6 +516,7 @@ fn main() {
         });
 
         let store = cx.new(|_| app::AppStore::new());
+        app::scheduler::start_scheduler_loop(store.clone(), cx);
         let (initial_theme, initial_font, initial_primary) = {
             let s = store.read(cx);
             (
@@ -486,6 +527,16 @@ fn main() {
         };
         ui::theme::set_ui_font_pref(&initial_font);
         ui::theme::set_primary_color(&initial_primary);
+        let need_deferred_ui_fonts = if ui::theme::ui_font_needs_bundled_sync(&initial_font) {
+            if let Err(err) = cx.text_system().add_fonts(ui::theme::bundled_ui_fonts()) {
+                tracing::warn!("[ui-font] không thể nạp font bổ sung: {err:?}");
+            } else {
+                tracing::info!("[ui-font] đã nạp đồng bộ bộ font OFL theo tuỳ chọn người dùng");
+            }
+            false
+        } else {
+            true
+        };
         ui::theme::sync_gpui_component_theme(&initial_theme, None, cx);
 
         // Thanh menu bản địa & phím tắt tiêu chuẩn trên macOS (`Cmd+Q`, `Cmd+,`, `Cmd+W`).
@@ -498,10 +549,10 @@ fn main() {
                 KeyBinding::new("cmd-w", CloseActiveWindow, None),
             ]);
             cx.set_menus(vec![
-                Menu::new("DPZalo").items([
+                Menu::new("DPChat").items([
                     MenuItem::action("Settings…", OpenSettings),
                     MenuItem::separator(),
-                    MenuItem::action("Quit DPZalo", AppQuit),
+                    MenuItem::action("Quit DPChat", AppQuit),
                 ]),
                 Menu::new("Edit").items([
                     MenuItem::os_action("Undo", gpui_component::input::Undo, OsAction::Undo),
@@ -647,7 +698,15 @@ fn main() {
                             }
                         });
                     }
+                    let (logged_in_quit, cfg_quit) = {
+                        let s = store.read(cx);
+                        (s.logged_in, s.shell_settings.clone())
+                    };
                     let had_sync = api::force_stop_sync_now();
+                    if logged_in_quit {
+                        api::stop_live_now();
+                        app::nuc_vault::handover_zalo_to_nuc_on_quit(cfg_quit);
+                    }
                     system::mark_quitting();
                     for win in cx.windows() {
                         let _ = win.update(cx, |_, window, _| window.remove_window());
@@ -721,7 +780,15 @@ fn main() {
                     || store_closed.read(cx).shell_settings.minimize_to_tray)
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
+                    let (logged_in_quit, cfg_quit) = {
+                        let s = store_closed.read(cx);
+                        (s.logged_in, s.shell_settings.clone())
+                    };
                     let had_sync = api::force_stop_sync_now();
+                    if logged_in_quit && !system::is_quitting() {
+                        api::stop_live_now();
+                        app::nuc_vault::handover_zalo_to_nuc_on_quit(cfg_quit);
+                    }
                     system::mark_quitting();
                     if had_sync {
                         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -735,35 +802,18 @@ fn main() {
                         cx.quit();
                     }
                 } else if cx.windows().is_empty() {
-                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
-                    // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).
+                    // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì
+                    // thu gọn RAM sâu cho cả 3 nền tảng (ảnh GPU + 3 DB SQLite + mimalloc + Working Set).
+                    let st_tray_trim = store_closed.clone();
                     cx.spawn(async move |cx: &mut AsyncApp| {
                         cx.background_executor()
                             .timer(std::time::Duration::from_secs(45))
                             .await;
-                        let should_shrink = cx
-                            .update(|cx| {
-                                if cx.windows().is_empty() && !system::is_quitting() {
-                                    app::media_cache::trim_for_tray();
-                                    let dropped = app::media_cache::flush_dropped_images(cx);
-                                    Some(dropped)
-                                } else {
-                                    None
-                                }
-                            });
-                        if let Some(dropped) = should_shrink {
-                            let _ = app::spawn_bg(async move {
-                                let _ = tokio::task::spawn_blocking(|| {
-                                    api::shrink_db_memory();
-                                    app::media_cache::purge_allocator_memory();
-                                })
-                                .await;
-                            })
-                            .await;
-                            tracing::info!(
-                                "[ram] đã thu gọn RAM ở chế độ khay hệ thống (drop_image={dropped}, db_shrink=true)"
-                            );
-                        }
+                        let _ = cx.update(|cx| {
+                            if cx.windows().is_empty() && !system::is_quitting() {
+                                app::reclaim_memory_now(st_tray_trim.clone(), true, false, cx);
+                            }
+                        });
                     })
                     .detach();
                 }
@@ -807,6 +857,7 @@ fn main() {
             );
             cx.activate(true);
         }
+        spawn_deferred_font_loading(need_deferred_ui_fonts, cx);
     });
 
     drop(_tokio_guard);
@@ -816,7 +867,7 @@ fn main() {
 #[test]
 fn lavapipe_selects_only_native_or_unqualified_manifest() {
     let dir = std::env::temp_dir().join(format!(
-        "dpzalo-lvp-{}-{}",
+        "dpchat-lvp-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -845,7 +896,7 @@ mod stdio_log_tests {
     #[test]
     fn rotate_log_moves_oversized_file_to_old_and_keeps_small_file() {
         let dir = std::env::temp_dir().join(format!(
-            "dpzalo-log-rot-test-{}-{}",
+            "dpchat-log-rot-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

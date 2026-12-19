@@ -1948,13 +1948,68 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
                     return Err(e);
                 }
             };
-            let (ss_payload, spawn_info, replaced_portal) = {
+            let attach_res = {
                 let mut st = core.group.lock()?;
                 st.screen_share_pending = false;
                 pending_guard.armed = false;
                 let active_call = st.media.is_some() || st.ring.is_some() || st.call.is_some();
                 if st.gen != gen || !active_call {
-                    drop(st);
+                    Err(portal_opt)
+                } else {
+                    st.cam_before_screen = st.cam_on;
+                    // Tạm dừng webcam để giải phóng video_sink cho luồng màn hình.
+                    if let Some(old_cam) = st.cam_stop.take() {
+                        old_cam.store(true, Ordering::Relaxed);
+                    }
+                    st.cam_capture_started = false;
+                    if let Some(old_scr) = st.screen_stop.take() {
+                        old_scr.store(true, Ordering::Relaxed);
+                    }
+                    let replaced_portal = std::mem::replace(&mut st.screen_portal, portal_opt);
+                    st.sharing_screen = true;
+                    st.cam_on = true;
+                    let cs = if st.media.is_some() {
+                        ACTIVE_MEDIA_CALL_STATE
+                    } else {
+                        IN_ROOM_CALL_STATE
+                    };
+                    let muted = st.muted;
+                    let cid = st
+                        .call
+                        .as_ref()
+                        .map(|c| c.ring.call_id.clone())
+                        .or_else(|| st.ring.as_ref().map(|r| r.call_id.clone()))
+                        .unwrap_or_default();
+                    if let Some(media) = st.media.as_ref() {
+                        media.set_camera_on(true);
+                        media.relay_video_control("");
+                        if let Ok(mut sink) = st.video_sink.lock() {
+                            *sink = Some(media.video_sender());
+                        }
+                    }
+                    let call_stop = st
+                        .call_stop
+                        .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                        .clone();
+                    let scr_stop = Arc::new(AtomicBool::new(false));
+                    st.screen_stop = Some(scr_stop.clone());
+                    let ss = if let Some(gc) = st.call.as_mut() {
+                        gc.ring.video = true;
+                        gc.set_self_media_state(muted, true, cs);
+                        Some(gc.ring.sharescreen_payload(true))
+                    } else {
+                        None
+                    };
+                    Ok((
+                        ss,
+                        (cid, st.video_sink.clone(), call_stop, scr_stop),
+                        replaced_portal,
+                    ))
+                }
+            };
+            let (ss_payload, spawn_info, replaced_portal) = match attach_res {
+                Ok(v) => v,
+                Err(portal_opt) => {
                     capture.stop();
                     if let Some(p) = portal_opt {
                         p.close().await;
@@ -1962,55 +2017,6 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
                     emit(core);
                     return Err("Cuộc gọi nhóm đã kết thúc".into());
                 }
-                st.cam_before_screen = st.cam_on;
-                // Tạm dừng webcam để giải phóng video_sink cho luồng màn hình.
-                if let Some(old_cam) = st.cam_stop.take() {
-                    old_cam.store(true, Ordering::Relaxed);
-                }
-                st.cam_capture_started = false;
-                if let Some(old_scr) = st.screen_stop.take() {
-                    old_scr.store(true, Ordering::Relaxed);
-                }
-                let replaced_portal = std::mem::replace(&mut st.screen_portal, portal_opt);
-                st.sharing_screen = true;
-                st.cam_on = true;
-                let cs = if st.media.is_some() {
-                    ACTIVE_MEDIA_CALL_STATE
-                } else {
-                    IN_ROOM_CALL_STATE
-                };
-                let muted = st.muted;
-                let cid = st
-                    .call
-                    .as_ref()
-                    .map(|c| c.ring.call_id.clone())
-                    .or_else(|| st.ring.as_ref().map(|r| r.call_id.clone()))
-                    .unwrap_or_default();
-                if let Some(media) = st.media.as_ref() {
-                    media.set_camera_on(true);
-                    media.relay_video_control("");
-                    if let Ok(mut sink) = st.video_sink.lock() {
-                        *sink = Some(media.video_sender());
-                    }
-                }
-                let call_stop = st
-                    .call_stop
-                    .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
-                    .clone();
-                let scr_stop = Arc::new(AtomicBool::new(false));
-                st.screen_stop = Some(scr_stop.clone());
-                let ss = if let Some(gc) = st.call.as_mut() {
-                    gc.ring.video = true;
-                    gc.set_self_media_state(muted, true, cs);
-                    Some(gc.ring.sharescreen_payload(true))
-                } else {
-                    None
-                };
-                (
-                    ss,
-                    (cid, st.video_sink.clone(), call_stop, scr_stop),
-                    replaced_portal,
-                )
             };
             if let Some(old_portal) = replaced_portal {
                 old_portal.close().await;
@@ -2028,7 +2034,7 @@ pub async fn set_screen_share(core: &Arc<AppCore>, on: bool) -> Result<Value, St
             let _ = ss_payload;
             emit(core);
             broadcast_media(core).await;
-            // Lưu ý kiến trúc ZRTC 1-SSRC: DPZalo thay luồng màn hình trực tiếp lên track video chính
+            // Lưu ý kiến trúc ZRTC 1-SSRC: DPChat thay luồng màn hình trực tiếp lên track video chính
             // (`my_ssrc`). Không gửi `12044 group/sharescreen` vì SFU Zalo sẽ tạo thêm 1 thành viên
             // share-screen ảo (SSRC riêng không có gói nào gửi vào) khiến đầu nhận thấy màn hình đen
             // và khung gọi nhóm hiện dư 1 ô trống từ `12097 ping`.

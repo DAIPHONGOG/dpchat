@@ -1,21 +1,21 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <component type="desktop-application">
-  <id>local.dpzalo.DPZalo</id>
-  <name>DPZalo</name>
+  <id>local.dpchat.DPChat</id>
+  <name>DPChat</name>
   <summary>Lightweight native Rust desktop client for Zalo</summary>
   <metadata_license>MIT</metadata_license>
   <project_license>MIT</project_license>
   <description>
     <p>
-      DPZalo is a native 120Hz GPU-accelerated Rust desktop client for Zalo
+      DPChat is a native 120Hz GPU-accelerated Rust desktop client for Zalo
       built on GPUI, featuring 1-1 and group audio/video calls, full sync-v2
       history synchronization, ZStyle/RTF rendering, interactive group polls, and
       floating incoming call alerts.
     </p>
   </description>
-  <launchable type="desktop-id">dpzalo.desktop</launchable>
+  <launchable type="desktop-id">dpchat.desktop</launchable>
   <provides>
-    <binary>dpzalo</binary>
+    <binary>dpchat</binary>
   </provides>
   <categories>
     <category>Network</category>

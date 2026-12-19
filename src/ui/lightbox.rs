@@ -42,6 +42,48 @@ const ZOOM_MAX: f64 = 3.0;
 const WHEEL_FACTOR: f64 = 1.15;
 const BUTTON_FACTOR: f64 = 1.25;
 const FILMSTRIP_WINDOW: usize = 15;
+const DIFF_DAY_THUMB_OPACITY: f32 = 0.30;
+const DIFF_DAY_VEIL_ALPHA: f32 = 0.46;
+
+/// Chuẩn hoá timestamp về mili-giây để xử lý an toàn cả dữ liệu tính bằng giây và mili-giây.
+pub(crate) fn lb_norm_ts_ms(ts: i64) -> i64 {
+    if ts <= 0 {
+        0
+    } else if ts < 10_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+/// Khóa ngày địa phương `(year, month, day)` cho mục media Lightbox (`None` khi không có `ts`).
+pub(crate) fn lb_day_key(ts: i64) -> Option<(i32, u32, u32)> {
+    let ms = lb_norm_ts_ms(ts);
+    if ms <= 0 {
+        return None;
+    }
+    let d = crate::ui::common::day_of(ms);
+    if d == (0, 0, 0) { None } else { Some(d) }
+}
+
+/// Hai ảnh có cùng ngày không (nếu một bên thiếu `ts` thì giữ sáng như cùng ngày để tránh tối nhầm).
+pub(crate) fn lb_is_same_day(
+    active_day: Option<(i32, u32, u32)>,
+    item_day: Option<(i32, u32, u32)>,
+) -> bool {
+    match (active_day, item_day) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn lb_fmt_day_short(day: (i32, u32, u32)) -> String {
+    format!("{:02}/{:02}", day.2, day.1)
+}
+
+fn lb_fmt_day_full(day: (i32, u32, u32)) -> String {
+    format!("{:02}/{:02}/{:04}", day.2, day.1, day.0)
+}
 
 /// Tính lát cắt cửa sổ trượt `[start..end)` tối đa `window` mục căn giữa quanh `index`.
 pub(crate) fn filmstrip_window(total: usize, index: usize, window: usize) -> (usize, usize) {
@@ -595,12 +637,21 @@ impl Render for LightboxView {
                     .filter(|it| !it.video)
                     .map(|it| m::rot_get(&s.media_rot, &it.url))
                     .unwrap_or(0);
-                (total, index, cur, rot)
+                let active_day = cur.as_ref().and_then(|it| lb_day_key(it.ts));
+                let same_day_count = match active_day {
+                    Some(ad) => lb
+                        .items
+                        .iter()
+                        .filter(|it| lb_day_key(it.ts) == Some(ad))
+                        .count(),
+                    None => 0,
+                };
+                (total, index, cur, rot, active_day, same_day_count)
             });
             (s.lang(), palette(&s.shell_settings.theme), meta)
         };
 
-        let Some((total, index, item_opt, rot)) = meta_opt else {
+        let Some((total, index, item_opt, rot, active_day, same_day_count)) = meta_opt else {
             return div().into_any_element();
         };
         let Some(item) = item_opt else {
@@ -650,7 +701,7 @@ impl Render for LightboxView {
         let strip_h = if vid_fs {
             0.0_f32
         } else if multi {
-            84.0_f32
+            96.0_f32
         } else {
             20.0_f32
         };
@@ -822,6 +873,16 @@ impl Render for LightboxView {
             String::new()
         };
 
+        let date_badge_text = active_day.map(lb_fmt_day_full);
+        let same_day_hint = if multi && same_day_count > 0 && active_day.is_some() {
+            Some(format!(
+                "({same_day_count} {})",
+                t(lang, "ảnh cùng ngày", "same day")
+            ))
+        } else {
+            None
+        };
+
         let top_bar = div()
             .id("lb-top-bar")
             .w_full()
@@ -839,14 +900,37 @@ impl Render for LightboxView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hex(0xeef3fb))
-                            .child(counter_text),
-                    )
+                    .gap(px(8.0))
+                    .when(!counter_text.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hex(0xeef3fb))
+                                .child(counter_text),
+                        )
+                    })
+                    .when_some(date_badge_text, |el, date_txt| {
+                        el.child(
+                            div()
+                                .px(px(8.0))
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(hexa(0x38bdf8, 0.18))
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hex(0x7dd3fc))
+                                .child(date_txt),
+                        )
+                    })
+                    .when_some(same_day_hint, |el, hint_txt| {
+                        el.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(hexa(0xe2e8f0, 0.68))
+                                .child(hint_txt),
+                        )
+                    })
                     .when(rot != 0, |el| {
                         el.child(
                             div()
@@ -1917,11 +2001,11 @@ impl Render for LightboxView {
             let mut strip_row = div()
                 .id("lb-strip-row")
                 .flex()
-                .items_center()
+                .items_end()
                 .justify_center()
                 .gap(px(6.0))
                 .px(px(14.0))
-                .py(px(10.0))
+                .py(px(8.0))
                 .overflow_x_scroll();
 
             if hidden_left > 0 {
@@ -1953,7 +2037,7 @@ impl Render for LightboxView {
                 );
             }
 
-            let filmstrip_entries: Vec<(usize, bool, String, u32)> = {
+            let filmstrip_entries: Vec<(usize, bool, String, u32, i64)> = {
                 let s = self.store.read(cx);
                 if let Some(lb) = s.lightbox.as_ref() {
                     let end = win_end.min(lb.items.len());
@@ -1973,7 +2057,7 @@ impl Render for LightboxView {
                             } else {
                                 String::new()
                             };
-                            (i, it.video, thumb_src, thumb_rot)
+                            (i, it.video, thumb_src, thumb_rot, it.ts)
                         })
                         .collect()
                 } else {
@@ -1981,31 +2065,78 @@ impl Render for LightboxView {
                 }
             };
 
-            for (i, is_vid_item, thumb_src, thumb_rot) in filmstrip_entries {
+            let mut prev_day: Option<Option<(i32, u32, u32)>> = None;
+            for (i, is_vid_item, thumb_src, thumb_rot, item_ts) in filmstrip_entries {
                 let active = i == index;
+                let item_day = lb_day_key(item_ts);
+                let same_day = lb_is_same_day(active_day, item_day);
+                let is_day_boundary = prev_day.is_some()
+                    && prev_day != Some(item_day)
+                    && (item_day.is_some() || prev_day.flatten().is_some());
+                let show_day_label = (prev_day.is_none() || prev_day != Some(item_day))
+                    && item_day.is_some();
+
+                if is_day_boundary {
+                    strip_row = strip_row.child(
+                        div()
+                            .w(px(1.0))
+                            .h(px(44.0))
+                            .mx(px(2.0))
+                            .mb(px(5.0))
+                            .flex_shrink_0()
+                            .bg(hexa(0xffffff, 0.22)),
+                    );
+                }
+
                 let thumb_img = if !thumb_src.is_empty() {
                     request_lb_image(&self.store, &thumb_src, 160, thumb_rot, cx)
                 } else {
                     None
                 };
+                let tooltip_txt = item_day.map(|d| {
+                    let hm = crate::ui::common::fmt_time(lb_norm_ts_ms(item_ts));
+                    if hm.is_empty() {
+                        lb_fmt_day_full(d)
+                    } else {
+                        format!("{} · {}", lb_fmt_day_full(d), hm)
+                    }
+                });
                 let view_t = cx.entity().clone();
                 let mut cell = div()
                     .id(SharedString::from(format!("lb-thumb-{i}")))
                     .relative()
-                    .size(px(56.0))
+                    .size(px(54.0))
                     .flex_shrink_0()
                     .rounded(px(8.0))
                     .overflow_hidden()
                     .bg(hexa(0xffffff, 0.08))
-                    .border_2()
+                    .when(active || same_day, |el| el.border_2())
+                    .when(!active && !same_day, |el| el.border_1())
                     .border_color(if active {
                         pal.accent
+                    } else if same_day {
+                        hexa(0xffffff, 0.34)
                     } else {
-                        hexa(0xffffff, 0.14)
+                        hexa(0xffffff, 0.10)
                     })
-                    .opacity(if active { 1.0 } else { 0.68 })
+                    .opacity(if active {
+                        1.0
+                    } else if same_day {
+                        0.90
+                    } else {
+                        DIFF_DAY_THUMB_OPACITY
+                    })
                     .cursor_pointer()
-                    .hover(|s| s.opacity(1.0))
+                    .hover(move |s| {
+                        if active || same_day {
+                            s.opacity(1.0)
+                        } else {
+                            s.opacity(0.84).border_color(hexa(0xffffff, 0.48))
+                        }
+                    })
+                    .when_some(tooltip_txt, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         cx.stop_propagation();
@@ -2018,7 +2149,7 @@ impl Render for LightboxView {
                 if let Some(arc_t) = thumb_img {
                     cell = cell.child(
                         img(ImageSource::Render(arc_t))
-                            .size(px(56.0))
+                            .size(px(54.0))
                             .object_fit(ObjectFit::Cover),
                     );
                 } else {
@@ -2057,7 +2188,61 @@ impl Render for LightboxView {
                     );
                 }
 
-                strip_row = strip_row.child(cell);
+                // Lớp màn tối bán trong suốt cho ảnh khác ngày (giúp tách cụm ngày rõ rệt ngay cả với ảnh nền sáng).
+                if !active && !same_day {
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(hexa(0x000000, DIFF_DAY_VEIL_ALPHA)),
+                    );
+                }
+
+                if active {
+                    cell = cell.child(
+                        div()
+                            .absolute()
+                            .right(px(3.0))
+                            .bottom(px(3.0))
+                            .size(px(7.0))
+                            .rounded_full()
+                            .bg(pal.accent)
+                            .border_1()
+                            .border_color(hex(0x03060c)),
+                    );
+                }
+
+                let day_lbl = div()
+                    .h(px(15.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(10.0))
+                    .font_weight(if same_day {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if same_day {
+                        hex(0x7dd3fc)
+                    } else {
+                        hexa(0x94a3b8, 0.52)
+                    })
+                    .when(show_day_label, |el| {
+                        el.child(item_day.map(lb_fmt_day_short).unwrap_or_default())
+                    });
+
+                let col = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .child(day_lbl)
+                    .child(cell);
+
+                strip_row = strip_row.child(col);
+                prev_day = Some(item_day);
             }
 
             if hidden_right > 0 {
@@ -2117,7 +2302,7 @@ pub fn render_lightbox(view: &Entity<LightboxView>) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_lb_zoom, filmstrip_window};
+    use super::{clamp_lb_zoom, filmstrip_window, lb_day_key, lb_is_same_day, lb_norm_ts_ms};
 
     #[test]
     fn filmstrip_window_centers_and_clamps_smoothly() {
@@ -2134,5 +2319,23 @@ mod tests {
         assert_eq!(clamp_lb_zoom(0.1), 0.5);
         assert_eq!(clamp_lb_zoom(1.25), 1.25);
         assert_eq!(clamp_lb_zoom(5.0), 3.0);
+    }
+
+    #[test]
+    fn lb_day_key_handles_seconds_millis_and_same_day_checks() {
+        assert_eq!(lb_norm_ts_ms(0), 0);
+        assert_eq!(lb_norm_ts_ms(1_766_000_000), 1_766_000_000_000);
+        assert_eq!(lb_norm_ts_ms(1_766_000_000_123), 1_766_000_000_123);
+
+        let d_sec = lb_day_key(1_766_000_000);
+        let d_ms = lb_day_key(1_766_000_000_000);
+        let d_next = lb_day_key(1_766_000_000_000 + 86_400_000);
+        assert!(d_sec.is_some());
+        assert_eq!(d_sec, d_ms);
+        assert_ne!(d_ms, d_next);
+        assert!(lb_is_same_day(d_ms, d_sec));
+        assert!(!lb_is_same_day(d_ms, d_next));
+        assert!(lb_is_same_day(None, d_next));
+        assert!(lb_is_same_day(d_ms, None));
     }
 }

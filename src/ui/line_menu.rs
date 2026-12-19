@@ -1,4 +1,4 @@
-//! Hệ thống 3 lớp Menu chuột phải chuẩn LINE PC cho DPZalo:
+//! Hệ thống 3 lớp Menu chuột phải chuẩn LINE PC cho DPChat:
 //! 1. `render_line_msg_menu`: Chuột phải trên tin nhắn (6 cảm xúc nhanh, Trả lời, Sao chép chữ/ảnh,
 //!    Lưu thành…, Chọn nhiều ảnh, Chuyển tiếp, Keep Memo, Ghim thông báo, Chụp màn hình, Thu hồi, Xoá phía tôi).
 //! 2. `render_line_conv_menu`: Chuột phải trên hội thoại cột trái (Đánh dấu đã đọc, Ghim, Tắt thông báo,
@@ -13,7 +13,7 @@ use gpui::{div, px, Animation, AnimationExt, AnyElement, App, Entity, MouseButto
 use crate::app::line_actions;
 use crate::app::store::{AppStore, LineMediaMenuTarget};
 use crate::ui::common::clamp_popover_pos;
-use crate::ui::icons::IconKind;
+use crate::ui::icons::{icon, IconKind};
 use crate::ui::menu::{ctx_panel, ctx_row, ctx_sep, live_viewport, menu_h, popover_backdrop};
 use crate::ui::theme::palette;
 
@@ -24,6 +24,7 @@ fn close_line_menus(store: &Entity<AppStore>, cx: &mut App) {
         s.line_msg_menu = None;
         s.line_conv_menu = None;
         s.line_media_menu = None;
+        s.line_header_menu = None;
         cx.notify();
     });
 }
@@ -153,6 +154,29 @@ pub fn render_line_msg_menu(
             move |_, cx| {
                 close_line_menus(&st, cx);
                 line_actions::line_copy_text(st.clone(), txt.clone(), cx);
+            },
+        ));
+        let st_tr = store.clone();
+        let tr_key = crate::app::translate::line_msg_key(&msg.id);
+        let tr_txt = msg.text.clone();
+        panel = panel.child(ctx_row(
+            "line-mctx-translate",
+            IconKind::Sparkles,
+            "Dịch tin nhắn",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st_tr, cx);
+                crate::app::translate::translate_message(
+                    st_tr.clone(),
+                    tr_key.clone(),
+                    tr_txt.clone(),
+                    None,
+                    cx,
+                );
             },
         ));
     }
@@ -372,7 +396,7 @@ pub fn render_line_conv_menu(
         (palette(&s.shell_settings.theme), c, x, y, live_viewport(s, window))
     };
 
-    let items = 7 + usize::from(conv.unread > 0) + usize::from(conv.is_group);
+    let items = 8 + usize::from(conv.unread > 0) + usize::from(conv.is_group);
     let est_h = menu_h(items, 2);
     let (mx, my) = clamp_popover_pos(raw_x + 4.0, raw_y + 4.0, LINE_MENU_W, est_h, vp);
 
@@ -431,6 +455,30 @@ pub fn render_line_conv_menu(
             move |_, cx| {
                 close_line_menus(&st, cx);
                 line_actions::line_toggle_mute_chat(st.clone(), cid.clone(), cx);
+            },
+        ));
+    }
+
+    {
+        let st = store.clone();
+        let rk = format!("line:{}", conv.id);
+        let auto_tr = crate::app::translate::is_auto_translate_room(store.read(cx), &rk);
+        panel = panel.child(ctx_row(
+            "line-cctx-auto-translate",
+            IconKind::Sparkles,
+            if auto_tr {
+                "Tắt Tự động dịch phòng này"
+            } else {
+                "Tự động dịch phòng này"
+            },
+            false,
+            false,
+            auto_tr,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                crate::app::translate::toggle_auto_translate_room(st.clone(), rk.clone(), cx);
             },
         ));
     }
@@ -688,12 +736,13 @@ pub fn render_line_media_menu(
 
     // 4. Chọn nhiều ảnh (chỉ cho ảnh từ tin nhắn trong Kho Media)
     if let LineMediaMenuTarget::ChatMessage {
-        msg_id,
+        ref msg_id,
         is_video: false,
         ..
     } = target
     {
         let st = store.clone();
+        let mid_sel = msg_id.clone();
         panel = panel.child(ctx_row(
             "line-medctx-sel",
             IconKind::CheckSquare,
@@ -705,7 +754,28 @@ pub fn render_line_media_menu(
             None,
             move |_, cx| {
                 close_line_menus(&st, cx);
-                line_actions::line_toggle_select_img(st.clone(), msg_id.clone(), cx);
+                line_actions::line_toggle_select_img(st.clone(), mid_sel.clone(), cx);
+            },
+        ));
+    }
+
+    // 5. Xoá ảnh/video khỏi Album LINE (chỉ khi chuột phải trong Album)
+    if let LineMediaMenuTarget::AlbumPhoto { photo } = target {
+        let st = store.clone();
+        let ph = photo.clone();
+        panel = panel.child(ctx_sep(pal));
+        panel = panel.child(ctx_row(
+            "line-medctx-del-alb-photo",
+            IconKind::Trash,
+            "Xoá khỏi Album LINE",
+            true,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_delete_album_photo(st.clone(), ph.clone(), cx);
             },
         ));
     }
@@ -720,6 +790,406 @@ pub fn render_line_media_menu(
             }))
             .child(panel.with_animation(
                 "line-med-menu-enter",
+                Animation::new(Duration::from_millis(135)).with_easing(gpui::ease_out_quint()),
+                |el, d| el.opacity(0.25 + 0.75 * d).mt(px((1.0 - d) * 4.0)),
+            ))
+            .into_any_element(),
+    )
+}
+
+/// Lớp 4: Menu ba chấm (`⋮`) góc trên-phải Header khung chat chuẩn LINE PC.
+/// Gom gọn toàn bộ thao tác phòng chat không chồng chéo:
+/// Tắt/Bật thông báo · Thành viên nhóm · Album · Ảnh & Video · Tệp · Liên kết · Lưu hội thoại (.txt)
+/// · Ghim · Ẩn · Xoá lịch sử trên máy · Trạng thái bảo mật Letter Sealing (E2EE).
+pub fn render_line_header_menu(
+    store: &Entity<AppStore>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyElement> {
+    let (pal, conv, raw_x, raw_y, vp, has_e2ee) = {
+        let s = store.read(cx);
+        let (x, y) = s.line_header_menu?;
+        let cid = s.line_active_chat.as_deref()?;
+        let c = s.line_conversations.iter().find(|c| c.id == cid)?.clone();
+        (
+            palette(&s.shell_settings.theme),
+            c,
+            x,
+            y,
+            live_viewport(s, window),
+            s.line_has_e2ee_keys,
+        )
+    };
+
+    let menu_w = 248.0;
+    let items = 10 + if conv.is_group { 4 } else { 0 };
+    let est_h = menu_h(items, 4) + 46.0;
+    let (mx, my) = clamp_popover_pos(raw_x - menu_w + 18.0, raw_y + 12.0, menu_w, est_h, vp);
+
+    let mut panel = ctx_panel(mx, my, menu_w as f32, pal);
+
+    // 1. Tắt / Bật thông báo phòng này
+    {
+        let st = store.clone();
+        let cid = conv.id.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-mute",
+            if conv.muted { IconKind::Unmute } else { IconKind::Mute },
+            if conv.muted {
+                "Bật lại thông báo"
+            } else {
+                "Tắt thông báo phòng này"
+            },
+            false,
+            false,
+            conv.muted,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_toggle_mute_chat(st.clone(), cid.clone(), cx);
+            },
+        ));
+    }
+
+    // 1b. Tự động dịch phòng này
+    {
+        let st = store.clone();
+        let rk = format!("line:{}", conv.id);
+        let auto_tr = crate::app::translate::is_auto_translate_room(store.read(cx), &rk);
+        panel = panel.child(ctx_row(
+            "line-hctx-auto-translate",
+            IconKind::Sparkles,
+            if auto_tr {
+                "Tắt Tự động dịch phòng này"
+            } else {
+                "Tự động dịch phòng này"
+            },
+            false,
+            false,
+            auto_tr,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                crate::app::translate::toggle_auto_translate_room(st.clone(), rk.clone(), cx);
+            },
+        ));
+    }
+
+    // 2. Quản trị nhóm (chỉ hiện trong phòng nhóm LINE)
+    if conv.is_group {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-members",
+            IconKind::Users,
+            "Thành viên nhóm",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_open_group_members(st.clone(), cx);
+            },
+        ));
+
+        let st_inv = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-invite",
+            IconKind::UserPlus,
+            "Mời thành viên vào nhóm…",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st_inv, cx);
+                let need_sync = st_inv.read(cx).line_contacts.is_empty();
+                st_inv.update(cx, |s, cx| {
+                    s.line_invite_modal_open = true;
+                    cx.notify();
+                });
+                if need_sync {
+                    line_actions::line_sync_contacts(st_inv.clone(), cx);
+                }
+            },
+        ));
+
+        let st_ren = store.clone();
+        let cid_ren = conv.id.clone();
+        let name_ren = conv.name.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-rename-group",
+            IconKind::Edit,
+            "Đổi tên nhóm…",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st_ren, cx);
+                st_ren.update(cx, |s, cx| {
+                    s.line_rename_group_modal = Some((cid_ren.clone(), name_ren.clone()));
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    panel = panel.child(ctx_sep(pal));
+
+    // 3. Album ảnh
+    {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-albums",
+            IconKind::Image,
+            "Album ảnh",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_open_albums(st.clone(), false, cx);
+            },
+        ));
+    }
+
+    // 4. Ảnh & Video
+    {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-media",
+            IconKind::Video,
+            "Ảnh & Video",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_open_media_gallery(st.clone(), "media".into(), cx);
+            },
+        ));
+    }
+
+    // 5. Tệp đính kèm
+    {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-files",
+            IconKind::Paperclip,
+            "Tệp đính kèm",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_open_media_gallery(st.clone(), "file".into(), cx);
+            },
+        ));
+    }
+
+    // 6. Liên kết đã chia sẻ
+    {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-links",
+            IconKind::ExternalLink,
+            "Liên kết đã chia sẻ",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_open_media_gallery(st.clone(), "link".into(), cx);
+            },
+        ));
+    }
+
+    panel = panel.child(ctx_sep(pal));
+
+    // 7. Lưu lịch sử hội thoại ra tệp .txt (Save chat)
+    {
+        let st = store.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-save-chat",
+            IconKind::Download,
+            "Lưu lịch sử hội thoại (.txt)…",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_export_chat_txt(st.clone(), cx);
+            },
+        ));
+    }
+
+    panel = panel.child(ctx_sep(pal));
+
+    // 8. Ghim / Bỏ ghim hội thoại
+    {
+        let st = store.clone();
+        let cid = conv.id.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-pin",
+            if conv.pinned { IconKind::PinOff } else { IconKind::Pin },
+            if conv.pinned {
+                "Bỏ ghim hội thoại"
+            } else {
+                "Ghim lên đầu danh sách"
+            },
+            false,
+            false,
+            conv.pinned,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_toggle_pin_chat(st.clone(), cid.clone(), cx);
+            },
+        ));
+    }
+
+    // 9. Ẩn hội thoại
+    {
+        let st = store.clone();
+        let cid = conv.id.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-hide",
+            IconKind::EyeOff,
+            "Ẩn hội thoại",
+            false,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_hide_chat(st.clone(), cid.clone(), cx);
+            },
+        ));
+    }
+
+    // 10. Xoá lịch sử trên máy
+    {
+        let st = store.clone();
+        let cid = conv.id.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-clear",
+            IconKind::Trash,
+            "Xoá lịch sử trên máy",
+            true,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st, cx);
+                line_actions::line_clear_chat_local(st.clone(), cid.clone(), cx);
+            },
+        ));
+    }
+
+    // 11. Rời khỏi nhóm LINE (có xác nhận)
+    if conv.is_group {
+        let st_lv = store.clone();
+        let cid_lv = conv.id.clone();
+        let name_lv = conv.name.clone();
+        panel = panel.child(ctx_row(
+            "line-hctx-leave-group",
+            IconKind::Logout,
+            "Rời khỏi nhóm…",
+            true,
+            false,
+            false,
+            pal,
+            None,
+            move |_, cx| {
+                close_line_menus(&st_lv, cx);
+                st_lv.update(cx, |s, cx| {
+                    s.line_leave_confirm = Some((cid_lv.clone(), name_lv.clone()));
+                    cx.notify();
+                });
+            },
+        ));
+    }
+
+    panel = panel.child(ctx_sep(pal));
+
+    // Chân menu: Trạng thái bảo mật Letter Sealing (E2EE) chuẩn Ảnh 3 LINE PC
+    let st_e2ee = store.clone();
+    panel = panel.child(
+        div()
+            .id("line-hctx-e2ee-footer")
+            .w_full()
+            .px(px(10.0))
+            .py(px(8.0))
+            .rounded(px(8.0))
+            .flex()
+            .items_start()
+            .gap(px(8.0))
+            .when(!has_e2ee, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        close_line_menus(&st_e2ee, cx);
+                        line_actions::line_resync_e2ee_qr(st_e2ee.clone(), cx);
+                    })
+            })
+            .child(div().pt(px(1.5)).child(icon(
+                if has_e2ee { IconKind::Lock } else { IconKind::Unlock },
+                13.5,
+                if has_e2ee {
+                    pal.muted
+                } else {
+                    gpui::rgb(0xD97706).into()
+                },
+            )))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(if has_e2ee {
+                        pal.muted
+                    } else {
+                        gpui::rgb(0xD97706).into()
+                    })
+                    .child(if has_e2ee {
+                        "Phòng chat được bảo vệ bởi Letter Sealing (E2EE)"
+                    } else {
+                        "Chưa đồng bộ khoá E2EE · Bấm để quét QR đồng bộ ngay"
+                    }),
+            ),
+    );
+
+    let st_bg = store.clone();
+    Some(
+        div()
+            .absolute()
+            .inset_0()
+            .child(popover_backdrop("line-hdr-menu-bg", move |_, cx| {
+                close_line_menus(&st_bg, cx);
+            }))
+            .child(panel.with_animation(
+                "line-hdr-menu-enter",
                 Animation::new(Duration::from_millis(135)).with_easing(gpui::ease_out_quint()),
                 |el, d| el.opacity(0.25 + 0.75 * d).mt(px((1.0 - d) * 4.0)),
             ))

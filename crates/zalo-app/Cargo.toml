@@ -2,7 +2,7 @@
 name = "zalo-app"
 version = "0.1.0"
 edition = "2021"
-description = "Application state, encrypted SQLCipher storage, realtime events, sync, and media engine for DPZalo."
+description = "Application state, encrypted SQLCipher storage, realtime events, sync, and media engine for DPChat."
 license = "GPL-3.0-only"
 
 [dependencies]

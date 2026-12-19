@@ -1,7 +1,7 @@
-# Kế hoạch Chi tiết: Tích hợp LINE vào DPZalo (Ưu tiên Pha 1)
+# Kế hoạch Chi tiết: Tích hợp LINE vào DPChat (Ưu tiên Pha 1)
 
 ## 1. Phạm vi & Mục tiêu
-Đưa **LINE** hoạt động trực tiếp bên trong cửa sổ **DPZalo** trên Windows với giao diện **Native GPUI** đồng bộ (chung cảm giác mượt mà, chung nút chụp ảnh màn hình, chung lưu ảnh `.jpg`, chung khoá PIN đa tài khoản và lưu dữ liệu Portable ngay trong `<thư_mục_cài>\data\platforms\line\`).
+Đưa **LINE** hoạt động trực tiếp bên trong cửa sổ **DPChat** trên Windows với giao diện **Native GPUI** đồng bộ (chung cảm giác mượt mà, chung nút chụp ảnh màn hình, chung lưu ảnh `.jpg`, chung khoá PIN đa tài khoản và lưu dữ liệu Portable ngay trong `<thư_mục_cài>\data\platforms\line\`).
 
 ---
 
@@ -9,7 +9,7 @@
 
 ```mermaid
 flowchart LR
-    Rail["Thanh Rail trái DPZalo\n[Zalo]  [LINE]  (sẵn chỗ Messenger)"]
+    Rail["Thanh Rail trái DPChat\n[Zalo]  [LINE]  (sẵn chỗ Messenger)"]
     Rail --> ZaloUI["Zalo Shell (giữ nguyên 100%)"]
     Rail --> LineUI["LINE Chat View (GPUI Native)"]
     LineUI --> LineApp["crates/line-app\n(HTTP/WS Client + line.db)"]
@@ -26,9 +26,9 @@ flowchart LR
 | :--- | :--- | :--- |
 | **Mục đích** | Chat cá nhân, nhóm bạn bè/công việc hằng ngày | Chăm sóc khách hàng, kênh công ty/shop |
 | **Cách kết nối** | **NUC LINE Bridge** chạy 24/7 trên NUC (`192.168.5.200`), giao tiếp bảo mật (Bearer token + WebSocket nội bộ) với `crates/line-app` | **LINE Messaging API chính thức** + Webhook nhận tin qua `https://khanhhuyen.store/line-hook/` trên NUC |
-| **Đăng nhập** | Quét mã QR LINE ngay trên màn hình DPZalo (có xác nhận mã PIN 6 số E2EE Letter Sealing lần đầu trên điện thoại) | Nhập Channel Access Token & Channel Secret trong DPZalo (1 lần duy nhất) |
+| **Đăng nhập** | Quét mã QR LINE ngay trên màn hình DPChat (có xác nhận mã PIN 6 số E2EE Letter Sealing lần đầu trên điện thoại) | Nhập Channel Access Token & Channel Secret trong DPChat (1 lần duy nhất) |
 | **Tính năng** | Danh sách hội thoại 1-1 & nhóm, gửi/nhận tin nhắn chữ, ảnh (`.jpg`), tệp, sticker, tìm kiếm lịch sử SQLite | Nhận/trả lời tin nhắn khách hàng theo thời gian thực, gửi ảnh/tệp/sticker, gắn nhãn & trả lời nhanh |
-| **Độ ổn định & bảo trì** | Đặt bridge trên NUC giúp cập nhật nhanh khi LINE đổi giao thức mà không cần build lại `dpzalo.exe` | Chính chủ 100% từ LINE Developers, không bao giờ lo khoá tài khoản |
+| **Độ ổn định & bảo trì** | Đặt bridge trên NUC giúp cập nhật nhanh khi LINE đổi giao thức mà không cần build lại `dpchat.exe` | Chính chủ 100% từ LINE Developers, không bao giờ lo khoá tài khoản |
 
 ---
 
@@ -53,15 +53,15 @@ flowchart LR
 
 ### Bước 3 — Dịch vụ NUC Bridge / Webhook cho LINE (`192.168.5.200`)
 - Triển khai 1 service nhẹ độc lập trên NUC (systemd + reverse proxy Nginx nội bộ, bảo vệ bằng API key riêng):
-  - **Nếu chọn Chế độ A (LINE cá nhân):** Service quản lý phiên đăng nhập QR LINE, giữ kết nối push realtime 24/7, đẩy sự kiện tin nhắn mới qua WebSocket về DPZalo và nhận lệnh gửi tin/ảnh/file từ DPZalo.
-  - **Nếu chọn Chế độ B (LINE OA):** Endpoint HTTPS webhook trên `khanhhuyen.store` nhận sự kiện LINE Messaging API, lưu đệm chống mất tin khi tắt máy và đẩy realtime về DPZalo.
+  - **Nếu chọn Chế độ A (LINE cá nhân):** Service quản lý phiên đăng nhập QR LINE, giữ kết nối push realtime 24/7, đẩy sự kiện tin nhắn mới qua WebSocket về DPChat và nhận lệnh gửi tin/ảnh/file từ DPChat.
+  - **Nếu chọn Chế độ B (LINE OA):** Endpoint HTTPS webhook trên `khanhhuyen.store` nhận sự kiện LINE Messaging API, lưu đệm chống mất tin khi tắt máy và đẩy realtime về DPChat.
 
 ### Bước 4 — Giao diện Chat LINE Native GPUI & Tích hợp hệ thống
 - **Tệp dự kiến:** `src/ui/line_view.rs`, `src/app/line_actions.rs`, `src/system/notification.rs`, `src/system/tray.rs`.
 - Màn hình đăng nhập QR / cấu hình kết nối LINE ngay trong tab LINE.
-- Giao diện 2 cột gọn nhẹ (Danh sách hội thoại LINE + Khung chat + Khung soạn tin tái sử dụng nút **Chụp ảnh màn hình** và **Gửi ảnh/tệp** của DPZalo).
+- Giao diện 2 cột gọn nhẹ (Danh sách hội thoại LINE + Khung chat + Khung soạn tin tái sử dụng nút **Chụp ảnh màn hình** và **Gửi ảnh/tệp** của DPChat).
 - Gộp thông báo Windows Toast gắn nhãn **`[LINE]`** (bấm thông báo tự chuyển sang tab LINE & mở đúng hội thoại) và cộng dồn số tin chưa đọc lên icon khay hệ thống (Tray).
-- Đóng gói & phát hành mốc **`v2.0.0-beta1`** qua `scripts\build-local.ps1 -Publish` lên `F:\DPZalo`, NUC và GitHub.
+- Đóng gói & phát hành mốc **`v2.0.0-beta1`** qua `scripts\build-local.ps1 -Publish` lên `F:\DPChat`, NUC và GitHub.
 
 ---
 

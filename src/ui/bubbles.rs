@@ -538,7 +538,7 @@ pub struct BankCardInfo {
 }
 
 impl BankCardInfo {
-    /// Sinh mã QR chuyển khoản (chuẩn EMVCo NAPAS 247, gắn logo DPZalo ở tâm) 100% OFFLINE
+    /// Sinh mã QR chuyển khoản (chuẩn EMVCo NAPAS 247, gắn logo DPChat ở tâm) 100% OFFLINE
     /// thành `data:image/png;base64,...` (không gửi số tài khoản hay tên chủ thẻ ra máy chủ ngoài).
     pub fn bank_qr_url(&self) -> String {
         if self.bin.is_empty() || self.account_no.is_empty() {
@@ -2049,6 +2049,19 @@ pub fn render_message_row(
                 }
             }
             bubble_box = bubble_box.child(body_el);
+            if !is_masked_hidden && !is_recalled && !msg.text.trim().is_empty() {
+                let zkey = crate::app::translate::zalo_msg_key(&msg);
+                if let Some(tr_box) = crate::app::translate::render_translation_box(
+                    store,
+                    &zkey,
+                    &msg.text,
+                    false,
+                    pal,
+                    cx,
+                ) {
+                    bubble_box = bubble_box.child(tr_box);
+                }
+            }
             let show_footer = *last_of_group
                 || msg.starred
                 || msg.failed
@@ -3147,6 +3160,9 @@ fn render_recalled_bubble(
             let st_lb = store.clone();
             let u_open = media_url.clone();
             let t_open = thumb_url.clone();
+            let rec_mid = msg.id.clone();
+            let rec_cid = msg.cli_id.clone();
+            let rec_ts = msg.ts;
             let seed = hash_u64(&format!("rec-media:{key}"));
             let mut media_btn = div()
                 .id(ElementId::Name(SharedString::from(format!("rec-med-{seed:x}"))))
@@ -3159,7 +3175,10 @@ fn render_recalled_bubble(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    let item = LightboxItem::media(u_open.clone(), t_open.clone(), is_video);
+                    let mut item = LightboxItem::media(u_open.clone(), t_open.clone(), is_video);
+                    item.msg_id = rec_mid.clone();
+                    item.cli_id = rec_cid.clone();
+                    item.ts = rec_ts;
                     chat_actions::open_media_lightbox(st_lb.clone(), item, cx);
                 })
                 .child(render_async_img(
@@ -3353,7 +3372,7 @@ fn render_media_bubble(
             .unwrap_or(0)
     };
     let has_caption = !caption.trim().is_empty() && !is_placeholder_text(caption);
-    let width_hint = if is_video { 480 } else { 960 };
+    let width_hint = if is_video { 440 } else { 560 };
     let loaded_img =
         crate::ui::common::request_image_for_store(store, &thumb_url, width_hint, rot, cx);
     let raw_dims = m::media_dims(&msg.raw);
@@ -3373,7 +3392,10 @@ fn render_media_bubble(
     let (w, h) = compute_media_box(natural_dims, rot, has_caption, bubble_max_w);
     let seed = hash_u64(&format!("{}-{}", msg.id, full_url));
     let st = store.clone();
-    let click_item = LightboxItem::media(full_url.clone(), thumb_url.clone(), is_video);
+    let mut click_item = LightboxItem::media(full_url.clone(), thumb_url.clone(), is_video);
+    click_item.msg_id = msg.id.clone();
+    click_item.cli_id = msg.cli_id.clone();
+    click_item.ts = msg.ts;
 
     // Áp bo góc trực tiếp lên texture `img` (GPUI `overflow_hidden` chỉ cắt khung chữ nhật):
     // ảnh lẻ không caption bo đủ 4 góc 13px; ảnh có caption bên dưới bo 2 góc trên 13px ăn khớp viền bong bóng 14px.
@@ -3697,7 +3719,10 @@ fn render_photo_album(
                 .get(&full)
                 .copied()
                 .unwrap_or(0);
-            let item = LightboxItem::media(full.clone(), thumb.clone(), is_video);
+            let mut item = LightboxItem::media(full.clone(), thumb.clone(), is_video);
+            item.msg_id = pm.id.clone();
+            item.cli_id = pm.cli_id.clone();
+            item.ts = pm.ts;
             let st = store.clone();
             let seed = hash_u64(&format!("{}-{}-{}", pm.id, pi, full));
 
@@ -6480,11 +6505,11 @@ fn extract_card_bg_gradient(bg: &str) -> Option<Background> {
                 }
             }
         }
-        if colors.len() >= 2 {
+        if let [first, .., last] = colors.as_slice() {
             return Some(linear_gradient(
                 135.0,
-                linear_color_stop(colors[0], 0.0),
-                linear_color_stop(*colors.last().unwrap(), 1.0),
+                linear_color_stop(*first, 0.0),
+                linear_color_stop(*last, 1.0),
             ));
         }
     }
@@ -6864,7 +6889,7 @@ fn build_mention_rich_html(
             } => {
                 let clickable = !*is_all && !uid.is_empty() && uid != "-1";
                 if clickable {
-                    let href = format!("dpzalo-mention://{uid}");
+                    let href = format!("dpchat-mention://{uid}");
                     let member = member_index
                         .resolve(uid, label.trim_start_matches('@'))
                         .cloned()
@@ -7512,13 +7537,13 @@ mod tests {
             },
         ];
         let (html, targets) = build_mention_rich_html(&segs, &api::GroupMemberIndex::default());
-        assert!(html.contains("<a href=\"dpzalo-mention://1001\"><b>@Nguyễn An</b></a>"));
+        assert!(html.contains("<a href=\"dpchat-mention://1001\"><b>@Nguyễn An</b></a>"));
         assert!(html.contains("&lt;link&gt;"));
         assert!(html.contains("<a href=\"https://example.com/a?x=1&amp;y=2\">https://example.com/a?x=1&amp;y=2</a>"));
         assert!(html.contains("<br>Dòng 2 "));
         assert!(html.contains("<b>@All</b>"));
-        assert_eq!(targets.get("dpzalo-mention://1001").unwrap().uid, "1001");
-        assert!(!targets.contains_key("dpzalo-mention://-1"));
+        assert_eq!(targets.get("dpchat-mention://1001").unwrap().uid, "1001");
+        assert!(!targets.contains_key("dpchat-mention://-1"));
     }
 
     #[test]

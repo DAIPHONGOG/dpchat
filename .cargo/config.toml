@@ -4,3 +4,5 @@ pipelining = true
 
 [target.x86_64-pc-windows-msvc]
 linker = "lld-link"
+# Tắt cảnh báo vô hại LNK4099 (thiếu ossl_static.pdb nội bộ từ openssl-sys) làm rối log build/test
+rustflags = ["-C", "link-arg=/ignore:4099"]

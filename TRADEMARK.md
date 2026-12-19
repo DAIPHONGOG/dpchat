@@ -1,24 +1,24 @@
-# Trademark Policy (Chính sách nhãn hiệu DPZalo)
+# Trademark Policy (Chính sách nhãn hiệu DPChat)
 
-Mã nguồn của **DPZalo** (`dpzalo`) được phát hành tự do theo giấy phép **GNU General Public License v3.0 (`GPL-3.0-only`)** (xem [LICENSE](LICENSE)).
+Mã nguồn của **DPChat** (`dpchat`) được phát hành tự do theo giấy phép **GNU General Public License v3.0 (`GPL-3.0-only`)** (xem [LICENSE](LICENSE)).
 
 Tuy nhiên, theo quy định tại Mục 7 của GPL-3.0, giấy phép mã nguồn **không** cấp quyền sử dụng tên gọi, biểu trưng hoặc bộ nhận diện thương hiệu của dự án.
 
 ## Phạm vi bảo hộ nhận diện
 
-- Tên sản phẩm **"DPZalo"**, **"DPZalo"** và định danh ứng dụng `local.dpzalo.DPZalo`.
-- Biểu trưng (logo `assets/dpzalo.png`), biểu tượng ứng dụng và hình ảnh thương hiệu chính thức của dự án.
+- Tên sản phẩm **"DPChat"**, **"DPChat"** và định danh ứng dụng `local.dpchat.DPChat`.
+- Biểu trưng (logo `assets/dpchat.png`), biểu tượng ứng dụng và hình ảnh thương hiệu chính thức của dự án.
 
 ## Những gì được phép
 
 - Bạn hoàn toàn được tự do tải, biên dịch, sửa đổi và phân phối lại mã nguồn theo đúng điều khoản của GPL-3.0.
-- Bạn có thể nhắc tới tên "DPZalo" để ghi nhận nguồn gốc (ví dụ: *"dựa trên mã nguồn DPZalo"*) hoặc viết bài giới thiệu, đánh giá, hướng dẫn cài đặt.
+- Bạn có thể nhắc tới tên "DPChat" để ghi nhận nguồn gốc (ví dụ: *"dựa trên mã nguồn DPChat"*) hoặc viết bài giới thiệu, đánh giá, hướng dẫn cài đặt.
 
 ## Những gì cần tuân thủ khi phát hành bản sửa đổi (fork)
 
-- Nếu bạn biên dịch và phân phối phiên bản đã chỉnh sửa ra công khai (trừ các gói đóng gói nguyên bản của distro Linux không thay đổi hành vi ứng dụng), **vui lòng đổi tên ứng dụng, đổi `app_id` và thay biểu tượng khác** để người dùng không nhầm lẫn với bản phát hành chính thức từ `github.com/todo-laterx/dpzalo`.
-- Không được phát hành bản dựng giả mạo nhằm thu phí, gắn quảng cáo, hoặc thu thập dữ liệu người dùng dưới danh nghĩa DPZalo.
+- Nếu bạn biên dịch và phân phối phiên bản đã chỉnh sửa ra công khai (trừ các gói đóng gói nguyên bản của distro Linux không thay đổi hành vi ứng dụng), **vui lòng đổi tên ứng dụng, đổi `app_id` và thay biểu tượng khác** để người dùng không nhầm lẫn với bản phát hành chính thức từ `github.com/todo-laterx/dpchat`.
+- Không được phát hành bản dựng giả mạo nhằm thu phí, gắn quảng cáo, hoặc thu thập dữ liệu người dùng dưới danh nghĩa DPChat.
 
 ## Miễn trừ liên kết
 
-"Zalo" là nhãn hiệu đã đăng ký của VNG Corporation. DPZalo là dự án độc lập của cộng đồng, không thuộc và không được tài trợ hay xác nhận bởi VNG.
+"Zalo" là nhãn hiệu đã đăng ký của VNG Corporation. DPChat là dự án độc lập của cộng đồng, không thuộc và không được tài trợ hay xác nhận bởi VNG.

@@ -1,9 +1,9 @@
-//! `AppCore` — trạng thái trung tâm của phiên làm việc DPZalo.
+//! `AppCore` — trạng thái trung tâm của phiên làm việc DPChat.
 //!
 //! Bố cục thư mục dữ liệu:
-//! - `$XDG_DATA_HOME/local.dpzalo.vault` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
+//! - `$XDG_DATA_HOME/local.dpchat.vault` (hoặc thư mục dữ liệu ứng dụng theo hệ điều hành)
 //! - `zalo-lite.db` (SQLCipher cục bộ), `session.json` (siêu dữ liệu phiên đã mã hoá Envelope)
-//! - Secret Service: service `local.dpzalo.vault`, user `session`
+//! - Secret Service: service `local.dpchat.vault`, user `session`
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -420,6 +420,25 @@ impl AppCore {
         self.clear_ws_out();
     }
 
+    /// Dừng kết nối WebSocket Zalo hiện tại trên PC (dùng trước khi bàn giao ca gác sang Intel NUC).
+    pub fn stop_live_public(&self) {
+        self.stop_live();
+    }
+
+    /// Xuất bản chụp phiên tối thiểu (`uid`, `cookies`, `zpw_ws`) đang sống trong RAM để mã hoá
+    /// AES-256-GCM và gửi sang Trạm lưu tin 24/7 trên mạng LAN nội bộ. Không ghi log dữ liệu này.
+    pub fn export_vault_session_snapshot(&self) -> Option<(String, String, Vec<String>)> {
+        let parts = self.session_parts().ok()?;
+        if parts.uid.trim().is_empty() || parts.cookies.trim().is_empty() {
+            return None;
+        }
+        let zpw_ws = Self::lock(&self.zpw_ws).ok()?.clone();
+        if zpw_ws.is_empty() {
+            return None;
+        }
+        Some((parts.uid, parts.cookies, zpw_ws))
+    }
+
     /// Task listener kết thúc; chỉ nhả `running_gen` nếu vẫn đúng thế hệ đang chạy.
     pub(crate) fn end_live(&self, generation: u64) {
         if let Ok(mut st) = Self::lock(&self.live_state) {
@@ -718,7 +737,7 @@ pub(crate) fn old_message_cmd(is_group: bool) -> u16 {
     if is_group { 511 } else { 510 }
 }
 
-/// `$XDG_DATA_HOME/local.dpzalo.vault` hoặc `$HOME/.local/share/...`.
+/// `$XDG_DATA_HOME/local.dpchat.vault` hoặc `$HOME/.local/share/...`.
 /// Tách hàm thuần để test không cần đụng biến môi trường.
 pub fn data_dir_from(
     xdg_data_home: Option<PathBuf>,
@@ -731,7 +750,7 @@ pub fn data_dir_from(
                 .map(|h| h.join(".local").join("share"))
         })
         .ok_or_else(|| "không xác định được XDG_DATA_HOME/HOME".to_string())?;
-    Ok(base.join("local.dpzalo.vault"))
+    Ok(base.join("local.dpchat.vault"))
 }
 
 /// Kiểm tra chế độ Portable: nếu cạnh `exe_dir` có tệp `portable.mode` thì dùng `<exe_dir>/data`.
@@ -743,15 +762,16 @@ fn portable_data_dir_near(exe_dir: &std::path::Path) -> Option<PathBuf> {
 }
 
 pub fn default_data_dir() -> Result<PathBuf, String> {
-    // 1. Ưu tiên biến môi trường tường minh `DPZALO_DATA_DIR` nếu người dùng cấu hình.
-    if let Some(custom) = std::env::var_os("DPZALO_DATA_DIR")
+    // 1. Ưu tiên biến môi trường tường minh `DPCHAT_DATA_DIR` (fallback `DPZALO_DATA_DIR` cũ).
+    if let Some(custom) = std::env::var_os("DPCHAT_DATA_DIR")
+        .or_else(|| std::env::var_os("DPZALO_DATA_DIR"))
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
     {
         return Ok(custom);
     }
     // 2. Chế độ Portable / lưu dữ liệu đồng bộ ngay cùng thư mục cài đặt:
-    //    - Luôn ưu tiên `data/` cạnh `dpzalo.exe` khi có `portable.mode`.
+    //    - Luôn ưu tiên `data/` cạnh `dpchat.exe` khi có `portable.mode`.
     //    - Trên Windows, kể cả khi cài bằng bộ cài Setup (không có `portable.mode`),
     //      nếu thư mục cài đặt cho phép ghi (và không phải thư mục build `target\...`)
     //      thì tự động lưu toàn bộ dữ liệu đồng bộ vào `<thư_mục_cài>\data`.
@@ -784,7 +804,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             .map(PathBuf::from)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            return Ok(p.join("local.dpzalo.vault"));
+            return Ok(p.join("local.dpchat.vault"));
         }
         if let Some(h) = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -793,7 +813,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             return Ok(h
                 .join("AppData")
                 .join("Roaming")
-                .join("local.dpzalo.vault"));
+                .join("local.dpchat.vault"));
         }
     }
     #[cfg(target_os = "macos")]
@@ -805,7 +825,7 @@ pub fn default_data_dir() -> Result<PathBuf, String> {
             return Ok(h
                 .join("Library")
                 .join("Application Support")
-                .join("local.dpzalo.vault"));
+                .join("local.dpchat.vault"));
         }
     }
     let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
@@ -819,7 +839,7 @@ mod tests {
 
     #[test]
     fn portable_mode_marker_routes_data_dir_next_to_exe() {
-        let tmp = std::env::temp_dir().join(format!("dpzalo-portable-test-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("dpchat-portable-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         assert_eq!(portable_data_dir_near(&tmp), None);
@@ -835,7 +855,7 @@ mod tests {
             Some(PathBuf::from("/home/u")),
         )
         .unwrap();
-        assert_eq!(p, PathBuf::from("/tmp/xdg/local.dpzalo.vault"));
+        assert_eq!(p, PathBuf::from("/tmp/xdg/local.dpchat.vault"));
     }
 
     #[test]
@@ -843,7 +863,7 @@ mod tests {
         let p = data_dir_from(None, Some(PathBuf::from("/home/u"))).unwrap();
         assert_eq!(
             p,
-            PathBuf::from("/home/u/.local/share/local.dpzalo.vault")
+            PathBuf::from("/home/u/.local/share/local.dpchat.vault")
         );
     }
 

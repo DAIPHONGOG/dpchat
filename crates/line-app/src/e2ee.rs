@@ -531,7 +531,7 @@ mod tests {
             2002,
             &shared,
             2,
-            "Xin chào DPZalo E2EE tiếng Việt!",
+            "Xin chào DPChat E2EE tiếng Việt!",
             "u_receiver",
             "u_sender",
         )
@@ -551,7 +551,7 @@ mod tests {
         .expect("decrypt v2");
         assert_eq!(
             dec.get("text").and_then(|v| v.as_str()),
-            Some("Xin chào DPZalo E2EE tiếng Việt!")
+            Some("Xin chào DPChat E2EE tiếng Việt!")
         );
     }
 
